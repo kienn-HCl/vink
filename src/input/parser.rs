@@ -1,0 +1,352 @@
+//! キー入力パーサ (仕様書 §5)。
+//!
+//! `[count] [operator] [count] [motion|textobject]` を解釈する小さなステートマシン。
+//! 未確定シーケンスはタイムアウトせず、ESC で明示的に破棄する。
+
+use super::command::{Command, Operator, Target};
+use super::key::{Key, KeyCode};
+use super::keymap::{Bind, Keymap, Lookup};
+use crate::mode::Mode;
+
+/// 1打鍵を食わせた結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// まだ確定していない。続きの入力を待つ。
+    Pending,
+    /// 入力が確定した。
+    Command(Command),
+    /// ESC により未確定の入力を破棄した。
+    Cancelled,
+    /// どの割り当てにも一致しなかった。溜めていた入力は破棄済み。
+    Unbound,
+}
+
+/// 入力の状態機械。
+#[derive(Debug, Clone)]
+pub struct Parser {
+    keymap: Keymap,
+    /// オペレータの前に置かれたカウント。
+    count1: Option<u32>,
+    /// 確定したオペレータ。
+    operator: Option<Operator>,
+    /// オペレータの後に置かれたカウント。
+    count2: Option<u32>,
+    /// 割り当てを探索中のキー列。
+    keys: Vec<Key>,
+    /// showcmd 表示 (§6) 用に、溜めているキーをそのまま並べた文字列。
+    display: String,
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Self::with_keymap(Keymap::default())
+    }
+}
+
+impl Parser {
+    pub fn with_keymap(keymap: Keymap) -> Self {
+        Self {
+            keymap,
+            count1: None,
+            operator: None,
+            count2: None,
+            keys: Vec::new(),
+            display: String::new(),
+        }
+    }
+
+    /// 入力中のキーシーケンス。ステータスラインの showcmd に出す (§6)。
+    pub fn pending_display(&self) -> &str {
+        &self.display
+    }
+
+    /// 未確定の入力を溜めているか。
+    pub fn has_pending(&self) -> bool {
+        self.count1.is_some()
+            || self.operator.is_some()
+            || self.count2.is_some()
+            || !self.keys.is_empty()
+    }
+
+    /// 溜めている入力をすべて捨てる。
+    pub fn reset(&mut self) {
+        self.count1 = None;
+        self.operator = None;
+        self.count2 = None;
+        self.keys.clear();
+        self.display.clear();
+    }
+
+    /// 1打鍵を食わせる。
+    pub fn feed(&mut self, key: Key, mode: Mode) -> Outcome {
+        // ESC は溜めている入力の破棄に使う。何も溜まっていなければ普通のキーとして
+        // 表を引くので、モード側が `<Esc>` を束縛できる (ドローモードの確定など / M2)。
+        if key.code == KeyCode::Esc && !key.ctrl && self.has_pending() {
+            self.reset();
+            return Outcome::Cancelled;
+        }
+
+        // 割り当て探索中でなければ、数字はカウントとして吸う。
+        // ただし `0` は、カウントがまだ始まっていなければモーション (行頭) として扱う。
+        if self.keys.is_empty()
+            && let Some(digit) = key.digit()
+        {
+            let slot = if self.operator.is_some() {
+                &mut self.count2
+            } else {
+                &mut self.count1
+            };
+            if slot.is_some() || digit != 0 {
+                *slot = Some(slot.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+                self.display.push_str(&key.to_string());
+                return Outcome::Pending;
+            }
+        }
+
+        self.keys.push(key);
+        self.display.push_str(&key.to_string());
+
+        match self.keymap.mode(mode).lookup(&self.keys) {
+            Lookup::Prefix => Outcome::Pending,
+            Lookup::None => {
+                self.reset();
+                Outcome::Unbound
+            }
+            Lookup::Bound(bind) => self.apply(bind),
+        }
+    }
+
+    fn apply(&mut self, bind: Bind) -> Outcome {
+        match bind {
+            Bind::Motion(kind) => {
+                let count = if kind.ignores_count() {
+                    1
+                } else {
+                    self.effective_count()
+                };
+                let motion = kind.with_count(count);
+                let command = match self.operator {
+                    Some(operator) => Command::Apply {
+                        operator,
+                        target: Target::Motion(motion),
+                    },
+                    None => Command::Move(motion),
+                };
+                self.reset();
+                Outcome::Command(command)
+            }
+            Bind::Operator(operator) => {
+                if self.operator.is_some() {
+                    // オペレータの重ね掛け (vim の `dd` にあたる形) は未定義 (§9)。
+                    self.reset();
+                    return Outcome::Unbound;
+                }
+                self.operator = Some(operator);
+                self.keys.clear();
+                Outcome::Pending
+            }
+            Bind::Simple(action) => {
+                if self.operator.is_some() {
+                    // 単発動作はオペレータの目的語にならない。
+                    self.reset();
+                    return Outcome::Unbound;
+                }
+                self.reset();
+                Outcome::Command(Command::Simple(action))
+            }
+        }
+    }
+
+    /// オペレータ前後のカウントは掛け合わせる (vim の `2d3w` = 6個ぶん と同じ)。
+    fn effective_count(&self) -> u32 {
+        self.count1
+            .unwrap_or(1)
+            .saturating_mul(self.count2.unwrap_or(1))
+            .max(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::command::{Motion, SimpleAction};
+
+    /// 文字列をノーマルモードで順に食わせ、最後の結果を返す。
+    fn feed(s: &str) -> Outcome {
+        let mut parser = Parser::default();
+        feed_into(&mut parser, s)
+    }
+
+    fn feed_into(parser: &mut Parser, s: &str) -> Outcome {
+        let mut last = Outcome::Pending;
+        for key in Key::parse_seq(s).unwrap() {
+            last = parser.feed(key, Mode::Normal);
+        }
+        last
+    }
+
+    fn motion(s: &str) -> Motion {
+        match feed(s) {
+            Outcome::Command(Command::Move(m)) => m,
+            other => panic!("モーションが確定しなかった: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn カウント無しのモーションは1になる() {
+        assert_eq!(motion("h"), Motion::Left(1));
+        assert_eq!(motion("j"), Motion::Down(1));
+        assert_eq!(motion("k"), Motion::Up(1));
+        assert_eq!(motion("l"), Motion::Right(1));
+    }
+
+    #[test]
+    fn カウント前置が反映される() {
+        assert_eq!(motion("10j"), Motion::Down(10));
+        assert_eq!(motion("3h"), Motion::Left(3));
+    }
+
+    #[test]
+    fn 複数桁のカウントを積み上げる() {
+        // 途中の 0 は行頭モーションではなく数字として扱う
+        assert_eq!(motion("100l"), Motion::Right(100));
+        assert_eq!(motion("205k"), Motion::Up(205));
+    }
+
+    #[test]
+    fn 単独の0は行頭モーション() {
+        assert_eq!(motion("0"), Motion::LineStart);
+        assert_eq!(motion("$"), Motion::LineEnd);
+    }
+
+    #[test]
+    fn 複数キーのモーションを確定できる() {
+        assert_eq!(motion("gg"), Motion::ColumnStart);
+        assert_eq!(motion("G"), Motion::ColumnEnd);
+    }
+
+    #[test]
+    fn 途中のキーは未確定を返す() {
+        let mut parser = Parser::default();
+        assert_eq!(feed_into(&mut parser, "1"), Outcome::Pending);
+        assert_eq!(feed_into(&mut parser, "0"), Outcome::Pending);
+        assert_eq!(parser.pending_display(), "10");
+        assert_eq!(
+            feed_into(&mut parser, "j"),
+            Outcome::Command(Command::Move(Motion::Down(10)))
+        );
+        // 確定したら状態は空になる
+        assert!(!parser.has_pending());
+        assert_eq!(parser.pending_display(), "");
+    }
+
+    #[test]
+    fn カウントを取らないモーションはカウントを無視する() {
+        assert_eq!(motion("10gg"), Motion::ColumnStart);
+        assert_eq!(motion("5$"), Motion::LineEnd);
+    }
+
+    #[test]
+    fn オペレータはモーションを目的語に取る() {
+        assert_eq!(
+            feed("dw"),
+            Outcome::Command(Command::Apply {
+                operator: Operator::Delete,
+                target: Target::Motion(Motion::NextObject(1)),
+            })
+        );
+    }
+
+    #[test]
+    fn オペレータ前後のカウントは掛け合わされる() {
+        assert_eq!(
+            feed("2d3w"),
+            Outcome::Command(Command::Apply {
+                operator: Operator::Delete,
+                target: Target::Motion(Motion::NextObject(6)),
+            })
+        );
+        assert_eq!(
+            feed("y3j"),
+            Outcome::Command(Command::Apply {
+                operator: Operator::Yank,
+                target: Target::Motion(Motion::Down(3)),
+            })
+        );
+    }
+
+    #[test]
+    fn オペレータ待ちの間は未確定() {
+        let mut parser = Parser::default();
+        assert_eq!(feed_into(&mut parser, "2d"), Outcome::Pending);
+        assert!(parser.has_pending());
+        assert_eq!(parser.pending_display(), "2d");
+    }
+
+    #[test]
+    fn 単発動作を確定できる() {
+        assert_eq!(
+            feed("u"),
+            Outcome::Command(Command::Simple(SimpleAction::Undo))
+        );
+        assert_eq!(
+            feed("<C-r>"),
+            Outcome::Command(Command::Simple(SimpleAction::Redo))
+        );
+        assert_eq!(
+            feed("x"),
+            Outcome::Command(Command::Simple(SimpleAction::DeleteUnderCursor))
+        );
+    }
+
+    #[test]
+    fn escで未確定の入力を破棄する() {
+        let mut parser = Parser::default();
+        assert_eq!(feed_into(&mut parser, "2d3"), Outcome::Pending);
+        assert_eq!(feed_into(&mut parser, "<Esc>"), Outcome::Cancelled);
+        assert!(!parser.has_pending());
+        // 破棄後は次の入力が素の状態から始まる
+        assert_eq!(
+            feed_into(&mut parser, "j"),
+            Outcome::Command(Command::Move(Motion::Down(1)))
+        );
+    }
+
+    #[test]
+    fn 何も溜まっていないescは表を引く() {
+        // ノーマルモードでは <Esc> は未割り当てなので Unbound になる。
+        // ドローモード (M2) が <Esc> を束縛できるように、パーサは握り潰さない。
+        let mut parser = Parser::default();
+        assert_eq!(feed_into(&mut parser, "<Esc>"), Outcome::Unbound);
+    }
+
+    #[test]
+    fn 未割り当てのキーで状態が破棄される() {
+        let mut parser = Parser::default();
+        assert_eq!(feed_into(&mut parser, "3"), Outcome::Pending);
+        assert_eq!(feed_into(&mut parser, "Z"), Outcome::Unbound);
+        assert!(!parser.has_pending());
+    }
+
+    #[test]
+    fn 未確定シーケンスはタイムアウトしない() {
+        // 状態は打鍵でしか変化しない。時間経過の概念を持たないことをここで固定する (§5)。
+        let mut parser = Parser::default();
+        feed_into(&mut parser, "12");
+        assert!(parser.has_pending());
+        assert_eq!(parser.pending_display(), "12");
+    }
+
+    #[test]
+    fn 極端なカウントでも破綻しない() {
+        // 飽和して u32 の上限で止まる。パニックしないことが要件。
+        assert_eq!(motion("99999999999999j"), Motion::Down(u32::MAX));
+    }
+
+    #[test]
+    fn オペレータの重ね掛けは未定義として破棄される() {
+        let mut parser = Parser::default();
+        assert_eq!(feed_into(&mut parser, "dd"), Outcome::Unbound);
+        assert!(!parser.has_pending());
+    }
+}

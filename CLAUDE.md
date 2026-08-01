@@ -1,0 +1,110 @@
+# vink 開発ガイド
+
+## 原則
+
+- **vink-spec.md が正**。仕様と実装が食い違ったら仕様書に従う。
+- 仕様にない判断をしたら vink-spec.md の §9(未解決事項)に追記して記録する。
+
+## 技術スタック決定: vello + winit(2026-08-02)
+
+§2の判断課題「vello+winit か egui か」は、両方で「ウィンドウを開いて線を1本描く」
+素振りを行い **vello + winit** に決定した。
+
+比較結果(clean build / debug / 同一マシン、どちらも線1本の描画を実機確認済み):
+
+|  | vello 0.9 + winit 0.30 | eframe 0.35 (egui) |
+|---|---|---|
+| 最小コード | 165行(surface管理+手動blitが必要) | 22行 |
+| クリーンビルド | 38秒 / target 1.3GB | 65秒 / target 2.1GB |
+| Linux/Windows対応 | winit+wgpuで両対応、追加の手間なし | 同左(eframeもwgpuがデフォルト)、差なし |
+
+採用理由:
+
+1. **描画モデルの親和性**: vello Scene + kurbo は仕様指定のジオメトリ(kurbo)・
+   SVG入出力(usvg/resvg、同じlinebenderファミリー)に直結する。eguiだと
+   kurboベースのドキュメントモデルから egui::Shape への変換層が常に必要になる。
+2. **入力の素直さ**: vinkのUIはキャンバス+ステータスラインのみでウィジェットが
+   ほぼ不要。§5のキー入力ステートマシンには winit の生キーイベントを直接流すのが
+   素直。eguiは即時モードUIの入力抽象を挟むことになる。
+3. **ビルドが軽い**: eframeは wgpu+glow+accesskit 等を引き込み、クリーンビルドが
+   1.7倍遅く target も大きい。
+4. vello側のボイラープレート165行は初回のみの固定費(公式 examples/simple 由来の骨格)。
+
+既知のコスト・リスク:
+
+- velloはAPIの破壊的変更が続いている(`render_to_surface` は廃止済み →
+  `render_to_texture` + `TextureBlitter` で手動blit)。バージョンは固定し、
+  更新時は公式 examples/simple を参照する。
+- テキスト描画はvello単体ではできない。**M1で決定: skrifa で字形IDと送り幅を引き、
+  `Scene::draw_glyphs` に渡す。フォント (DejaVu Sans Mono) は `assets/` に置いて
+  バイナリに埋め込む。** parley は入れていない — ステータスラインは等幅ASCIIしか
+  出さず、整形は送り幅の積算で足りるため。日本語表示や本文組版が必要になったら
+  parley を検討する。
+- 開発速度が出なければeguiへ切り替えてよい(仕様§2の退路は維持)。
+
+## 実装状況
+
+- **M1 (骨格) 完了** — グリッド付きキャンバス、ノーマルモードの hjkl カーソル移動
+  (カウント対応)、ステータスライン。
+- 次は M2 (描く): ドローモード、`:w file.svg` での保存。
+
+### モジュール構成
+
+| パス | 役割 |
+|---|---|
+| `src/mode.rs` | モード定義 (§4) |
+| `src/input/key.rs` | キーの内部表現と vim風記法 (`gg`, `<C-v>`, `<Esc>`) の相互変換 |
+| `src/input/command.rs` | モーション・オペレータ・確定コマンドの語彙 (§4.1) |
+| `src/input/keymap.rs` | モード別キーマップ表 (§5) |
+| `src/input/parser.rs` | `[count][operator][count][motion]` のステートマシン (§5) |
+| `src/input/from_winit.rs` | winit のキーイベントを内部表現に落とす境界 |
+| `src/editor.rs` | エディタ状態 (カーソル・キャンバス・グリッド) とコマンド適用 |
+| `src/render/` | vello シーンの組み立て (§6)。`text.rs` は埋め込みフォント描画 |
+| `src/app.rs` | winit イベントループと vello レンダラの結線 |
+
+拡張の勘所:
+
+- **キー割り当てを増やす** → `keymap.rs` の `NORMAL_MODE` 表に `("記法", Bind::…)` を
+  1行足す。ハードコードせず表から構築しているので、将来 TOML 設定ファイル (§8) に
+  移すときも `Key::parse_seq` がそのまま入口になる。
+- **新しいモードを実装する** → `Keymap::build_default` にそのモードの表を追加する。
+  未登録のモードは空の表を返すので、実装前でも安全に遷移できる。
+- **文法の語を増やす** → `command.rs` に variant を足す。オペレータとモーションは
+  型で分かれており、パーサ側の変更は不要。
+- `Motion` / `Target` / `SimpleAction` には M2〜M5 用の variant が既に入っている
+  (`#[allow(dead_code)]` に理由を書いてある)。実装時はその allow を外す。
+
+依存を足す前に: vello / winit / skrifa の実際のAPIは
+`~/.cache/vink/cargo/registry/src/` 下のソースで確認するのが速い。
+このリポジトリで使っているバージョンは crates.io のドキュメントより新しいことがある。
+
+## 環境・コマンド
+
+Nix flakeで環境管理(rustupは使わない)。すべて `nix develop` 経由で実行する。
+
+- ビルド: `nix develop -c cargo build`
+- 実行: `nix develop -c cargo run`
+- テスト: `nix develop -c cargo test`
+- lint / fmt: `nix develop -c cargo clippy --all-targets` / `nix develop -c cargo fmt`
+
+テストはGPU不要(パーサ・キーマップ・カーソル移動・フォント読み込み・シーン組み立て)
+なので、CIやヘッドレス環境でもそのまま走る。
+
+### ホストの rustup と混ざらないようにしている
+
+devShell は `CARGO_HOME` を `$XDG_CACHE_HOME/vink/cargo` に振り替える
+(flake.nix の shellHook)。cargo はサブプロセスの PATH 先頭に `$CARGO_HOME/bin` を
+足すため、これが `~/.cargo` のままだとホストの rustup shim が先に見つかり、
+`cargo clippy` が devShell ではなく rustup 側の古いツールチェーンで走ってしまう
+(実際に rustc 1.87 が使われ、vello の MSRV 1.88 に引っかかって止まった)。
+
+### 非NixOSホストでのGPU注意
+
+- devShell は `LD_LIBRARY_PATH` に nix のランタイムライブラリ + ホストのライブラリパス
+  を設定する(flake.nix の shellHook)。GPUドライバ(Vulkan ICDの実体)は nixpkgs 側で
+  供給できないため。外すと `FailedToCreateSurfaceForAnyBackend` で surface生成に失敗する。
+- **このパスはディストリ依存**。既定は Fedora/RHEL 系の `/usr/lib64`。
+  Debian/Ubuntu 系なら `/usr/lib/x86_64-linux-gnu` に読み替える。NixOS では不要。
+- 副作用として cargo が `libcurl.so.4: no version information available` と警告するが
+  無害(ネットワーク動作確認済み)。
+- 起動時の `Xlib: extension "GLX" missing` 警告も無害(Wayland/Vulkanで動作する)。

@@ -1,0 +1,244 @@
+//! モード別キーマップ表 (仕様書 §5)。
+//!
+//! キー割り当てはハードコードせず、`(記法, 束縛)` の表から構築する。設定ファイルで
+//! 差し替え可能な構造にしておく、という §5 の要求はこの形で満たしている
+//! (設定ファイル自体はMVP外 / §8)。
+
+use std::collections::{HashMap, HashSet};
+
+use super::command::{MotionKind, Operator, SimpleAction};
+use super::key::{Key, KeyParseError};
+use crate::mode::Mode;
+
+/// キー列に割り当てられるもの。カウントはパーサ側が管理するので、ここには持たない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bind {
+    Motion(MotionKind),
+    Operator(Operator),
+    Simple(SimpleAction),
+}
+
+/// キー列を引いた結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    /// 割り当てが確定した。
+    Bound(Bind),
+    /// より長い割り当ての接頭辞。続きの入力を待つ (`g` に対する `gg` など)。
+    Prefix,
+    /// どの割り当てにも一致しない。
+    None,
+}
+
+/// 1モード分の表。
+#[derive(Debug, Default, Clone)]
+pub struct ModeMap {
+    binds: HashMap<Vec<Key>, Bind>,
+    /// 割り当て済みキー列の真の接頭辞すべて。
+    prefixes: HashSet<Vec<Key>>,
+}
+
+impl ModeMap {
+    /// `(vim風記法, 束縛)` の並びから表を作る。
+    pub fn from_pairs(pairs: &[(&str, Bind)]) -> Result<Self, KeymapError> {
+        let mut map = Self::default();
+        for (notation, bind) in pairs {
+            map.insert(notation, *bind)?;
+        }
+        Ok(map)
+    }
+
+    /// 1つの割り当てを追加する。
+    ///
+    /// 曖昧さ (あるキー列が、割り当て済みであると同時に別の割り当ての接頭辞でもある状態)
+    /// はここで弾く。§5 が要求する「ambiguityが出ない設計」を構築時に強制するため。
+    pub fn insert(&mut self, notation: &str, bind: Bind) -> Result<(), KeymapError> {
+        let keys = Key::parse_seq(notation).map_err(KeymapError::Key)?;
+        if keys.is_empty() {
+            return Err(KeymapError::Empty);
+        }
+        if self.prefixes.contains(keys.as_slice()) {
+            return Err(KeymapError::Ambiguous(notation.to_owned()));
+        }
+        for len in 1..keys.len() {
+            if self.binds.contains_key(&keys[..len]) {
+                return Err(KeymapError::Ambiguous(notation.to_owned()));
+            }
+        }
+        for len in 1..keys.len() {
+            self.prefixes.insert(keys[..len].to_vec());
+        }
+        self.binds.insert(keys, bind);
+        Ok(())
+    }
+
+    /// キー列を引く。
+    pub fn lookup(&self, keys: &[Key]) -> Lookup {
+        if let Some(bind) = self.binds.get(keys) {
+            return Lookup::Bound(*bind);
+        }
+        if self.prefixes.contains(keys) {
+            return Lookup::Prefix;
+        }
+        Lookup::None
+    }
+}
+
+/// 全モード分のキーマップ。
+#[derive(Debug, Clone)]
+pub struct Keymap {
+    modes: HashMap<Mode, ModeMap>,
+    empty: ModeMap,
+}
+
+impl Keymap {
+    /// 仕様書 §4.1 のノーマルモード割り当てを組み込んだ既定のキーマップ。
+    ///
+    /// ドロー(M2)・ビジュアル(M4)・コマンドライン(M4)の各モードは、実装時に
+    /// ここへ表を足す。
+    pub fn build_default() -> Result<Self, KeymapError> {
+        let mut modes = HashMap::new();
+        modes.insert(Mode::Normal, ModeMap::from_pairs(NORMAL_MODE)?);
+        Ok(Self {
+            modes,
+            empty: ModeMap::default(),
+        })
+    }
+
+    /// モードに対応する表。未実装のモードでは空の表を返す。
+    pub fn mode(&self, mode: Mode) -> &ModeMap {
+        self.modes.get(&mode).unwrap_or(&self.empty)
+    }
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self::build_default().expect("既定のキーマップが不正")
+    }
+}
+
+/// ノーマルモードの割り当て (§4.1)。
+///
+/// M1 で実際に動くのはモーションのみ。オペレータ類は文法として先に置いてあり、
+/// 押すとパーサはオペレータ待ちに入る (ステータスラインにも出る) が、
+/// 対応する編集は M3 以降で実装する。
+///
+/// 未収録: `i` `a` `o` `c` (ドローモード / M2)、`v` `<C-v>` (ビジュアル / M4)、
+/// `:` (コマンドライン / M4)、`f` ヒントジャンプ (M5)、`zz` `zi` `zo` (ビュー操作)。
+/// 意味が確定していない段階で仮の束縛を置くと誤った意味を固定するため、あえて空けている。
+const NORMAL_MODE: &[(&str, Bind)] = &[
+    // モーション
+    ("h", Bind::Motion(MotionKind::Left)),
+    ("j", Bind::Motion(MotionKind::Down)),
+    ("k", Bind::Motion(MotionKind::Up)),
+    ("l", Bind::Motion(MotionKind::Right)),
+    ("w", Bind::Motion(MotionKind::NextObject)),
+    ("b", Bind::Motion(MotionKind::PrevObject)),
+    ("gg", Bind::Motion(MotionKind::ColumnStart)),
+    ("G", Bind::Motion(MotionKind::ColumnEnd)),
+    ("0", Bind::Motion(MotionKind::LineStart)),
+    ("$", Bind::Motion(MotionKind::LineEnd)),
+    // オペレータ
+    ("d", Bind::Operator(Operator::Delete)),
+    ("y", Bind::Operator(Operator::Yank)),
+    ("m", Bind::Operator(Operator::Move)),
+    ("s", Bind::Operator(Operator::Scale)),
+    ("r", Bind::Operator(Operator::Rotate)),
+    // 単発動作
+    ("p", Bind::Simple(SimpleAction::Paste { before: false })),
+    ("P", Bind::Simple(SimpleAction::Paste { before: true })),
+    ("x", Bind::Simple(SimpleAction::DeleteUnderCursor)),
+    ("u", Bind::Simple(SimpleAction::Undo)),
+    ("<C-r>", Bind::Simple(SimpleAction::Redo)),
+    (".", Bind::Simple(SimpleAction::Repeat)),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymapError {
+    Key(KeyParseError),
+    /// 空のキー列。
+    Empty,
+    /// 他の割り当てと接頭辞関係にある。
+    Ambiguous(String),
+}
+
+impl std::fmt::Display for KeymapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Key(e) => write!(f, "キー記法が不正: {e}"),
+            Self::Empty => f.write_str("キー列が空"),
+            Self::Ambiguous(s) => write!(f, "他の割り当てと接頭辞関係にあり曖昧: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for KeymapError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(s: &str) -> Vec<Key> {
+        Key::parse_seq(s).unwrap()
+    }
+
+    #[test]
+    fn 既定のキーマップが構築できる() {
+        let keymap = Keymap::build_default().expect("構築に失敗");
+        assert_eq!(
+            keymap.mode(Mode::Normal).lookup(&keys("j")),
+            Lookup::Bound(Bind::Motion(MotionKind::Down))
+        );
+    }
+
+    #[test]
+    fn 未実装モードは空の表を返す() {
+        let keymap = Keymap::default();
+        assert_eq!(keymap.mode(Mode::Draw).lookup(&keys("j")), Lookup::None);
+    }
+
+    #[test]
+    fn 複数キーの割り当ては接頭辞を報告する() {
+        let map = Keymap::default();
+        let normal = map.mode(Mode::Normal);
+        assert_eq!(normal.lookup(&keys("g")), Lookup::Prefix);
+        assert_eq!(
+            normal.lookup(&keys("gg")),
+            Lookup::Bound(Bind::Motion(MotionKind::ColumnStart))
+        );
+    }
+
+    #[test]
+    fn 未割り当てのキーはnoneになる() {
+        let map = Keymap::default();
+        assert_eq!(map.mode(Mode::Normal).lookup(&keys("Z")), Lookup::None);
+    }
+
+    #[test]
+    fn 接頭辞関係になる割り当ては拒否される() {
+        // 先に短い方を入れてから長い方
+        let mut map = ModeMap::default();
+        map.insert("d", Bind::Operator(Operator::Delete)).unwrap();
+        assert!(matches!(
+            map.insert("dd", Bind::Simple(SimpleAction::Repeat)),
+            Err(KeymapError::Ambiguous(_))
+        ));
+
+        // 先に長い方を入れてから短い方
+        let mut map = ModeMap::default();
+        map.insert("gg", Bind::Motion(MotionKind::ColumnStart))
+            .unwrap();
+        assert!(matches!(
+            map.insert("g", Bind::Operator(Operator::Delete)),
+            Err(KeymapError::Ambiguous(_))
+        ));
+    }
+
+    #[test]
+    fn 修飾キー付きの割り当てを引ける() {
+        let map = Keymap::default();
+        assert_eq!(
+            map.mode(Mode::Normal).lookup(&keys("<C-r>")),
+            Lookup::Bound(Bind::Simple(SimpleAction::Redo))
+        );
+    }
+}

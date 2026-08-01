@@ -1,0 +1,133 @@
+//! パーサが組み立てる語彙 — モーション・オペレータ・確定コマンド (仕様書 §4.1, §5)。
+//!
+//! 「オペレータ + モーション」という文法 (§1) をそのまま型にしている。
+//! M2以降で語を増やすときは、ここに variant を足して
+//! [`crate::input::keymap`] の表に1行加えるだけで済むようにしてある。
+
+use crate::mode::Mode;
+
+/// カウントを適用する前のモーション種別。キーマップ表が保持するのはこちら。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MotionKind {
+    /// `h` — 左へ1グリッド。
+    Left,
+    /// `j` — 下へ1グリッド。
+    Down,
+    /// `k` — 上へ1グリッド。
+    Up,
+    /// `l` — 右へ1グリッド。
+    Right,
+    /// `w` — 次のオブジェクトへ (M3)。
+    NextObject,
+    /// `b` — 前のオブジェクトへ (M3)。
+    PrevObject,
+    /// `gg` — 現在列(現在のx座標)の上端。
+    ColumnStart,
+    /// `G` — 現在列(現在のx座標)の下端。
+    ColumnEnd,
+    /// `0` — 現在行(現在のy座標)の左端。
+    LineStart,
+    /// `$` — 現在行(現在のy座標)の右端。
+    LineEnd,
+}
+
+impl MotionKind {
+    /// カウントを取らないモーション (`gg` `G` `0` `$`) かどうか。
+    ///
+    /// これらに前置されたカウントは M1 では捨てる。vim の `10gg` 相当を
+    /// 導入するかは未定 (§9)。
+    pub fn ignores_count(self) -> bool {
+        matches!(
+            self,
+            Self::ColumnStart | Self::ColumnEnd | Self::LineStart | Self::LineEnd
+        )
+    }
+
+    /// カウントを適用して確定したモーションにする。
+    pub fn with_count(self, count: u32) -> Motion {
+        match self {
+            Self::Left => Motion::Left(count),
+            Self::Down => Motion::Down(count),
+            Self::Up => Motion::Up(count),
+            Self::Right => Motion::Right(count),
+            Self::NextObject => Motion::NextObject(count),
+            Self::PrevObject => Motion::PrevObject(count),
+            Self::ColumnStart => Motion::ColumnStart,
+            Self::ColumnEnd => Motion::ColumnEnd,
+            Self::LineStart => Motion::LineStart,
+            Self::LineEnd => Motion::LineEnd,
+        }
+    }
+}
+
+/// カウントを適用済みのモーション。`10j` は `Motion::Down(10)` になる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion {
+    Left(u32),
+    Down(u32),
+    Up(u32),
+    Right(u32),
+    NextObject(u32),
+    PrevObject(u32),
+    ColumnStart,
+    ColumnEnd,
+    LineStart,
+    LineEnd,
+}
+
+/// 目的語としてモーション or 選択集合を取る操作 (§4.1)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Operator {
+    /// `d` — 削除。
+    Delete,
+    /// `y` — ヤンク。
+    Yank,
+    /// `m` — 移動。
+    Move,
+    /// `s` — スケール。
+    Scale,
+    /// `r` — 回転。
+    Rotate,
+}
+
+/// 目的語を取らない単発の動作。
+#[allow(dead_code, reason = "EnterMode を束縛するのは M2 (ドローモード) 以降")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimpleAction {
+    /// `u` — undo。
+    Undo,
+    /// `<C-r>` — redo。
+    Redo,
+    /// `x` — カーソル直下のオブジェクトを削除 (`d` の短縮)。
+    DeleteUnderCursor,
+    /// `p` / `P` — カーソル位置へペースト。
+    Paste { before: bool },
+    /// `.` — 直前の編集コマンドの繰り返し (M5)。
+    Repeat,
+    /// モード遷移。
+    EnterMode(Mode),
+}
+
+/// オペレータが取る目的語。
+#[allow(
+    dead_code,
+    reason = "Selection を構築するのは M4 (ビジュアルモード) 以降"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// モーションで指した範囲。
+    Motion(Motion),
+    /// 現在の選択集合 (§3.2)。ビジュアルモードからの実行で使う (M4)。
+    Selection,
+}
+
+/// パーサが1つの入力として確定させた結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// 単独のモーション。カーソルを動かす。
+    Move(Motion),
+    /// オペレータ + 目的語。
+    Apply { operator: Operator, target: Target },
+    /// 単発動作。
+    Simple(SimpleAction),
+}

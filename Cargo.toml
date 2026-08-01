@@ -1,0 +1,17 @@
+[package]
+name = "vink"
+version = "0.1.0"
+edition = "2024"
+description = "vim的なモーダル操作で描くキーボード主体のベクターお絵かきツール"
+license = "MIT"
+
+[dependencies]
+# 2D描画。kurbo / peniko は vello 経由で使う。
+vello = "0.9.0"
+# ウィンドウと入力。
+winit = "0.30.13"
+# サーフェス生成が async なので、そこだけブロックするために使う。
+pollster = "1.0.1"
+# 埋め込みフォントから字形IDと送り幅を引く。
+# vello 0.9 が内部で使っているものと同じ系列に揃えて、重複ビルドを避けている。
+skrifa = "0.42.1"
