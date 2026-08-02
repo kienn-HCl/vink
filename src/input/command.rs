@@ -91,21 +91,26 @@ pub enum Operator {
 }
 
 /// 目的語を取らない単発の動作。
-#[allow(dead_code, reason = "EnterMode を束縛するのは M2 (ドローモード) 以降")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimpleAction {
-    /// `u` — undo。
+    /// `u` — undo (M3)。
     Undo,
-    /// `<C-r>` — redo。
+    /// `<C-r>` — redo (M3)。
     Redo,
-    /// `x` — カーソル直下のオブジェクトを削除 (`d` の短縮)。
+    /// `x` — カーソル直下のオブジェクトを削除 (`d` の短縮 / M3)。
     DeleteUnderCursor,
-    /// `p` / `P` — カーソル位置へペースト。
+    /// `p` / `P` — カーソル位置へペースト (M3)。
     Paste { before: bool },
     /// `.` — 直前の編集コマンドの繰り返し (M5)。
     Repeat,
-    /// モード遷移。
+    /// ノーマルモードからのモード遷移。
     EnterMode(Mode),
+    /// ドローモードの `Space` — ペンの上げ下げ (§4.2)。
+    TogglePen,
+    /// ドローモードの `Backspace` — 直前のセグメントを取り消す (§4.2)。
+    UndoSegment,
+    /// ドローモードの `ESC` — パスを確定してノーマルへ戻る (§4.2)。
+    FinishPath,
 }
 
 /// オペレータが取る目的語。

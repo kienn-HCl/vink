@@ -7,10 +7,12 @@ pub mod text;
 
 use skrifa::raw::ReadError;
 use vello::Scene;
-use vello::kurbo::{Affine, Line, Point, Rect, Size, Stroke};
+use vello::kurbo::{Affine, BezPath, Line, Point, Rect, Size, Stroke};
 use vello::peniko::{Color, Fill};
 
+use crate::document::{Shape, Style};
 use crate::editor::Editor;
+use crate::mode::Mode;
 use text::Font;
 
 /// 埋め込みフォント。詳細と選定理由は [`text`] を参照。
@@ -40,6 +42,8 @@ pub struct Theme {
     pub status_background: Color,
     pub status_foreground: Color,
     pub status_mode: Color,
+    pub status_info: Color,
+    pub status_error: Color,
 }
 
 impl Default for Theme {
@@ -53,13 +57,15 @@ impl Default for Theme {
             status_background: Color::from_rgb8(0x2e, 0x2e, 0x34),
             status_foreground: Color::from_rgb8(0xc8, 0xc8, 0xd0),
             status_mode: Color::from_rgb8(0x7f, 0xc8, 0x6a),
+            status_info: Color::from_rgb8(0x8a, 0xb8, 0xe0),
+            status_error: Color::from_rgb8(0xe8, 0x7a, 0x70),
         }
     }
 }
 
 /// キャンバス座標と画面座標の対応。
 ///
-/// M1 はズーム・パンを持たないので、DPI 倍率のぶんだけ拡大してウィンドウ中央に置く。
+/// いまはズーム・パンを持たないので、DPI 倍率のぶんだけ拡大してウィンドウ中央に置く。
 /// `zz` `zi` `zo` (§4.1) を実装するときは、ここに zoom と offset を持たせる。
 #[derive(Debug, Clone, Copy)]
 struct Viewport {
@@ -74,6 +80,12 @@ impl Viewport {
             self.origin.x + p.x * self.zoom,
             self.origin.y + p.y * self.zoom,
         )
+    }
+
+    /// キャンバス座標で組んだ図形をそのまま渡すための変換。
+    /// 線幅もこの倍率で拡大されるので、ズームすると線も太くなる。
+    fn affine(self) -> Affine {
+        Affine::translate((self.origin.x, self.origin.y)) * Affine::scale(self.zoom)
     }
 }
 
@@ -105,24 +117,56 @@ impl Painter {
         let status_height = (STATUS_HEIGHT * scale).round();
         let canvas_area = Size::new(window.width, (window.height - status_height).max(0.0));
         // 原点を整数に丸めておくと、グリッド線が半端な位置に来てぼやけない。
+        let canvas = editor.document.canvas;
         let viewport = Viewport {
             origin: Point::new(
-                ((canvas_area.width - editor.canvas.width * scale) / 2.0).round(),
-                ((canvas_area.height - editor.canvas.height * scale) / 2.0).round(),
+                ((canvas_area.width - canvas.width * scale) / 2.0).round(),
+                ((canvas_area.height - canvas.height * scale) / 2.0).round(),
             ),
             zoom: scale,
         };
 
         self.draw_canvas(scene, editor, viewport);
+        self.draw_objects(scene, editor, viewport);
         self.draw_cursor(scene, editor, viewport, scale);
         self.draw_status_line(scene, editor, window, status_height, scale);
+    }
+
+    /// ドキュメントのオブジェクトと、作図中のパス (§3.1, §4.2)。
+    ///
+    /// 作図中のパスも確定後と同じ見た目で描く。確定前後で線が変わらないほうが、
+    /// 引いている最中の形を判断しやすい。
+    fn draw_objects(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport) {
+        let transform = viewport.affine();
+        for layer in editor.document.layers() {
+            for object in &layer.objects {
+                let Shape::Path(path) = &object.shape;
+                self.stroke_shape(scene, transform, path, &object.style);
+            }
+        }
+        if let Some(path) = editor.drawing_path() {
+            self.stroke_shape(scene, transform, path, &Style::default());
+        }
+    }
+
+    fn stroke_shape(&self, scene: &mut Scene, transform: Affine, path: &BezPath, style: &Style) {
+        if let Some(fill) = style.fill {
+            scene.fill(Fill::NonZero, transform, fill, None, path);
+        }
+        scene.stroke(
+            &Stroke::new(style.stroke_width),
+            transform,
+            style.stroke,
+            None,
+            path,
+        );
     }
 
     /// キャンバス面とグリッド (§3.3, §6)。
     fn draw_canvas(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport) {
         let top_left = viewport.to_screen(Point::ZERO);
-        let bottom_right =
-            viewport.to_screen(editor.canvas.to_rect().origin() + editor.canvas.to_vec2());
+        let canvas = editor.document.canvas;
+        let bottom_right = viewport.to_screen(Point::new(canvas.width, canvas.height));
         let paper = Rect::from_points(top_left, bottom_right);
         scene.fill(
             Fill::NonZero,
@@ -163,8 +207,8 @@ impl Painter {
             }
         };
 
-        draw_lines((editor.canvas.width / editor.grid).floor() as u32, true);
-        draw_lines((editor.canvas.height / editor.grid).floor() as u32, false);
+        draw_lines((canvas.width / editor.grid).floor() as u32, true);
+        draw_lines((canvas.height / editor.grid).floor() as u32, false);
     }
 
     /// カーソルの十字マーカー (§6)。
@@ -182,8 +226,10 @@ impl Painter {
 
     /// 最下部のステータスライン (§6)。
     ///
-    /// M1 で出すのはモード・カーソル座標・入力中のキーシーケンス。
-    /// 選択数とマクロ録画表示は対応する機能ができたときに足す (M4/M5)。
+    /// 出しているのはモード・ペンの上げ下げ・カーソル座標・入力中のキーシーケンス、
+    /// そして直前のコマンドの結果。選択数とマクロ録画表示は M4/M5 で足す。
+    ///
+    /// コマンドラインモードの間は、入力中の行だけを出す (vim と同じ)。
     fn draw_status_line(
         &self,
         scene: &mut Scene,
@@ -204,31 +250,46 @@ impl Painter {
         let size = STATUS_FONT_SIZE * scale;
         let baseline = self.font.centered_baseline(top, height, size);
         let mut x = STATUS_PADDING * scale;
+        let mut put = |text: &str, color: Color| {
+            self.font
+                .draw(scene, text, Point::new(x, baseline), size, color);
+            x += self.font.width(text, size);
+        };
 
-        let mode = editor.mode.label();
-        self.font.draw(
-            scene,
-            mode,
-            Point::new(x, baseline),
-            size,
-            self.theme.status_mode,
-        );
-        x += self.font.width(mode, size);
+        if editor.mode == Mode::Command {
+            // 末尾の `_` は入力位置。カーソル点滅は持っていない。
+            put(
+                &format!(":{}_", editor.command_line()),
+                self.theme.status_foreground,
+            );
+            return;
+        }
+
+        put(editor.mode.label(), self.theme.status_mode);
+        if editor.pen_down() == Some(false) {
+            // ペンが上がっていることは形に現れないので、ここでしか分からない。
+            put(" (pen up)", self.theme.status_mode);
+        }
 
         let cursor = editor.cursor();
-        let rest = format!(
-            " | ({}, {}) | {}",
-            cursor.x.round() as i64,
-            cursor.y.round() as i64,
-            editor.parser.pending_display(),
-        );
-        self.font.draw(
-            scene,
-            &rest,
-            Point::new(x, baseline),
-            size,
+        put(
+            &format!(
+                " | ({}, {}) | {}",
+                cursor.x.round() as i64,
+                cursor.y.round() as i64,
+                editor.parser.pending_display(),
+            ),
             self.theme.status_foreground,
         );
+
+        if let Some(message) = editor.message() {
+            let color = if message.is_error {
+                self.theme.status_error
+            } else {
+                self.theme.status_info
+            };
+            put(&format!("  {}", message.text), color);
+        }
     }
 }
 

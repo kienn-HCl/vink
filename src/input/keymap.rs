@@ -93,11 +93,12 @@ pub struct Keymap {
 impl Keymap {
     /// 仕様書 §4.1 のノーマルモード割り当てを組み込んだ既定のキーマップ。
     ///
-    /// ドロー(M2)・ビジュアル(M4)・コマンドライン(M4)の各モードは、実装時に
-    /// ここへ表を足す。
+    /// ビジュアルモード (M4) は実装時にここへ表を足す。コマンドラインモードは
+    /// 文字入力そのものを受け取るので、キーマップ表を持たない。
     pub fn build_default() -> Result<Self, KeymapError> {
         let mut modes = HashMap::new();
         modes.insert(Mode::Normal, ModeMap::from_pairs(NORMAL_MODE)?);
+        modes.insert(Mode::Draw, ModeMap::from_pairs(DRAW_MODE)?);
         Ok(Self {
             modes,
             empty: ModeMap::default(),
@@ -118,12 +119,11 @@ impl Default for Keymap {
 
 /// ノーマルモードの割り当て (§4.1)。
 ///
-/// M1 で実際に動くのはモーションのみ。オペレータ類は文法として先に置いてあり、
-/// 押すとパーサはオペレータ待ちに入る (ステータスラインにも出る) が、
-/// 対応する編集は M3 以降で実装する。
+/// オペレータ類は文法として先に置いてある。押すとパーサはオペレータ待ちに入る
+/// (ステータスラインにも出る) が、対応する編集は M3 以降で実装する。
 ///
-/// 未収録: `i` `a` `o` `c` (ドローモード / M2)、`v` `<C-v>` (ビジュアル / M4)、
-/// `:` (コマンドライン / M4)、`f` ヒントジャンプ (M5)、`zz` `zi` `zo` (ビュー操作)。
+/// 未収録: `a` `o` `c` (ドローモードの他の入り方。対象オブジェクトを指す仕組みが要るので M3)、
+/// `v` `<C-v>` (ビジュアル / M4)、`f` ヒントジャンプ (M5)、`zz` `zi` `zo` (ビュー操作)。
 /// 意味が確定していない段階で仮の束縛を置くと誤った意味を固定するため、あえて空けている。
 const NORMAL_MODE: &[(&str, Bind)] = &[
     // モーション
@@ -150,6 +150,26 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("u", Bind::Simple(SimpleAction::Undo)),
     ("<C-r>", Bind::Simple(SimpleAction::Redo)),
     (".", Bind::Simple(SimpleAction::Repeat)),
+    // モード遷移
+    ("i", Bind::Simple(SimpleAction::EnterMode(Mode::Draw))),
+    (":", Bind::Simple(SimpleAction::EnterMode(Mode::Command))),
+];
+
+/// ドローモードの割り当て (§4.2)。
+///
+/// hjkl はノーマルモードと同じモーションだが、ドローモードでは
+/// 「カーソルを動かしつつ直線セグメントを引く」意味になる。同じモーションを
+/// モードが読み替える形にしてあるので、モーションを増やしても両モードに効く。
+///
+/// 未収録: `R` 矩形 / `C` 円 (図形挿入 / M6)、`~` ベジェ化 (§8)。
+const DRAW_MODE: &[(&str, Bind)] = &[
+    ("h", Bind::Motion(MotionKind::Left)),
+    ("j", Bind::Motion(MotionKind::Down)),
+    ("k", Bind::Motion(MotionKind::Up)),
+    ("l", Bind::Motion(MotionKind::Right)),
+    ("<Space>", Bind::Simple(SimpleAction::TogglePen)),
+    ("<BS>", Bind::Simple(SimpleAction::UndoSegment)),
+    ("<Esc>", Bind::Simple(SimpleAction::FinishPath)),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,8 +212,25 @@ mod tests {
 
     #[test]
     fn 未実装モードは空の表を返す() {
+        // ビジュアルモードは M4。表が無くても引ける (遷移できても何も起きない) ことを保つ。
         let keymap = Keymap::default();
-        assert_eq!(keymap.mode(Mode::Draw).lookup(&keys("j")), Lookup::None);
+        assert_eq!(keymap.mode(Mode::Visual).lookup(&keys("j")), Lookup::None);
+    }
+
+    #[test]
+    fn ドローモードは同じhjklを別の意味で持つ() {
+        // 表はモードごとに独立している。意味の読み替えはエディタ側が行う (§4.2)。
+        let keymap = Keymap::default();
+        assert_eq!(
+            keymap.mode(Mode::Draw).lookup(&keys("j")),
+            Lookup::Bound(Bind::Motion(MotionKind::Down))
+        );
+        assert_eq!(
+            keymap.mode(Mode::Draw).lookup(&keys("<Space>")),
+            Lookup::Bound(Bind::Simple(SimpleAction::TogglePen))
+        );
+        // ノーマルモード専用の割り当ては引けない
+        assert_eq!(keymap.mode(Mode::Draw).lookup(&keys("gg")), Lookup::None);
     }
 
     #[test]

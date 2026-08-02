@@ -4,10 +4,12 @@
 //! ノーマルモードのカーソル移動、ステータスライン。
 
 mod app;
+mod document;
 mod editor;
 mod input;
 mod mode;
 mod render;
+mod svg;
 
 use std::error::Error;
 

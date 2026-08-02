@@ -18,7 +18,7 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::editor::Editor;
-use crate::input::{Outcome, from_winit};
+use crate::input::from_winit;
 use crate::render::Painter;
 
 /// ウィンドウの初期サイズ (論理px)。既定のキャンバス 800x600 とステータスラインが収まる大きさ。
@@ -65,16 +65,14 @@ impl App {
     }
 
     /// 1打鍵を処理する。再描画が必要なら true。
+    ///
+    /// 未確定・破棄・未割り当てのいずれでもステータスラインの表示は変わるので、
+    /// キーを解釈できた時点で再描画する。
     fn handle_key(&mut self, event: &winit::event::KeyEvent) -> bool {
         let Some(key) = from_winit::translate(event, self.modifiers) else {
             return false;
         };
-        let mode = self.editor.mode;
-        match self.editor.parser.feed(key, mode) {
-            Outcome::Command(command) => self.editor.apply(command),
-            // 未確定・破棄・未割り当てのいずれもステータスラインの表示が変わる。
-            Outcome::Pending | Outcome::Cancelled | Outcome::Unbound => {}
-        }
+        self.editor.feed_key(key);
         true
     }
 
@@ -230,6 +228,10 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 let window = window.clone();
                 if self.handle_key(&event) {
+                    if self.editor.should_quit() {
+                        event_loop.exit();
+                        return;
+                    }
                     window.request_redraw();
                 }
             }
