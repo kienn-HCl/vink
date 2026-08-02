@@ -99,6 +99,7 @@ impl Keymap {
         let mut modes = HashMap::new();
         modes.insert(Mode::Normal, ModeMap::from_pairs(NORMAL_MODE)?);
         modes.insert(Mode::Draw, ModeMap::from_pairs(DRAW_MODE)?);
+        modes.insert(Mode::Visual, ModeMap::from_pairs(VISUAL_MODE)?);
         Ok(Self {
             modes,
             empty: ModeMap::default(),
@@ -143,6 +144,8 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("m", Bind::Operator(Operator::Move)),
     ("s", Bind::Operator(Operator::Scale)),
     ("r", Bind::Operator(Operator::Rotate)),
+    ("S", Bind::Operator(Operator::ScaleAtCenter)),
+    ("R", Bind::Operator(Operator::RotateAtCenter)),
     // 単発動作
     (
         "p",
@@ -156,6 +159,44 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     // モード遷移
     ("i", Bind::Simple(SimpleAction::EnterMode(Mode::Draw))),
     (":", Bind::Simple(SimpleAction::EnterMode(Mode::Command))),
+    ("v", Bind::Simple(SimpleAction::VisualTouch)),
+    ("<C-v>", Bind::Simple(SimpleAction::VisualBlock)),
+    // 変形中だけ意味を持つ。変形していないときは何も起きない。
+    ("+", Bind::Simple(SimpleAction::ScaleUniform { grow: true })),
+    (
+        "-",
+        Bind::Simple(SimpleAction::ScaleUniform { grow: false }),
+    ),
+    ("<CR>", Bind::Simple(SimpleAction::ConfirmTransform)),
+    ("<Esc>", Bind::Simple(SimpleAction::CancelTransform)),
+];
+
+/// ビジュアルモードの割り当て (§4.3)。
+///
+/// モーションはノーマルモードと同じ。違うのは、通った経路が掠めたオブジェクトが
+/// 選択に積まれること (`v`) と、オペレータが目的語を取らずに即実行されることだけ。
+/// オペレータの即実行はパーサが引き受ける。
+///
+/// 未収録: `f` ヒントジャンプ (M5)、`gv` (M6)。
+const VISUAL_MODE: &[(&str, Bind)] = &[
+    ("h", Bind::Motion(MotionKind::Left)),
+    ("j", Bind::Motion(MotionKind::Down)),
+    ("k", Bind::Motion(MotionKind::Up)),
+    ("l", Bind::Motion(MotionKind::Right)),
+    ("w", Bind::Motion(MotionKind::NextObject)),
+    ("b", Bind::Motion(MotionKind::PrevObject)),
+    ("gg", Bind::Motion(MotionKind::ColumnStart)),
+    ("G", Bind::Motion(MotionKind::ColumnEnd)),
+    ("0", Bind::Motion(MotionKind::LineStart)),
+    ("$", Bind::Motion(MotionKind::LineEnd)),
+    ("d", Bind::Operator(Operator::Delete)),
+    ("y", Bind::Operator(Operator::Yank)),
+    ("m", Bind::Operator(Operator::Move)),
+    ("s", Bind::Operator(Operator::Scale)),
+    ("r", Bind::Operator(Operator::Rotate)),
+    ("S", Bind::Operator(Operator::ScaleAtCenter)),
+    ("R", Bind::Operator(Operator::RotateAtCenter)),
+    ("<Esc>", Bind::Simple(SimpleAction::CancelVisual)),
 ];
 
 /// ドローモードの割り当て (§4.2、頂点方式)。
@@ -215,10 +256,10 @@ mod tests {
     }
 
     #[test]
-    fn 未実装モードは空の表を返す() {
-        // ビジュアルモードは M4。表が無くても引ける (遷移できても何も起きない) ことを保つ。
+    fn 表を持たないモードは空の表を返す() {
+        // コマンドラインモードは文字入力をそのまま受けるのでキーマップを持たない。
         let keymap = Keymap::default();
-        assert_eq!(keymap.mode(Mode::Visual).lookup(&keys("j")), Lookup::None);
+        assert_eq!(keymap.mode(Mode::Command).lookup(&keys("j")), Lookup::None);
     }
 
     #[test]

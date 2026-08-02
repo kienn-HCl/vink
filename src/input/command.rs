@@ -84,10 +84,21 @@ pub enum Operator {
     Yank,
     /// `m` — 移動。
     Move,
-    /// `s` — スケール。
+    /// `s` — スケール。基準点はカーソル。
     Scale,
-    /// `r` — 回転。
+    /// `r` — 回転。基準点はカーソル。
     Rotate,
+    /// `S` — スケール。基準点は対象自身の中心 (§4.1)。
+    ScaleAtCenter,
+    /// `R` — 回転。基準点は対象自身の中心 (§4.1)。
+    RotateAtCenter,
+}
+
+impl Operator {
+    /// 変形の基準点を対象自身の中心に取るか。小文字はカーソル、大文字は対象中心。
+    pub fn pivots_at_center(self) -> bool {
+        matches!(self, Self::ScaleAtCenter | Self::RotateAtCenter)
+    }
 }
 
 /// 目的語を取らない単発の動作。
@@ -105,6 +116,18 @@ pub enum SimpleAction {
     Repeat,
     /// ノーマルモードからのモード遷移。
     EnterMode(Mode),
+    /// `v` — 通過したオブジェクトを積み上げる選択を始める (§4.3)。
+    VisualTouch,
+    /// `<C-v>` — 矩形に完全に含まれるものを選ぶ選択を始める (§4.3)。
+    VisualBlock,
+    /// ビジュアルモードの `ESC` — 選択を捨ててノーマルへ戻る。
+    CancelVisual,
+    /// 変形中の `+` / `-` — 縦横まとめて拡大・縮小する (§4.1)。
+    ScaleUniform { grow: bool },
+    /// 変形中の `Enter` — 変形を確定する。
+    ConfirmTransform,
+    /// 変形中の `ESC` — 変形を取り消す。
+    CancelTransform,
     /// ドローモードの `Space` — カーソル位置に頂点を打つ (§4.2)。
     PlaceVertex,
     /// ドローモードの `Backspace` — 直前の頂点を取り消す (§4.2)。
@@ -146,6 +169,7 @@ pub enum Command {
     Move(Motion),
     /// オペレータ + 目的語。
     Apply { operator: Operator, target: Target },
-    /// 単発動作。
-    Simple(SimpleAction),
+    /// 単発動作。カウントは前置された数(無指定なら1)。
+    /// `25+` の 25 や、将来の `<count>@<reg>` (§4.1) の回数がここに入る。
+    Simple { action: SimpleAction, count: u32 },
 }

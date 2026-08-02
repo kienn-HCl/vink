@@ -112,11 +112,11 @@ impl Parser {
                 self.reset();
                 Outcome::Unbound
             }
-            Lookup::Bound(bind) => self.apply(bind),
+            Lookup::Bound(bind) => self.apply(bind, mode),
         }
     }
 
-    fn apply(&mut self, bind: Bind) -> Outcome {
+    fn apply(&mut self, bind: Bind, mode: Mode) -> Outcome {
         match bind {
             Bind::Motion(kind) => {
                 let count = if kind.ignores_count() {
@@ -136,6 +136,15 @@ impl Parser {
                 Outcome::Command(command)
             }
             Bind::Operator(operator) => {
+                // ビジュアルモードでは選択が既にできているので、オペレータは
+                // 目的語を待たずにその場で実行される (§4.3)。
+                if mode == Mode::Visual {
+                    self.reset();
+                    return Outcome::Command(Command::Apply {
+                        operator,
+                        target: Target::Selection,
+                    });
+                }
                 match self.operator {
                     // 同じオペレータを重ねると目的語を省略した形になり、暗黙の対象
                     // (選択集合、空ならカーソル直下) を採る。vim の `dd` と同型 (§3.2)。
@@ -163,8 +172,9 @@ impl Parser {
                     self.reset();
                     return Outcome::Unbound;
                 }
+                let count = self.effective_count();
                 self.reset();
-                Outcome::Command(Command::Simple(action))
+                Outcome::Command(Command::Simple { action, count })
             }
         }
     }
@@ -299,15 +309,24 @@ mod tests {
     fn 単発動作を確定できる() {
         assert_eq!(
             feed("u"),
-            Outcome::Command(Command::Simple(SimpleAction::Undo))
+            Outcome::Command(Command::Simple {
+                action: SimpleAction::Undo,
+                count: 1,
+            })
         );
         assert_eq!(
             feed("<C-r>"),
-            Outcome::Command(Command::Simple(SimpleAction::Redo))
+            Outcome::Command(Command::Simple {
+                action: SimpleAction::Redo,
+                count: 1,
+            })
         );
         assert_eq!(
             feed("x"),
-            Outcome::Command(Command::Simple(SimpleAction::DeleteUnderCursor))
+            Outcome::Command(Command::Simple {
+                action: SimpleAction::DeleteUnderCursor,
+                count: 1,
+            })
         );
     }
 
@@ -326,10 +345,16 @@ mod tests {
 
     #[test]
     fn 何も溜まっていないescは表を引く() {
-        // ノーマルモードでは <Esc> は未割り当てなので Unbound になる。
-        // ドローモード (M2) が <Esc> を束縛できるように、パーサは握り潰さない。
+        // パーサは ESC を握り潰さないので、モードごとに別の意味を割り当てられる。
+        // ノーマルモードでは変形の取り消し (変形中でなければ何も起きない)。
         let mut parser = Parser::default();
-        assert_eq!(feed_into(&mut parser, "<Esc>"), Outcome::Unbound);
+        assert_eq!(
+            feed_into(&mut parser, "<Esc>"),
+            Outcome::Command(Command::Simple {
+                action: SimpleAction::CancelTransform,
+                count: 1,
+            })
+        );
     }
 
     #[test]

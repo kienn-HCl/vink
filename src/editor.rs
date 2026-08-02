@@ -3,10 +3,9 @@
 //! モードごとの状態 (作図中のパス、コマンドラインの入力) もここが持つ。
 //! 選択集合 (§3.2) と undoツリー (§3.1) は M3 で足す。
 
-use std::ops::Range;
 use std::path::PathBuf;
 
-use vello::kurbo::{BezPath, Line, PathEl, Point};
+use vello::kurbo::{Affine, BezPath, Line, PathEl, Point, Rect, Size, Vec2};
 
 use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
 use crate::history::{Command as EditCommand, CommandKind, History};
@@ -45,6 +44,81 @@ pub struct Message {
     pub is_error: bool,
 }
 
+/// ビジュアルモードの2種類 (§4.3)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualKind {
+    /// `v` — 通過したオブジェクトを積み上げていく。
+    Touch,
+    /// `<C-v>` — アンカーとカーソルの矩形に完全に含まれるものを選ぶ。
+    Block,
+}
+
+/// ビジュアルモード中だけ存在する状態 (§4.3)。
+#[derive(Debug, Clone, Copy)]
+struct VisualState {
+    kind: VisualKind,
+    /// `<C-v>` の矩形の基準。`v` では使わない。
+    anchor: Point,
+}
+
+/// 変形の実行中だけ存在する状態 (§4.1 の `m` `s` `r` `S` `R`)。
+///
+/// 確定するまではドキュメントを直接書き換えてプレビューにし、履歴には積まない。
+/// `Enter` でいったん元に戻してから、最終的な変換を1つのコマンドとして積む。
+#[derive(Debug, Clone)]
+struct PendingTransform {
+    operator: Operator,
+    /// 変形の基準点。小文字はカーソル、大文字は対象自身の中心 (§4.1)。
+    pivot: Point,
+    targets: Vec<ObjectId>,
+    /// 変形前の姿。プレビューの作り直しと取り消しに使う。
+    originals: Vec<Object>,
+    /// 開始時のカーソル。`m` の取り消しでここへ戻す。
+    origin_cursor: Point,
+    /// `m` の移動量。
+    delta: Vec2,
+    /// `s` の倍率。軸ごとに持つ。
+    scale: Vec2,
+    /// `r` の回転角 (度)。
+    angle: f64,
+}
+
+impl PendingTransform {
+    /// いま指定されている変形。
+    fn affine(&self) -> Affine {
+        let around = |inner: Affine| {
+            Affine::translate(self.pivot.to_vec2())
+                * inner
+                * Affine::translate(-self.pivot.to_vec2())
+        };
+        match self.operator {
+            Operator::Move => Affine::translate(self.delta),
+            Operator::Scale | Operator::ScaleAtCenter => {
+                around(Affine::scale_non_uniform(self.scale.x, self.scale.y))
+            }
+            Operator::Rotate | Operator::RotateAtCenter => {
+                around(Affine::rotate(self.angle.to_radians()))
+            }
+            // 変形以外のオペレータはここへ来ない。
+            Operator::Delete | Operator::Yank => Affine::IDENTITY,
+        }
+    }
+
+    /// ステータスラインに出す、いまの変形量。
+    fn label(&self) -> String {
+        match self.operator {
+            Operator::Move => format!("MOVE {:+}, {:+}", self.delta.x, self.delta.y),
+            Operator::Scale | Operator::ScaleAtCenter => format!(
+                "SCALE {}%, {}%",
+                (self.scale.x * 100.0).round(),
+                (self.scale.y * 100.0).round()
+            ),
+            Operator::Rotate | Operator::RotateAtCenter => format!("ROTATE {:+}deg", self.angle),
+            Operator::Delete | Operator::Yank => String::new(),
+        }
+    }
+}
+
 /// ドローモード中だけ存在する状態 (§4.2、頂点方式)。
 ///
 /// hjkl は移動だけで線を確定せず、`Space` を押した位置が頂点になる。
@@ -68,8 +142,12 @@ pub struct Editor {
     pub parser: Parser,
     /// undoツリー (§3.1)。ドキュメントへの編集はすべてここを通す。
     history: History,
-    /// 選択集合 (§3.2)。カーソルとは別に保持する。ビジュアルモード (M4) が埋める。
+    /// 選択集合 (§3.2)。カーソルとは別に保持する。
     selection: Vec<ObjectId>,
+    /// ビジュアルモード中だけ存在する状態 (§4.3)。
+    visual: Option<VisualState>,
+    /// 変形の実行中だけ存在する状態 (§4.1)。
+    transform: Option<PendingTransform>,
     register: Option<Register>,
     draw: Option<DrawState>,
     /// コマンドラインモードで入力中の文字列 (`:` は含まない)。
@@ -90,6 +168,8 @@ impl Default for Editor {
             parser: Parser::default(),
             history: History::default(),
             selection: Vec::new(),
+            visual: None,
+            transform: None,
             register: None,
             draw: None,
             command_line: String::new(),
@@ -152,12 +232,12 @@ impl Editor {
     pub fn apply(&mut self, command: Command) {
         match command {
             Command::Move(motion) => self.move_cursor(motion),
-            Command::Simple(action) => self.apply_simple(action),
+            Command::Simple { action, count } => self.apply_simple(action, count),
             Command::Apply { operator, target } => self.apply_operator(operator, target),
         }
     }
 
-    fn apply_simple(&mut self, action: SimpleAction) {
+    fn apply_simple(&mut self, action: SimpleAction, count: u32) {
         match action {
             SimpleAction::EnterMode(Mode::Draw) => self.start_path(),
             SimpleAction::EnterMode(Mode::Command) => {
@@ -173,9 +253,88 @@ impl Editor {
             SimpleAction::Redo => self.redo(),
             SimpleAction::DeleteUnderCursor => self.delete_under_cursor(),
             SimpleAction::Paste(handle) => self.paste(handle),
+            SimpleAction::VisualTouch => self.start_visual(VisualKind::Touch),
+            SimpleAction::VisualBlock => self.start_visual(VisualKind::Block),
+            SimpleAction::CancelVisual => {
+                self.selection.clear();
+                self.leave_visual();
+            }
+            SimpleAction::ScaleUniform { grow } => {
+                self.adjust_scale_uniform(if grow { 1.0 } else { -1.0 }, count);
+            }
+            SimpleAction::ConfirmTransform => self.confirm_transform(),
+            SimpleAction::CancelTransform => self.cancel_transform(),
             // ドットリピートは M5。
             SimpleAction::Repeat => {}
         }
+    }
+
+    // --- ビジュアルモード (§4.3) ---
+
+    /// 選択中のオブジェクトの ID。描画とステータス表示に使う。
+    pub fn selection(&self) -> &[ObjectId] {
+        &self.selection
+    }
+
+    /// `<C-v>` の選択矩形。描画に使う。
+    pub fn visual_rect(&self) -> Option<Rect> {
+        let visual = self.visual?;
+        (visual.kind == VisualKind::Block).then(|| Rect::from_points(visual.anchor, self.cursor))
+    }
+
+    /// `v` / `<C-v>` — ビジュアルモードに入る。
+    fn start_visual(&mut self, kind: VisualKind) {
+        self.selection.clear();
+        self.visual = Some(VisualState {
+            kind,
+            anchor: self.cursor,
+        });
+        self.mode = Mode::Visual;
+        if kind == VisualKind::Touch {
+            // 押した時点でカーソル直下にあるものは選択に入る (§4.3)。
+            self.extend_selection_along(&[self.cursor]);
+        }
+    }
+
+    /// 経路が掠めたオブジェクトを選択に加える。`<C-v>` では矩形から選び直す。
+    fn extend_selection_along(&mut self, path: &[Point]) {
+        let Some(visual) = self.visual else {
+            return;
+        };
+        match visual.kind {
+            VisualKind::Touch => {
+                let mut from = self.cursor;
+                let mut found = Vec::new();
+                for &to in path {
+                    found.extend(self.objects_along(from, to));
+                    from = to;
+                }
+                for z in found {
+                    if let Some(object) = self.document.object_at_z(z)
+                        && !self.selection.contains(&object.id)
+                    {
+                        self.selection.push(object.id);
+                    }
+                }
+            }
+            VisualKind::Block => {
+                // 矩形は動かすたびに引き直すので、選択も毎回作り直す。
+                let cursor = path.last().copied().unwrap_or(self.cursor);
+                let rect = Rect::from_points(visual.anchor, cursor);
+                self.selection = self
+                    .document
+                    .objects_in_z_order()
+                    .filter(|object| object.is_within(rect))
+                    .map(|object| object.id)
+                    .collect();
+            }
+        }
+    }
+
+    /// ビジュアルモードを抜ける。選択を残すかどうかは呼び出し側が決める。
+    fn leave_visual(&mut self) {
+        self.visual = None;
+        self.mode = Mode::Normal;
     }
 
     // --- オブジェクトを対象に取る操作 (§3.2, §4.1) ---
@@ -197,48 +356,86 @@ impl Editor {
         best.map(|(z, _)| z)
     }
 
-    /// `w` / `b` の飛び先。
-    ///
-    /// カーソルがオブジェクトに乗っていれば、そこを起点に数える。
-    /// 乗っていなければ `w` は先頭から、`b` は末尾から数える。
-    fn jump_target(&self, forward: bool, count: u32) -> Option<ZIndex> {
+    /// `w` / `b` を1つぶん進めた先。`from` は起点となるオブジェクト (無ければ `None`)。
+    fn step_object(&self, from: Option<ZIndex>, forward: bool) -> Option<ZIndex> {
         let len = self.document.object_count();
         if len == 0 {
             return None;
         }
-        let count = count.max(1) as usize;
-        let under = self.object_under_cursor();
-        Some(if forward {
-            let start = under.map_or(0, |z| z + 1);
-            (start + count - 1).min(len - 1)
+        let next = if forward {
+            from.map_or(0, |z| z + 1).min(len - 1)
         } else {
-            under.unwrap_or(len).saturating_sub(count)
-        })
+            from.unwrap_or(len).saturating_sub(1)
+        };
+        (Some(next) != from).then_some(next)
     }
 
-    /// オペレータがモーションで指す対象の範囲。
+    /// モーションが辿る経路。カーソルからの中継点を順に並べる。
     ///
-    /// `dw` は「次のオブジェクトを削除」、`d3w` なら次の3つ (§4.1)。
-    /// hjkl のような位置モーションは対象を作らない。2D では「カーソルからそこまで」が
-    /// 何を含むのか決まっていないため (§9)。
-    fn motion_range(&self, motion: Motion) -> Option<Range<ZIndex>> {
-        let len = self.document.object_count();
-        if len == 0 {
-            return None;
+    /// 位置モーションは行き先1点だけ。`w` / `b` はカウントぶん1つずつ辿るので、
+    /// 中間のオブジェクトも経路に載る。通過ルール (§4.1) はこの経路を線分の列とみなす。
+    fn motion_path(&self, motion: Motion) -> Vec<Point> {
+        let step = |count: u32| f64::from(count) * self.grid;
+        let canvas = self.document.canvas;
+        let from = self.cursor;
+        let single = |point: Point| vec![self.clamp_to_grid(point)];
+        match motion {
+            Motion::Left(n) => single(Point::new(from.x - step(n), from.y)),
+            Motion::Right(n) => single(Point::new(from.x + step(n), from.y)),
+            Motion::Up(n) => single(Point::new(from.x, from.y - step(n))),
+            Motion::Down(n) => single(Point::new(from.x, from.y + step(n))),
+            // 縦の端は x を、横の端は y を保つ。4つで軸対称の組になる。
+            // キャンバスの角へは `gg0` / `G$` のように2つ重ねて届く。
+            Motion::ColumnStart => single(Point::new(from.x, 0.0)),
+            Motion::ColumnEnd => single(Point::new(from.x, canvas.height)),
+            Motion::LineStart => single(Point::new(0.0, from.y)),
+            Motion::LineEnd => single(Point::new(canvas.width, from.y)),
+            Motion::NextObject(count) | Motion::PrevObject(count) => {
+                let forward = matches!(motion, Motion::NextObject(_));
+                let mut points = Vec::new();
+                let mut at = self.object_under_cursor();
+                for _ in 0..count.max(1) {
+                    let Some(z) = self.step_object(at, forward) else {
+                        break;
+                    };
+                    let Some(object) = self.document.object_at_z(z) else {
+                        break;
+                    };
+                    points.push(self.clamp_to_grid(object.anchor()));
+                    at = Some(z);
+                }
+                points
+            }
         }
-        let under = self.object_under_cursor();
-        let range = match motion {
-            Motion::NextObject(count) => {
-                let start = under.map_or(0, |z| z + 1);
-                start..(start + count.max(1) as usize).min(len)
+    }
+
+    /// 線分が掠めたオブジェクト (§4.1 の通過ルール)。
+    fn objects_along(&self, from: Point, to: Point) -> Vec<ZIndex> {
+        let line = Line::new(from, to);
+        self.document
+            .objects_in_z_order()
+            .enumerate()
+            .filter(|(_, object)| object.distance_to_line(line) <= HIT_RADIUS)
+            .map(|(z, _)| z)
+            .collect()
+    }
+
+    /// オペレータがモーションで指す対象 (§4.1 の通過ルール)。
+    ///
+    /// カーソルが辿る経路を線分の列とみなし、掠めたオブジェクトすべてを対象にする。
+    /// `v` + 同じモーション + オペレータ と同じ結果になる。
+    fn motion_targets(&self, motion: Motion) -> Vec<ZIndex> {
+        let mut found = Vec::new();
+        let mut from = self.cursor;
+        for to in self.motion_path(motion) {
+            for z in self.objects_along(from, to) {
+                if !found.contains(&z) {
+                    found.push(z);
+                }
             }
-            Motion::PrevObject(count) => {
-                let end = under.unwrap_or(len);
-                end.saturating_sub(count.max(1) as usize)..end
-            }
-            _ => return None,
-        };
-        (range.start < range.end).then_some(range)
+            from = to;
+        }
+        found
     }
 
     /// オペレータの対象を z順の位置で返す。
@@ -254,10 +451,7 @@ impl Editor {
 
     fn collect_target(&self, target: Target) -> Vec<ZIndex> {
         match target {
-            Target::Motion(motion) => self
-                .motion_range(motion)
-                .map(Vec::from_iter)
-                .unwrap_or_default(),
+            Target::Motion(motion) => self.motion_targets(motion),
             Target::Selection => {
                 if self.selection.is_empty() {
                     self.object_under_cursor().into_iter().collect()
@@ -273,14 +467,24 @@ impl Editor {
 
     fn apply_operator(&mut self, operator: Operator, target: Target) {
         let targets = self.resolve_target(target);
+        // ビジュアルモードから実行した場合は、対象の有無によらずノーマルへ戻る (§4.3)。
+        if self.visual.is_some() {
+            self.leave_visual();
+        }
+        // 対象が決まった時点で選択は役目を終える。vim と同じく、オペレータの実行で
+        // 選択は消費される。選び直しは `gv` (M6) で復元できるようにする。
+        self.selection.clear();
         if targets.is_empty() {
             return;
         }
         match operator {
             Operator::Delete => self.delete_at(&targets),
             Operator::Yank => self.yank_at(&targets),
-            // 変形系は数値の指定方法込みで M4。
-            Operator::Move | Operator::Scale | Operator::Rotate => {}
+            Operator::Move
+            | Operator::Scale
+            | Operator::Rotate
+            | Operator::ScaleAtCenter
+            | Operator::RotateAtCenter => self.start_transform(operator, &targets),
         }
     }
 
@@ -296,7 +500,6 @@ impl Editor {
         if placements.is_empty() {
             return;
         }
-        self.selection.clear();
         self.history.push(
             EditCommand::new(CommandKind::Delete(placements)),
             &mut self.document,
@@ -362,6 +565,148 @@ impl Editor {
             EditCommand::new(CommandKind::Insert(placements)),
             &mut self.document,
         );
+    }
+
+    // --- 変形 (§4.1 の `m` `s` `r` `S` `R`) ---
+
+    /// 変形中なら、いまの量を示すラベル。ステータスラインに出す。
+    pub fn transform_label(&self) -> Option<String> {
+        self.transform.as_ref().map(PendingTransform::label)
+    }
+
+    fn start_transform(&mut self, operator: Operator, targets: &[ZIndex]) {
+        let originals: Vec<Object> = targets
+            .iter()
+            .filter_map(|&z| self.document.object_at_z(z).cloned())
+            .collect();
+        if originals.is_empty() {
+            return;
+        }
+        // 大文字は対象自身の中心、小文字はカーソルを基準点にする (§4.1)。
+        let pivot = if operator.pivots_at_center() {
+            let bounds = originals
+                .iter()
+                .map(Object::bounding_box)
+                .reduce(|a, b| a.union(b))
+                .unwrap_or_default();
+            Point::new((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0)
+        } else {
+            self.cursor
+        };
+        self.transform = Some(PendingTransform {
+            operator,
+            pivot,
+            targets: originals.iter().map(|object| object.id).collect(),
+            originals,
+            origin_cursor: self.cursor,
+            delta: Vec2::ZERO,
+            scale: Vec2::new(1.0, 1.0),
+            angle: 0.0,
+        });
+    }
+
+    /// 変形中のモーション入力。量の指定になり、カーソルは (`m` を除いて) 動かない。
+    /// 変形中でなければ `false` を返し、呼び出し側が通常の移動として扱う。
+    fn adjust_transform(&mut self, motion: Motion) -> bool {
+        let grid = self.grid;
+        let Some(pending) = self.transform.as_mut() else {
+            return false;
+        };
+        // 変形量は「1押し=1単位、カウントで倍数」。移動のカウントと同じ文法 (§5)。
+        let (dx, dy, count) = match motion {
+            Motion::Left(n) => (-1.0, 0.0, n),
+            Motion::Right(n) => (1.0, 0.0, n),
+            Motion::Up(n) => (0.0, -1.0, n),
+            Motion::Down(n) => (0.0, 1.0, n),
+            // 位置を飛ばすモーションは変形量にならない。
+            _ => return true,
+        };
+        let count = f64::from(count.max(1));
+        match pending.operator {
+            Operator::Move => pending.delta += Vec2::new(dx, dy) * count * grid,
+            Operator::Scale | Operator::ScaleAtCenter => {
+                // hjkl は軸別。1押し 1%。
+                pending.scale.x += dx * count / 100.0;
+                pending.scale.y += dy * count / 100.0;
+            }
+            // h/l で±。1押し 1度。上下は回転に使わない。
+            Operator::Rotate | Operator::RotateAtCenter => pending.angle += dx * count,
+            Operator::Delete | Operator::Yank => {}
+        }
+        self.refresh_transform_preview();
+        true
+    }
+
+    /// `+` / `-` — スケールを縦横まとめて増減する。
+    fn adjust_scale_uniform(&mut self, sign: f64, count: u32) {
+        let Some(pending) = self.transform.as_mut() else {
+            return;
+        };
+        if !matches!(pending.operator, Operator::Scale | Operator::ScaleAtCenter) {
+            return;
+        }
+        let amount = sign * f64::from(count.max(1)) / 100.0;
+        pending.scale.x += amount;
+        pending.scale.y += amount;
+        self.refresh_transform_preview();
+    }
+
+    /// プレビューを作り直す。変形前の姿に、いまの変換を掛け直す。
+    fn refresh_transform_preview(&mut self) {
+        let Some(pending) = self.transform.as_ref() else {
+            return;
+        };
+        let affine = pending.affine();
+        let previews: Vec<Object> = pending
+            .originals
+            .iter()
+            .map(|source| {
+                let mut object = source.clone();
+                object.apply_affine(affine);
+                object
+            })
+            .collect();
+        for object in &previews {
+            self.document.restore_object(object);
+        }
+        // `m` は「掴んで運ぶ」ので、対象と一緒にカーソルも動く (§9)。
+        if let Some(pending) = self.transform.as_ref()
+            && pending.operator == Operator::Move
+        {
+            self.cursor = self.clamp_to_grid(pending.origin_cursor + pending.delta);
+        }
+    }
+
+    /// `Enter` — 変形を確定して履歴に積む。
+    fn confirm_transform(&mut self) {
+        let Some(pending) = self.transform.take() else {
+            return;
+        };
+        // プレビューで書き換えた状態をいったん戻し、変換をコマンドとして適用し直す。
+        for object in &pending.originals {
+            self.document.restore_object(object);
+        }
+        let affine = pending.affine();
+        if affine != Affine::IDENTITY {
+            self.history.push(
+                EditCommand::new(CommandKind::Transform {
+                    targets: pending.targets,
+                    affine,
+                }),
+                &mut self.document,
+            );
+        }
+    }
+
+    /// `ESC` — 変形を取り消す。カーソルも開始位置へ戻す。
+    fn cancel_transform(&mut self) {
+        let Some(pending) = self.transform.take() else {
+            return;
+        };
+        for object in &pending.originals {
+            self.document.restore_object(object);
+        }
+        self.cursor = pending.origin_cursor;
     }
 
     // --- undo / redo (§3.1) ---
@@ -499,6 +844,11 @@ impl Editor {
                     self.quit = true;
                 }
             }
+            "set" => self.set_option(argument),
+            "resize" => self.resize_canvas(argument),
+            "move" => self.command_transform(Operator::Move, argument),
+            "scale" => self.command_transform(Operator::ScaleAtCenter, argument),
+            "rotate" => self.command_transform(Operator::RotateAtCenter, argument),
             _ => self.report_error(format!("unknown command: {name}")),
         }
     }
@@ -529,6 +879,101 @@ impl Editor {
         }
     }
 
+    /// `:set grid=N` — エディタの設定 (§4.4)。
+    ///
+    /// ドキュメントの編集ではないので履歴には積まない (vim の `:set` も undo できない)。
+    fn set_option(&mut self, argument: Option<&str>) {
+        let Some((name, value)) = argument.and_then(|a| a.split_once('=')) else {
+            self.report_error("usage: :set grid=N");
+            return;
+        };
+        match name.trim() {
+            "grid" => match value.trim().parse::<f64>() {
+                Ok(grid) if grid > 0.0 => {
+                    self.grid = grid;
+                    // 新しい格子の交点へ吸着し直す。
+                    self.cursor = self.clamp_to_grid(self.cursor);
+                }
+                _ => self.report_error("grid must be a positive number"),
+            },
+            other => self.report_error(format!("unknown option: {other}")),
+        }
+    }
+
+    /// `:resize WxH` — キャンバスサイズ (§4.4)。ドキュメントの編集なので履歴に積む。
+    fn resize_canvas(&mut self, argument: Option<&str>) {
+        let parsed = argument
+            .and_then(|a| a.split_once(['x', 'X']))
+            .and_then(
+                |(width, height)| match (width.trim().parse(), height.trim().parse()) {
+                    (Ok(width), Ok(height)) => Some(Size::new(width, height)),
+                    _ => None,
+                },
+            );
+        let Some(size) = parsed.filter(|s| s.width > 0.0 && s.height > 0.0) else {
+            self.report_error("usage: :resize WxH");
+            return;
+        };
+        self.history.push(
+            EditCommand::new(CommandKind::Resize {
+                from: self.document.canvas,
+                to: size,
+            }),
+            &mut self.document,
+        );
+        self.cursor = self.clamp_to_grid(self.cursor);
+    }
+
+    /// `:move X Y` `:scale N[%]` `:rotate N` — 数値指定の変形 (§4.4)。
+    ///
+    /// 対話版と違って即座に確定する。基準点は対話版の大文字と同じく対象自身の中心。
+    fn command_transform(&mut self, operator: Operator, argument: Option<&str>) {
+        let targets = self.resolve_target(Target::Selection);
+        if targets.is_empty() {
+            self.report_error("no target: select objects or place the cursor on one");
+            return;
+        }
+        let Some(argument) = argument.filter(|a| !a.is_empty()) else {
+            self.report_error("missing amount");
+            return;
+        };
+
+        self.start_transform(operator, &targets);
+        let Some(pending) = self.transform.as_mut() else {
+            return;
+        };
+        let ok = match operator {
+            Operator::Move => match parse_pair(argument) {
+                Some((x, y)) => {
+                    pending.delta = Vec2::new(x, y);
+                    true
+                }
+                None => false,
+            },
+            Operator::ScaleAtCenter => match argument.trim_end_matches('%').trim().parse::<f64>() {
+                Ok(percent) if percent > 0.0 => {
+                    pending.scale = Vec2::new(percent / 100.0, percent / 100.0);
+                    true
+                }
+                _ => false,
+            },
+            Operator::RotateAtCenter => match argument.trim().parse::<f64>() {
+                Ok(degrees) => {
+                    pending.angle = degrees;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if ok {
+            self.confirm_transform();
+        } else {
+            self.cancel_transform();
+            self.report_error(format!("bad argument: {argument}"));
+        }
+    }
+
     fn request_quit(&mut self, force: bool) {
         if !force && self.document.is_modified() {
             self.report_error("unsaved changes: use :wq to save, :q! to discard");
@@ -555,34 +1000,20 @@ impl Editor {
 
     /// モーションはどのモードでも「ただ移動する」だけで、副作用を持たない。
     /// ドローモードで線になるのは `Space` で頂点を打った瞬間 (§4.2)。
+    ///
+    /// ビジュアルモードでは、通った経路が掠めたオブジェクトを選択に加える (§4.3)。
+    /// 変形中はカーソルを動かさず、変形量の指定として解釈する (§4.1)。
     fn move_cursor(&mut self, motion: Motion) {
-        let step = |count: u32| f64::from(count) * self.grid;
-        let canvas = self.document.canvas;
-        let from = self.cursor;
-        let target = match motion {
-            Motion::Left(n) => Point::new(from.x - step(n), from.y),
-            Motion::Right(n) => Point::new(from.x + step(n), from.y),
-            Motion::Up(n) => Point::new(from.x, from.y - step(n)),
-            Motion::Down(n) => Point::new(from.x, from.y + step(n)),
-            // 縦の端は x を、横の端は y を保つ。4つで軸対称の組になる。
-            // キャンバスの角へは `gg0` / `G$` のように2つ重ねて届く。
-            Motion::ColumnStart => Point::new(from.x, 0.0),
-            Motion::ColumnEnd => Point::new(from.x, canvas.height),
-            Motion::LineStart => Point::new(0.0, from.y),
-            Motion::LineEnd => Point::new(canvas.width, from.y),
-            // オブジェクトへのジャンプ。飛び先は代表点 = バウンディングボックス中心 (§4.1)。
-            Motion::NextObject(count) | Motion::PrevObject(count) => {
-                let forward = matches!(motion, Motion::NextObject(_));
-                let Some(z) = self.jump_target(forward, count) else {
-                    return;
-                };
-                match self.document.object_at_z(z) {
-                    Some(object) => object.anchor(),
-                    None => return,
-                }
-            }
-        };
-        self.cursor = self.clamp_to_grid(target);
+        if self.adjust_transform(motion) {
+            return;
+        }
+        let path = self.motion_path(motion);
+        if self.visual.is_some() {
+            self.extend_selection_along(&path);
+        }
+        if let Some(&last) = path.last() {
+            self.cursor = last;
+        }
     }
 
     /// キャンバス内に収めたうえでグリッド交点に載せる。
@@ -601,6 +1032,18 @@ impl Editor {
     }
 }
 
+/// `:move X Y` の引数を読む。空白かカンマで区切る。
+fn parse_pair(text: &str) -> Option<(f64, f64)> {
+    let mut parts = text
+        .split([' ', ',', '\t'])
+        .filter(|part| !part.is_empty())
+        .map(str::parse::<f64>);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(x)), Some(Ok(y)), None) => Some((x, y)),
+        _ => None,
+    }
+}
+
 /// パスの現在位置 (最後の要素の終点)。
 fn current_point(path: &BezPath) -> Option<Point> {
     match path.elements().last()? {
@@ -613,6 +1056,7 @@ fn current_point(path: &BezPath) -> Option<Point> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::DEFAULT_CANVAS;
     use crate::input::key::Key;
     use vello::kurbo::Size;
 
@@ -1039,11 +1483,63 @@ mod tests {
     }
 
     #[test]
-    fn 位置モーションはオペレータの対象を作らない() {
+    fn 位置モーションは通過ルールで対象を決める() {
+        // 掠める線分の上にあるものだけが対象 (§4.1)。
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // (96,96)-(112,96)
+        draw_line_at(&mut editor, 96.0, 304.0); // ずっと下
+
+        // 上の線の始点から真下へ抜ける。下の線には届かない距離で止める。
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "d5j");
+        assert_eq!(
+            anchors(&editor),
+            vec![anchor_of(96.0, 304.0)],
+            "通った線分が掠めたものだけ消える"
+        );
+    }
+
+    #[test]
+    fn 通過ルールは掠めなければ対象にしない() {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
-        feed(&mut editor, "dj");
-        assert_eq!(editor.document.object_count(), 1, "dj では消えない");
+        // 線から HIT_RADIUS を超えて離れた場所を横切る
+        editor.cursor = Point::new(96.0, 96.0 + HIT_RADIUS * 4.0);
+        feed(&mut editor, "d5l");
+        assert_eq!(
+            editor.document.object_count(),
+            1,
+            "掠めていないので消えない"
+        );
+    }
+
+    #[test]
+    fn dwは経路上のオブジェクトをまとめて対象にする() {
+        // 一直線に3本並べると、w のジャンプ線分が間のものも掠める。
+        // vim の `dw` が単語間の空白ごと消すのと同じ近似 (§9)。
+        let mut editor = Editor::default();
+        for i in 0..3 {
+            draw_line_at(&mut editor, 96.0 + f64::from(i) * 40.0, 96.0);
+        }
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "2dw");
+        assert_eq!(
+            editor.document.object_count(),
+            0,
+            "出発点から2つ先まで、経路が通ったものすべて"
+        );
+    }
+
+    #[test]
+    fn 離れて置かれていれば_dwは次の1つだけを消す() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 304.0);
+
+        // どちらにも乗っていない位置から、1本目だけを通る
+        editor.cursor = Point::new(0.0, 96.0);
+        feed(&mut editor, "dw");
+        assert_eq!(anchors(&editor), vec![anchor_of(296.0, 304.0)]);
     }
 
     // --- ヤンクとペースト (§4.1, §9) ---
@@ -1219,7 +1715,223 @@ mod tests {
         assert!(!svg.contains("<path"), "取り消した線は書き出されない");
     }
 
+    // --- ビジュアルモード (§4.3) ---
+
+    #[test]
+    fn vで通過したオブジェクトが選択に積まれる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v");
+        assert_eq!(editor.mode, Mode::Visual);
+        assert_eq!(editor.selection().len(), 1, "押した時点で直下が入る");
+
+        // 下へ抜けると2本目も通過する
+        feed(&mut editor, "8j");
+        assert_eq!(editor.selection().len(), 2);
+    }
+
+    #[test]
+    fn vの選択は戻っても解除されない() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v8j8k");
+        assert_eq!(editor.selection().len(), 2, "積み上げ式なので減らない");
+    }
+
+    #[test]
+    fn ctrl_vは矩形に完全に含まれるものだけ選ぶ() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // (96,96)-(112,96)
+        draw_line_at(&mut editor, 96.0, 160.0); // (96,160)-(112,160)
+
+        // 1本目だけを完全に囲む矩形
+        editor.cursor = Point::new(88.0, 88.0);
+        feed(&mut editor, "<C-v>");
+        feed(&mut editor, "4l2j");
+        assert_eq!(editor.selection().len(), 1);
+
+        // 矩形を広げると2本目も入る
+        feed(&mut editor, "10j");
+        assert_eq!(editor.selection().len(), 2);
+    }
+
+    #[test]
+    fn ctrl_vは一部だけかかったものを選ばない() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // 幅16の線
+        // 線の左半分しか覆わない矩形
+        editor.cursor = Point::new(88.0, 88.0);
+        feed(&mut editor, "<C-v>");
+        feed(&mut editor, "2l2j");
+        assert_eq!(editor.selection().len(), 0, "はみ出していれば選ばない");
+    }
+
+    #[test]
+    fn ビジュアルモードのオペレータは即実行される() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v8jd");
+        assert_eq!(editor.mode, Mode::Normal, "実行後はノーマルへ戻る");
+        assert_eq!(editor.document.object_count(), 0);
+        assert!(editor.selection().is_empty());
+    }
+
+    #[test]
+    fn オペレータの実行で選択が消費される() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v8j");
+        assert_eq!(editor.selection().len(), 2);
+
+        // 変形を確定したあとも選択は残らない (復元は `gv` / M6)
+        feed(&mut editor, "m4l<CR>");
+        assert!(editor.selection().is_empty());
+        assert_eq!(anchors(&editor).len(), 2, "対象は2本とも動いている");
+        assert_eq!(anchors(&editor)[0], Point::new(128.0, 96.0));
+    }
+
+    #[test]
+    fn escでビジュアルを抜けると選択が消える() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v<Esc>");
+        assert_eq!(editor.mode, Mode::Normal);
+        assert!(editor.selection().is_empty());
+    }
+
+    // --- 変形 (§4.1) ---
+
+    #[test]
+    fn mで掴んで動かしenterで確定する() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "mm"); // 暗黙の対象 (カーソル直下) を掴む
+        feed(&mut editor, "5l2j");
+        // 掴んでいる間はカーソルも一緒に動く
+        assert_eq!(editor.cursor(), Point::new(136.0, 112.0));
+        feed(&mut editor, "<CR>");
+        assert_eq!(anchors(&editor), vec![Point::new(136.0, 112.0)]);
+    }
+
+    #[test]
+    fn 変形はescで取り消せカーソルも戻る() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "mm5l2j<Esc>");
+        assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)], "形は元通り");
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0), "カーソルも戻る");
+    }
+
+    #[test]
+    fn 変形はundoで戻せる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "mm5l<CR>");
+        assert_eq!(anchors(&editor), vec![Point::new(136.0, 96.0)]);
+
+        feed(&mut editor, "u");
+        assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)]);
+    }
+
+    #[test]
+    fn 小文字rはカーソルを支点に回す() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // (96,96)-(112,96)
+        // 始点にカーソルを置いて 90度回すと、線は下向きになる
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "rr90l<CR>");
+
+        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        assert!((bounds.x1 - 96.0).abs() < 1e-6, "支点の x に畳まれる");
+        assert!((bounds.y1 - 112.0).abs() < 1e-6, "下へ伸びる");
+    }
+
+    #[test]
+    fn 大文字rは対象の中心を支点に回す() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // 中心は (104,96)
+        // カーソルを遠くに置いても、支点は対象の中心
+        editor.cursor = Point::new(400.0, 400.0);
+        feed(&mut editor, "w"); // 選択のためカーソルを載せる
+        feed(&mut editor, "RR180l<CR>");
+
+        // 180度回しても中心対称なので、位置は変わらない
+        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        assert!((bounds.x0 - 96.0).abs() < 1e-6);
+        assert!((bounds.x1 - 112.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn プラスとマイナスで縦横まとめて拡大縮小する() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // 幅16
+        editor.cursor = Point::new(96.0, 96.0);
+        // 支点が始点なので、100% 増やすと幅が倍になる
+        feed(&mut editor, "ss100+<CR>");
+
+        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        assert!((bounds.x1 - bounds.x0 - 32.0).abs() < 1e-6, "幅が倍");
+    }
+
     // --- コマンドラインモード (§4.4) ---
+
+    #[test]
+    fn setでグリッド幅を変えられる() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":set grid=16<CR>");
+        assert_eq!(editor.grid, 16.0);
+        feed(&mut editor, "l");
+        assert_eq!(editor.cursor().x % 16.0, 0.0);
+
+        feed(&mut editor, ":set grid=0<CR>");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(editor.grid, 16.0, "不正な値では変えない");
+    }
+
+    #[test]
+    fn resizeでキャンバスを変えundoで戻せる() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":resize 400x300<CR>");
+        assert_eq!(editor.document.canvas, Size::new(400.0, 300.0));
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.canvas, DEFAULT_CANVAS);
+    }
+
+    #[test]
+    fn コマンドラインからの数値指定変形() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, ":move 40 16<CR>");
+        assert_eq!(anchors(&editor), vec![Point::new(136.0, 112.0)]);
+
+        feed(&mut editor, "u");
+        assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)]);
+    }
+
+    #[test]
+    fn 対象がなければ数値指定変形はエラーになる() {
+        let mut editor = editor_at(400.0, 400.0);
+        feed(&mut editor, ":move 8 8<CR>");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+    }
 
     #[test]
     fn コロンでコマンドラインに入り文字が溜まる() {

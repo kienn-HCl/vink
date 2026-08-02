@@ -46,6 +46,8 @@ pub struct Theme {
     pub status_error: Color,
     /// ドローモードのラバーバンド (未確定の線)。
     pub draw_preview: Color,
+    /// 選択オブジェクトのハイライト枠 (§6)。
+    pub selection: Color,
 }
 
 impl Default for Theme {
@@ -62,6 +64,7 @@ impl Default for Theme {
             status_info: Color::from_rgb8(0x8a, 0xb8, 0xe0),
             status_error: Color::from_rgb8(0xe8, 0x7a, 0x70),
             draw_preview: Color::from_rgb8(0x9a, 0x9a, 0xb0),
+            selection: Color::from_rgb8(0x3a, 0x86, 0xd8),
         }
     }
 }
@@ -159,6 +162,24 @@ impl Painter {
                 None,
                 &line,
             );
+        }
+        self.draw_selection(scene, editor, viewport);
+    }
+
+    /// 選択オブジェクトのハイライト枠と、`<C-v>` の選択矩形 (§6, §4.3)。
+    fn draw_selection(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport) {
+        let transform = viewport.affine();
+        let stroke = Stroke::new(1.0 / viewport.zoom.max(f64::EPSILON));
+        for id in editor.selection() {
+            let Some(object) = editor.document.object_by_id(*id) else {
+                continue;
+            };
+            // 枠は図形に密着させず、線の太さぶん外へ広げて見分けやすくする。
+            let bounds = object.bounding_box().inflate(4.0, 4.0);
+            scene.stroke(&stroke, transform, self.theme.selection, None, &bounds);
+        }
+        if let Some(rect) = editor.visual_rect() {
+            scene.stroke(&stroke, transform, self.theme.selection, None, &rect);
         }
     }
 
@@ -279,15 +300,27 @@ impl Painter {
         }
 
         put(editor.mode.label(), self.theme.status_mode);
+        // 変形中は、いまの量をモードの隣に出す。
+        if let Some(label) = editor.transform_label() {
+            put(&format!(" {label}"), self.theme.status_mode);
+        }
 
         let cursor = editor.cursor();
         put(
             &format!(
-                " | ({}, {}) | {}",
+                " | ({}, {})",
                 cursor.x.round() as i64,
-                cursor.y.round() as i64,
-                editor.parser.pending_display(),
+                cursor.y.round() as i64
             ),
+            self.theme.status_foreground,
+        );
+        // 選択数は選んでいるときだけ出す (§6)。
+        let selected = editor.selection().len();
+        if selected > 0 {
+            put(&format!(" | {selected} sel"), self.theme.status_foreground);
+        }
+        put(
+            &format!(" | {}", editor.parser.pending_display()),
             self.theme.status_foreground,
         );
 

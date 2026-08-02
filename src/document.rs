@@ -9,8 +9,8 @@
 
 use std::path::PathBuf;
 
-use vello::kurbo::{Affine, BezPath, Point, Rect, Shape as _, Size, Vec2};
-use vello::kurbo::{ParamCurveNearest as _, PathEl, PathSeg};
+use vello::kurbo::{Affine, BezPath, Line, Point, Rect, Shape as _, Size, Vec2};
+use vello::kurbo::{ParamCurve as _, ParamCurveNearest as _, PathEl, PathSeg};
 use vello::peniko::Color;
 
 /// z順の位置。レイヤー順 → レイヤー内の並び順に通し番号を振ったもの。
@@ -97,15 +97,80 @@ impl Object {
         }
     }
 
+    /// 線分から図形までの距離。通過ルールの判定に使う (§4.1)。
+    pub fn distance_to_line(&self, line: Line) -> f64 {
+        match &self.shape {
+            Shape::Path(path) => path
+                .segments()
+                .map(|segment| segment_to_line_distance(segment, line))
+                .fold(f64::INFINITY, f64::min),
+        }
+    }
+
+    /// 図形が矩形の中に完全に収まっているか。`Ctrl-v` の判定に使う (§4.3)。
+    ///
+    /// 折れ線ではバウンディングボックスの包含が全頂点の包含と等しい。
+    pub fn is_within(&self, rect: Rect) -> bool {
+        let b = self.bounding_box();
+        rect.x0 <= b.x0 && rect.y0 <= b.y0 && b.x1 <= rect.x1 && b.y1 <= rect.y1
+    }
+
     pub fn translate(&mut self, delta: Vec2) {
+        self.apply_affine(Affine::translate(delta));
+    }
+
+    pub fn apply_affine(&mut self, affine: Affine) {
         match &mut self.shape {
-            Shape::Path(path) => path.apply_affine(Affine::translate(delta)),
+            Shape::Path(path) => path.apply_affine(affine),
         }
     }
 }
 
 /// 距離計算の許容誤差。カーソル判定はグリッド単位なので、これで十分細かい。
 const DISTANCE_ACCURACY: f64 = 0.1;
+
+/// 図形のセグメントと線分の距離。
+fn segment_to_line_distance(segment: PathSeg, line: Line) -> f64 {
+    match segment {
+        PathSeg::Line(other) => line_to_line_distance(other, line),
+        // 曲線 (§8) はまだ作れない。導入するときに専用の判定へ差し替える。
+        // それまでは端点と中点で粗く見ておく。
+        other => [0.0, 0.5, 1.0]
+            .into_iter()
+            .map(|t| line.nearest(other.eval(t), DISTANCE_ACCURACY).distance_sq)
+            .fold(f64::INFINITY, f64::min)
+            .sqrt(),
+    }
+}
+
+/// 線分同士の最短距離。交差していれば 0。
+fn line_to_line_distance(a: Line, b: Line) -> f64 {
+    if lines_cross(a, b) {
+        return 0.0;
+    }
+    // 交差しないなら、最短点はどちらかの端点にある。
+    [
+        a.nearest(b.p0, DISTANCE_ACCURACY).distance_sq,
+        a.nearest(b.p1, DISTANCE_ACCURACY).distance_sq,
+        b.nearest(a.p0, DISTANCE_ACCURACY).distance_sq,
+        b.nearest(a.p1, DISTANCE_ACCURACY).distance_sq,
+    ]
+    .into_iter()
+    .fold(f64::INFINITY, f64::min)
+    .sqrt()
+}
+
+/// 2つの線分が互いをまたいでいるか。端点が触れるだけの場合は距離計算に任せる。
+fn lines_cross(a: Line, b: Line) -> bool {
+    let cross = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
+    let ab = a.p1 - a.p0;
+    let bb = b.p1 - b.p0;
+    let d1 = cross(bb, a.p0 - b.p0);
+    let d2 = cross(bb, a.p1 - b.p0);
+    let d3 = cross(ab, b.p0 - a.p0);
+    let d4 = cross(ab, b.p1 - a.p0);
+    (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0)
+}
 
 /// オブジェクトの居場所。undo で元の位置へ戻せるように、レイヤーと並び順を覚える。
 #[derive(Debug, Clone)]
@@ -133,6 +198,7 @@ impl Layer {
 #[derive(Debug, Clone)]
 pub struct Document {
     /// キャンバスの論理サイズ。SVG の width/height と viewBox になる。
+    /// 変更は `:resize` (履歴に積む) から行う。
     pub canvas: Size,
     layers: Vec<Layer>,
     /// 追記先のレイヤー。`o` で新レイヤーを作る (M3) までは常に0。
@@ -169,6 +235,11 @@ impl Document {
 
     pub fn mark_saved(&mut self) {
         self.modified = false;
+    }
+
+    pub fn set_canvas(&mut self, size: Size) {
+        self.canvas = size;
+        self.modified = true;
     }
 
     /// レイヤーをまたいだオブジェクトの総数。z順の長さでもある。
@@ -270,6 +341,32 @@ impl Document {
     pub fn take_by_id(&mut self, id: ObjectId) -> Option<Placement> {
         let z = self.z_of(id)?;
         self.take_at_z(z)
+    }
+
+    pub fn object_by_id(&self, id: ObjectId) -> Option<&Object> {
+        self.objects_in_z_order().find(|object| object.id == id)
+    }
+
+    /// ID の指すオブジェクトを変形する。並び順は変えない。
+    pub fn transform_object(&mut self, id: ObjectId, affine: Affine) {
+        for layer in &mut self.layers {
+            if let Some(object) = layer.objects.iter_mut().find(|object| object.id == id) {
+                object.apply_affine(affine);
+                self.modified = true;
+                return;
+            }
+        }
+    }
+
+    /// ID の指すオブジェクトの形を差し替える。変形プレビューの取り消しに使う。
+    pub fn restore_object(&mut self, source: &Object) {
+        for layer in &mut self.layers {
+            if let Some(object) = layer.objects.iter_mut().find(|o| o.id == source.id) {
+                *object = source.clone();
+                self.modified = true;
+                return;
+            }
+        }
     }
 }
 

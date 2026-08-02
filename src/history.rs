@@ -7,7 +7,9 @@
 
 use std::time::SystemTime;
 
-use crate::document::{Document, Placement};
+use vello::kurbo::{Affine, Size};
+
+use crate::document::{Document, ObjectId, Placement};
 
 /// 編集の単位 (§3.1)。適用と逆適用ができる。
 #[allow(dead_code, reason = "timestamp を読むのは履歴リプレイ (§8) から")]
@@ -30,6 +32,10 @@ impl Command {
         match &self.kind {
             CommandKind::Insert(placements) => insert_all(document, placements),
             CommandKind::Delete(placements) => remove_all(document, placements),
+            CommandKind::Transform { targets, affine } => {
+                transform_all(document, targets, *affine);
+            }
+            CommandKind::Resize { to, .. } => document.set_canvas(*to),
         }
     }
 
@@ -37,6 +43,10 @@ impl Command {
         match &self.kind {
             CommandKind::Insert(placements) => remove_all(document, placements),
             CommandKind::Delete(placements) => insert_all(document, placements),
+            CommandKind::Transform { targets, affine } => {
+                transform_all(document, targets, affine.inverse());
+            }
+            CommandKind::Resize { from, .. } => document.set_canvas(*from),
         }
     }
 }
@@ -48,6 +58,19 @@ pub enum CommandKind {
     Insert(Vec<Placement>),
     /// オブジェクトの削除。逆適用すると元の位置へ戻る。
     Delete(Vec<Placement>),
+    /// オブジェクトの変形 (§4.1 の `m` `s` `r`)。逆適用は逆行列。
+    Transform {
+        targets: Vec<ObjectId>,
+        affine: Affine,
+    },
+    /// キャンバスサイズの変更 (§4.4 の `:resize`)。
+    Resize { from: Size, to: Size },
+}
+
+fn transform_all(document: &mut Document, targets: &[ObjectId], affine: Affine) {
+    for &id in targets {
+        document.transform_object(id, affine);
+    }
 }
 
 /// 差し込みは並び順の昇順に行う。降順だと後続の位置がずれる。
