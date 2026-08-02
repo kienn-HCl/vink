@@ -12,5 +12,5 @@ pub mod key;
 pub mod keymap;
 pub mod parser;
 
-pub use command::{Command, Motion, Operator, SimpleAction, Target};
+pub use command::{Command, Motion, Operator, PasteHandle, SimpleAction, Target};
 pub use parser::{Outcome, Parser};

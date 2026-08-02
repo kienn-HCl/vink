@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::command::{MotionKind, Operator, SimpleAction};
+use super::command::{MotionKind, Operator, PasteHandle, SimpleAction};
 use super::key::{Key, KeyParseError};
 use crate::mode::Mode;
 
@@ -144,8 +144,11 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("s", Bind::Operator(Operator::Scale)),
     ("r", Bind::Operator(Operator::Rotate)),
     // 単発動作
-    ("p", Bind::Simple(SimpleAction::Paste { before: false })),
-    ("P", Bind::Simple(SimpleAction::Paste { before: true })),
+    (
+        "p",
+        Bind::Simple(SimpleAction::Paste(PasteHandle::YankOrigin)),
+    ),
+    ("P", Bind::Simple(SimpleAction::Paste(PasteHandle::Anchor))),
     ("x", Bind::Simple(SimpleAction::DeleteUnderCursor)),
     ("u", Bind::Simple(SimpleAction::Undo)),
     ("<C-r>", Bind::Simple(SimpleAction::Redo)),

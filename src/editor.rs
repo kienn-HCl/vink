@@ -6,12 +6,12 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
-use vello::kurbo::{BezPath, Line, PathEl, Point, Vec2};
+use vello::kurbo::{BezPath, Line, PathEl, Point};
 
 use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
-use crate::input::{Command, Motion, Operator, Outcome, Parser, SimpleAction, Target};
+use crate::input::{Command, Motion, Operator, Outcome, Parser, PasteHandle, SimpleAction, Target};
 use crate::mode::Mode;
 use crate::svg;
 
@@ -26,8 +26,9 @@ pub const HIT_RADIUS: f64 = DEFAULT_GRID;
 
 /// ヤンクしたオブジェクトの控え。
 ///
-/// 位置は絶対座標のまま保持し、ヤンクしたときのカーソルを基準点として覚えておく。
-/// `p` はこの基準点からの相対配置で貼るので、複数オブジェクトの位置関係が保たれる (§9)。
+/// 位置は絶対座標のまま、z順に並べて保持する。`origin` はヤンクしたときのカーソルで、
+/// `p` の持ち手になる。絶対座標のまま持つので、どの持ち手で貼っても
+/// 複数オブジェクトの相対配置は保たれる (§4.1)。
 #[derive(Debug, Clone)]
 struct Register {
     objects: Vec<Object>,
@@ -171,7 +172,7 @@ impl Editor {
             SimpleAction::Undo => self.undo(),
             SimpleAction::Redo => self.redo(),
             SimpleAction::DeleteUnderCursor => self.delete_under_cursor(),
-            SimpleAction::Paste { before } => self.paste(before),
+            SimpleAction::Paste(handle) => self.paste(handle),
             // ドットリピートは M5。
             SimpleAction::Repeat => {}
         }
@@ -243,7 +244,15 @@ impl Editor {
     /// オペレータの対象を z順の位置で返す。
     ///
     /// 選択集合が空なら、カーソル直下を暗黙の対象にする (§3.2)。
+    /// 結果は z順に整えて返す。ヤンクした並びがそのままレジスタの並びになるため。
     fn resolve_target(&self, target: Target) -> Vec<ZIndex> {
+        let mut targets = self.collect_target(target);
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+
+    fn collect_target(&self, target: Target) -> Vec<ZIndex> {
         match target {
             Target::Motion(motion) => self
                 .motion_range(motion)
@@ -322,18 +331,23 @@ impl Editor {
 
     /// `p` / `P` — レジスタの中身を貼る。
     ///
-    /// `p` はヤンク時のカーソルからの相対位置を保ってカーソル位置へ、
-    /// `P` は元の座標のまま貼る (§9)。どちらも新しい ID を振った別オブジェクトになる。
-    fn paste(&mut self, keep_position: bool) {
+    /// どちらも「持ち手」をカーソルに合わせて貼り、違うのは持ち手の選び方だけ (§4.1)。
+    /// 複数オブジェクトの相対配置はどちらでも保たれる。
+    /// 貼ったものは新しい ID を振った別オブジェクトになる。
+    fn paste(&mut self, handle: PasteHandle) {
         let Some(register) = self.register.clone() else {
             self.report_error("register is empty");
             return;
         };
-        let delta = if keep_position {
-            Vec2::ZERO
-        } else {
-            self.cursor - register.origin
+        let handle_point = match handle {
+            PasteHandle::YankOrigin => register.origin,
+            // 先頭は z順で最初のオブジェクト。レジスタは z順で詰めてある。
+            PasteHandle::Anchor => match register.objects.first() {
+                Some(object) => object.anchor(),
+                None => return,
+            },
         };
+        let delta = self.cursor - handle_point;
 
         let mut placements = Vec::new();
         for (offset, source) in register.objects.iter().enumerate() {
@@ -622,8 +636,7 @@ mod tests {
 
     /// (x, y) から右へ 2グリッドの線を1本描く。描き終わるとカーソルは終点に残る。
     ///
-    /// カーソルは常にグリッド交点にスナップされる (§3.2) ので、代表点も交点に乗るよう
-    /// 始点をグリッドの倍数、長さを偶数グリッドにしてある。代表点は (x + 8, y)。
+    /// 始点はグリッドの倍数に置く。代表点 (= 始点) も自動的に交点に乗る。
     fn draw_line_at(editor: &mut Editor, x: f64, y: f64) {
         assert_eq!(x % DEFAULT_GRID, 0.0, "始点はグリッド交点に置く");
         assert_eq!(y % DEFAULT_GRID, 0.0, "始点はグリッド交点に置く");
@@ -631,9 +644,9 @@ mod tests {
         feed(editor, "i2l<Space><Esc>");
     }
 
-    /// `draw_line_at(x, y)` で描いた線の代表点。
+    /// `draw_line_at(x, y)` で描いた線の代表点。代表点はパスの始点 (§4.1)。
     fn anchor_of(x: f64, y: f64) -> Point {
-        Point::new(x + DEFAULT_GRID, y)
+        Point::new(x, y)
     }
 
     /// ドキュメントにあるオブジェクトの代表点を z順に並べる。
@@ -1051,14 +1064,16 @@ mod tests {
         assert_eq!(editor.document.object_count(), 2);
         assert_eq!(
             anchors(&editor),
-            vec![anchor_of(96.0, 96.0), Point::new(208.0, 296.0)]
+            // 握った位置 (112,96) が (216,296) に来るので、始点は 16 手前
+            vec![anchor_of(96.0, 96.0), Point::new(200.0, 296.0)]
         );
     }
 
     #[test]
-    fn 大文字pは元の座標のまま貼る() {
+    fn 大文字pは代表点をカーソルに合わせて貼る() {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
+        // 始点ではなく終点でヤンクしても、P の持ち手は代表点 (始点)
         editor.cursor = Point::new(112.0, 96.0);
         feed(&mut editor, "yy");
 
@@ -1066,8 +1081,26 @@ mod tests {
         feed(&mut editor, "P");
         assert_eq!(
             anchors(&editor),
-            vec![anchor_of(96.0, 96.0), anchor_of(96.0, 96.0)]
+            vec![anchor_of(96.0, 96.0), Point::new(400.0, 400.0)],
+            "貼り先の始点がカーソルに来る"
         );
+    }
+
+    #[test]
+    fn 始点でヤンクすると大文字小文字のpは一致する() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        // w で飛ぶとカーソルは代表点 (始点) に載る
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "wyy");
+        assert_eq!(editor.cursor(), anchor_of(96.0, 96.0));
+
+        editor.cursor = Point::new(400.0, 400.0);
+        feed(&mut editor, "p");
+        let by_p = anchors(&editor);
+        feed(&mut editor, "u");
+        feed(&mut editor, "P");
+        assert_eq!(anchors(&editor), by_p);
     }
 
     #[test]
@@ -1097,8 +1130,30 @@ mod tests {
         // ヤンクしてから削除
         feed(&mut editor, "yyx");
         assert_eq!(editor.document.object_count(), 0);
+
+        editor.cursor = Point::new(200.0, 200.0);
         feed(&mut editor, "P");
-        assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)]);
+        assert_eq!(anchors(&editor), vec![Point::new(200.0, 200.0)]);
+    }
+
+    #[test]
+    fn 凹形状でも代表点は図形の上にある() {
+        // コの字 (右へ→下へ→左へ)。バウンディングボックス中心は空白部分に落ちるが、
+        // 始点なら図形の上にあるので、飛んだ先でそのまま操作できる。
+        let mut editor = editor_at(200.0, 200.0);
+        feed(&mut editor, "i8l<Space>8j<Space>8h<Space><Esc>");
+
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "w");
+        assert_eq!(editor.cursor(), Point::new(200.0, 200.0));
+        assert_eq!(
+            editor.object_under_cursor(),
+            Some(0),
+            "飛び先が図形の上にある"
+        );
+
+        feed(&mut editor, "dd");
+        assert_eq!(editor.document.object_count(), 0, "飛んだ先で削除できる");
     }
 
     // --- undo / redo (§3.1) ---

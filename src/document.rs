@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use vello::kurbo::{Affine, BezPath, Point, Rect, Shape as _, Size, Vec2};
-use vello::kurbo::{ParamCurveNearest as _, PathSeg};
+use vello::kurbo::{ParamCurveNearest as _, PathEl, PathSeg};
 use vello::peniko::Color;
 
 /// z順の位置。レイヤー順 → レイヤー内の並び順に通し番号を振ったもの。
@@ -65,10 +65,22 @@ impl Object {
         }
     }
 
-    /// モーションの飛び先になる代表点。§4.1 が定めるバウンディングボックス中心。
+    /// モーションの飛び先であり、ペーストの持ち手にもなる代表点 (§4.1)。
+    ///
+    /// パスの始点(最初の頂点)を採る。バウンディングボックス中心だと、凹んだ形では
+    /// 図形から離れた位置に落ちてしまい、`w` で飛んだ先で `dd` が空振りする。
+    /// 始点なら必ず図形の上にある。
     pub fn anchor(&self) -> Point {
-        let b = self.bounding_box();
-        Point::new((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0)
+        match &self.shape {
+            Shape::Path(path) => match path.elements().first() {
+                Some(PathEl::MoveTo(point)) => *point,
+                // パスが空、または MoveTo で始まっていない場合の保険。
+                _ => {
+                    let b = self.bounding_box();
+                    Point::new(b.x0, b.y0)
+                }
+            },
+        }
     }
 
     /// 点から図形までの距離。カーソル直下の判定に使う (§3.2)。
@@ -319,14 +331,13 @@ mod tests {
     }
 
     #[test]
-    fn 代表点はバウンディングボックス中心() {
+    fn 代表点はパスの始点() {
         let mut doc = Document::default();
-        push(&mut doc, 100.0, 200.0);
-        // (100,200)-(140,220) の中心
-        assert_eq!(
-            doc.object_at_z(0).unwrap().anchor(),
-            Point::new(120.0, 210.0)
-        );
+        push(&mut doc, 100.0, 200.0); // (100,200)-(140,220)
+        let object = doc.object_at_z(0).unwrap();
+        assert_eq!(object.anchor(), Point::new(100.0, 200.0));
+        // 代表点は必ず図形の上にある
+        assert!(object.distance_to(object.anchor()) < 1e-6);
     }
 
     #[test]

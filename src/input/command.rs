@@ -99,8 +99,8 @@ pub enum SimpleAction {
     Redo,
     /// `x` — カーソル直下のオブジェクトを削除 (`d` の短縮 / M3)。
     DeleteUnderCursor,
-    /// `p` / `P` — カーソル位置へペースト (M3)。
-    Paste { before: bool },
+    /// `p` / `P` — カーソル位置へペースト。
+    Paste(PasteHandle),
     /// `.` — 直前の編集コマンドの繰り返し (M5)。
     Repeat,
     /// ノーマルモードからのモード遷移。
@@ -113,6 +113,17 @@ pub enum SimpleAction {
     FinishPath,
     /// ドローモードの `Enter` — パスを確定し、その場から新しいパスを始める (§4.2)。
     FinishAndContinue,
+}
+
+/// ペーストするとき、どの点をカーソルに合わせるか (§4.1)。
+///
+/// どちらの場合も、複数オブジェクトの相対配置はそのまま保たれる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteHandle {
+    /// `p` — ヤンクしたときのカーソル。握った位置がそのまま新しいカーソル位置に来る。
+    YankOrigin,
+    /// `P` — 先頭オブジェクトの代表点。カーソルが貼り先の始点になる。
+    Anchor,
 }
 
 /// オペレータが取る目的語。
