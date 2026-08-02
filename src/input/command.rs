@@ -133,6 +133,10 @@ pub enum SimpleAction {
     CancelVisual,
     /// `m` `s` `r` `S` `R` — 暗黙の対象を掴んで変形を始める (§4.1)。
     Transform(TransformVerb),
+    /// `f` — グリッド交点へのヒントジャンプを始める (§4.1)。
+    HintGrid,
+    /// `F` — オブジェクトへのヒントジャンプを始める (§4.1)。
+    HintObject,
     /// `q` — マクロの録画を開始する (次のキーがレジスタ名) / 録画中なら終了する。
     MacroRecord,
     /// `@` — マクロを再生する (次のキーがレジスタ名)。

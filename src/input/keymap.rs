@@ -172,6 +172,8 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("u", Bind::Simple(SimpleAction::Undo)),
     ("<C-r>", Bind::Simple(SimpleAction::Redo)),
     (".", Bind::Simple(SimpleAction::Repeat)),
+    ("f", Bind::Simple(SimpleAction::HintGrid)),
+    ("F", Bind::Simple(SimpleAction::HintObject)),
     ("q", Bind::Simple(SimpleAction::MacroRecord)),
     ("@", Bind::Simple(SimpleAction::MacroPlay)),
     // モード遷移
@@ -229,6 +231,8 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
         "R",
         Bind::Simple(SimpleAction::Transform(TransformVerb::RotateAtCenter)),
     ),
+    ("f", Bind::Simple(SimpleAction::HintGrid)),
+    ("F", Bind::Simple(SimpleAction::HintObject)),
     ("<Esc>", Bind::Simple(SimpleAction::CancelVisual)),
 ];
 
@@ -244,6 +248,7 @@ const DRAW_MODE: &[(&str, Bind)] = &[
     ("j", Bind::Motion(MotionKind::Down)),
     ("k", Bind::Motion(MotionKind::Up)),
     ("l", Bind::Motion(MotionKind::Right)),
+    ("f", Bind::Simple(SimpleAction::HintGrid)),
     ("<Space>", Bind::Simple(SimpleAction::PlaceVertex)),
     ("<BS>", Bind::Simple(SimpleAction::UndoVertex)),
     ("<CR>", Bind::Simple(SimpleAction::FinishAndContinue)),

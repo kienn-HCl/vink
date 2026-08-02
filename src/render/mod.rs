@@ -12,6 +12,7 @@ use vello::peniko::{Color, Fill};
 
 use crate::document::{Shape, Style};
 use crate::editor::Editor;
+use crate::hint::HintTarget;
 use crate::mode::Mode;
 use text::Font;
 
@@ -30,6 +31,10 @@ const CURSOR_ARM: f64 = 9.0;
 const GRID_MAJOR_EVERY: u32 = 8;
 /// グリッド線の間隔がこれ未満 (画面px) になったら細線を省く。
 const GRID_MIN_SPACING: f64 = 3.0;
+/// ヒントラベルの文字サイズ (論理px)。
+const HINT_FONT_SIZE: f64 = 11.0;
+/// ヒントラベルの余白 (論理px)。
+const HINT_PADDING: f64 = 2.0;
 
 pub struct Theme {
     /// キャンバスの外側。
@@ -50,6 +55,9 @@ pub struct Theme {
     pub selection: Color,
     /// ビジュアルモードでカーソルが通った軌跡 (§6)。
     pub visual_trail: Color,
+    /// ヒントラベルの背景と文字 (§6)。
+    pub hint_background: Color,
+    pub hint_foreground: Color,
 }
 
 impl Default for Theme {
@@ -69,6 +77,9 @@ impl Default for Theme {
             selection: Color::from_rgb8(0x3a, 0x86, 0xd8),
             // 選択枠と同系の淡い色。ドローモードのラバーバンド (灰) と区別する。
             visual_trail: Color::from_rgb8(0xa8, 0xc8, 0xec),
+            // 図形と紛れないよう、目に付く色を当てる。
+            hint_background: Color::from_rgb8(0xf5, 0xd0, 0x42),
+            hint_foreground: Color::from_rgb8(0x20, 0x20, 0x24),
         }
     }
 }
@@ -139,7 +150,52 @@ impl Painter {
         self.draw_canvas(scene, editor, viewport);
         self.draw_objects(scene, editor, viewport);
         self.draw_cursor(scene, editor, viewport, scale);
+        self.draw_hints(scene, editor, viewport, scale);
         self.draw_status_line(scene, editor, window, status_height, scale);
+    }
+
+    /// ヒントのラベル (§6)。図形の上に重ねて描く。
+    fn draw_hints(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport, scale: f64) {
+        let Some(hints) = editor.hints() else {
+            return;
+        };
+        let size = HINT_FONT_SIZE * scale;
+        let padding = HINT_PADDING * scale;
+        let height = self.font.line_height(size) + padding * 2.0;
+        for hint in hints.visible() {
+            let at = viewport.to_screen(hint.at);
+            let width = self.font.width(&hint.label, size);
+            // 隣り合うラベルが重ならないよう段をずらす。列は縦に、それ以外は横に。
+            let offset = hint.tier as f64;
+            let (dx, dy) = match hint.target {
+                HintTarget::Column { .. } => (0.0, offset * height),
+                _ => (offset * (width + padding * 4.0), 0.0),
+            };
+            // ラベルは対象の右上に置く。対象そのものを隠さないため。
+            let box_rect = Rect::new(
+                at.x + dx + padding,
+                at.y + dy - height + padding,
+                at.x + dx + width + padding * 3.0,
+                at.y + dy + padding,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                self.theme.hint_background,
+                None,
+                &box_rect,
+            );
+            let baseline = self
+                .font
+                .centered_baseline(box_rect.y0, box_rect.height(), size);
+            self.font.draw(
+                scene,
+                &hint.label,
+                Point::new(box_rect.x0 + padding, baseline),
+                size,
+                self.theme.hint_foreground,
+            );
+        }
     }
 
     /// ドキュメントのオブジェクトと、作図中のパス (§3.1, §4.2)。
