@@ -48,6 +48,8 @@ pub struct Theme {
     pub draw_preview: Color,
     /// 選択オブジェクトのハイライト枠 (§6)。
     pub selection: Color,
+    /// ビジュアルモードでカーソルが通った軌跡 (§6)。
+    pub visual_trail: Color,
 }
 
 impl Default for Theme {
@@ -65,6 +67,8 @@ impl Default for Theme {
             status_error: Color::from_rgb8(0xe8, 0x7a, 0x70),
             draw_preview: Color::from_rgb8(0x9a, 0x9a, 0xb0),
             selection: Color::from_rgb8(0x3a, 0x86, 0xd8),
+            // 選択枠と同系の淡い色。ドローモードのラバーバンド (灰) と区別する。
+            visual_trail: Color::from_rgb8(0xa8, 0xc8, 0xec),
         }
     }
 }
@@ -166,10 +170,27 @@ impl Painter {
         self.draw_selection(scene, editor, viewport);
     }
 
-    /// 選択オブジェクトのハイライト枠と、`<C-v>` の選択矩形 (§6, §4.3)。
+    /// 選択オブジェクトのハイライト枠、`v` の軌跡、`<C-v>` の選択矩形 (§6, §4.3)。
     fn draw_selection(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport) {
         let transform = viewport.affine();
         let stroke = Stroke::new(1.0 / viewport.zoom.max(f64::EPSILON));
+
+        // `v` で通ってきた線。通過ルールの「見えない線」を見えるようにするもの。
+        let trail = editor.visual_trail();
+        if trail.len() > 1 {
+            let mut path = BezPath::new();
+            path.move_to(trail[0]);
+            for &point in &trail[1..] {
+                path.line_to(point);
+            }
+            scene.stroke(
+                &Stroke::new(Style::default().stroke_width),
+                transform,
+                self.theme.visual_trail,
+                None,
+                &path,
+            );
+        }
         for id in editor.selection() {
             let Some(object) = editor.document.object_by_id(*id) else {
                 continue;

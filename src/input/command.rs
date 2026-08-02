@@ -82,19 +82,28 @@ pub enum Operator {
     Delete,
     /// `y` — ヤンク。
     Yank,
+}
+
+/// 押した瞬間に暗黙の対象を掴んで変形を始める動詞 (§4.1)。
+///
+/// オペレータと違って目的語を取らない。目的語の句と量の句がどちらも hjkl と
+/// カウントを使うため、両方を1つのキー列に並べると `s10l` が「掃引で対象を選ぶ」のか
+/// 「+10%」なのか見分けられなくなる。vim でも `s` `r` `m` はオペレータではない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransformVerb {
     /// `m` — 移動。
     Move,
     /// `s` — スケール。基準点はカーソル。
     Scale,
     /// `r` — 回転。基準点はカーソル。
     Rotate,
-    /// `S` — スケール。基準点は対象自身の中心 (§4.1)。
+    /// `S` — スケール。基準点は対象自身の中心。
     ScaleAtCenter,
-    /// `R` — 回転。基準点は対象自身の中心 (§4.1)。
+    /// `R` — 回転。基準点は対象自身の中心。
     RotateAtCenter,
 }
 
-impl Operator {
+impl TransformVerb {
     /// 変形の基準点を対象自身の中心に取るか。小文字はカーソル、大文字は対象中心。
     pub fn pivots_at_center(self) -> bool {
         matches!(self, Self::ScaleAtCenter | Self::RotateAtCenter)
@@ -122,6 +131,8 @@ pub enum SimpleAction {
     VisualBlock,
     /// ビジュアルモードの `ESC` — 選択を捨ててノーマルへ戻る。
     CancelVisual,
+    /// `m` `s` `r` `S` `R` — 暗黙の対象を掴んで変形を始める (§4.1)。
+    Transform(TransformVerb),
     /// 変形中の `+` / `-` — 縦横まとめて拡大・縮小する (§4.1)。
     ScaleUniform { grow: bool },
     /// 変形中の `Enter` — 変形を確定する。

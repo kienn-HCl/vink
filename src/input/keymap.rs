@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::command::{MotionKind, Operator, PasteHandle, SimpleAction};
+use super::command::{MotionKind, Operator, PasteHandle, SimpleAction, TransformVerb};
 use super::key::{Key, KeyParseError};
 use crate::mode::Mode;
 
@@ -141,11 +141,27 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     // オペレータ
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
-    ("m", Bind::Operator(Operator::Move)),
-    ("s", Bind::Operator(Operator::Scale)),
-    ("r", Bind::Operator(Operator::Rotate)),
-    ("S", Bind::Operator(Operator::ScaleAtCenter)),
-    ("R", Bind::Operator(Operator::RotateAtCenter)),
+    // 変形動詞。目的語を取らず、押した瞬間に暗黙の対象を掴む (§4.1)。
+    (
+        "m",
+        Bind::Simple(SimpleAction::Transform(TransformVerb::Move)),
+    ),
+    (
+        "s",
+        Bind::Simple(SimpleAction::Transform(TransformVerb::Scale)),
+    ),
+    (
+        "r",
+        Bind::Simple(SimpleAction::Transform(TransformVerb::Rotate)),
+    ),
+    (
+        "S",
+        Bind::Simple(SimpleAction::Transform(TransformVerb::ScaleAtCenter)),
+    ),
+    (
+        "R",
+        Bind::Simple(SimpleAction::Transform(TransformVerb::RotateAtCenter)),
+    ),
     // 単発動作
     (
         "p",
@@ -191,11 +207,26 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
     ("$", Bind::Motion(MotionKind::LineEnd)),
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
-    ("m", Bind::Operator(Operator::Move)),
-    ("s", Bind::Operator(Operator::Scale)),
-    ("r", Bind::Operator(Operator::Rotate)),
-    ("S", Bind::Operator(Operator::ScaleAtCenter)),
-    ("R", Bind::Operator(Operator::RotateAtCenter)),
+    (
+        "m",
+        Bind::Simple(SimpleAction::Transform(TransformVerb::Move)),
+    ),
+    (
+        "s",
+        Bind::Simple(SimpleAction::Transform(TransformVerb::Scale)),
+    ),
+    (
+        "r",
+        Bind::Simple(SimpleAction::Transform(TransformVerb::Rotate)),
+    ),
+    (
+        "S",
+        Bind::Simple(SimpleAction::Transform(TransformVerb::ScaleAtCenter)),
+    ),
+    (
+        "R",
+        Bind::Simple(SimpleAction::Transform(TransformVerb::RotateAtCenter)),
+    ),
     ("<Esc>", Bind::Simple(SimpleAction::CancelVisual)),
 ];
 

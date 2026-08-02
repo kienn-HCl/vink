@@ -10,7 +10,9 @@ use vello::kurbo::{Affine, BezPath, Line, PathEl, Point, Rect, Size, Vec2};
 use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
-use crate::input::{Command, Motion, Operator, Outcome, Parser, PasteHandle, SimpleAction, Target};
+use crate::input::{
+    Command, Motion, Operator, Outcome, Parser, PasteHandle, SimpleAction, Target, TransformVerb,
+};
 use crate::mode::Mode;
 use crate::svg;
 
@@ -54,11 +56,14 @@ pub enum VisualKind {
 }
 
 /// ビジュアルモード中だけ存在する状態 (§4.3)。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct VisualState {
     kind: VisualKind,
     /// `<C-v>` の矩形の基準。`v` では使わない。
     anchor: Point,
+    /// `v` に入ってからのカーソルの軌跡。通過ルールの「見えない線」を可視化する (§6)。
+    /// `<C-v>` は矩形そのものが見えるので使わない。
+    trail: Vec<Point>,
 }
 
 /// 変形の実行中だけ存在する状態 (§4.1 の `m` `s` `r` `S` `R`)。
@@ -67,7 +72,7 @@ struct VisualState {
 /// `Enter` でいったん元に戻してから、最終的な変換を1つのコマンドとして積む。
 #[derive(Debug, Clone)]
 struct PendingTransform {
-    operator: Operator,
+    verb: TransformVerb,
     /// 変形の基準点。小文字はカーソル、大文字は対象自身の中心 (§4.1)。
     pivot: Point,
     targets: Vec<ObjectId>,
@@ -91,30 +96,29 @@ impl PendingTransform {
                 * inner
                 * Affine::translate(-self.pivot.to_vec2())
         };
-        match self.operator {
-            Operator::Move => Affine::translate(self.delta),
-            Operator::Scale | Operator::ScaleAtCenter => {
+        match self.verb {
+            TransformVerb::Move => Affine::translate(self.delta),
+            TransformVerb::Scale | TransformVerb::ScaleAtCenter => {
                 around(Affine::scale_non_uniform(self.scale.x, self.scale.y))
             }
-            Operator::Rotate | Operator::RotateAtCenter => {
+            TransformVerb::Rotate | TransformVerb::RotateAtCenter => {
                 around(Affine::rotate(self.angle.to_radians()))
             }
-            // 変形以外のオペレータはここへ来ない。
-            Operator::Delete | Operator::Yank => Affine::IDENTITY,
         }
     }
 
     /// ステータスラインに出す、いまの変形量。
     fn label(&self) -> String {
-        match self.operator {
-            Operator::Move => format!("MOVE {:+}, {:+}", self.delta.x, self.delta.y),
-            Operator::Scale | Operator::ScaleAtCenter => format!(
+        match self.verb {
+            TransformVerb::Move => format!("MOVE {:+}, {:+}", self.delta.x, self.delta.y),
+            TransformVerb::Scale | TransformVerb::ScaleAtCenter => format!(
                 "SCALE {}%, {}%",
                 (self.scale.x * 100.0).round(),
                 (self.scale.y * 100.0).round()
             ),
-            Operator::Rotate | Operator::RotateAtCenter => format!("ROTATE {:+}deg", self.angle),
-            Operator::Delete | Operator::Yank => String::new(),
+            TransformVerb::Rotate | TransformVerb::RotateAtCenter => {
+                format!("ROTATE {:+}deg", self.angle)
+            }
         }
     }
 }
@@ -262,6 +266,7 @@ impl Editor {
             SimpleAction::ScaleUniform { grow } => {
                 self.adjust_scale_uniform(if grow { 1.0 } else { -1.0 }, count);
             }
+            SimpleAction::Transform(verb) => self.start_transform(verb),
             SimpleAction::ConfirmTransform => self.confirm_transform(),
             SimpleAction::CancelTransform => self.cancel_transform(),
             // ドットリピートは M5。
@@ -278,8 +283,16 @@ impl Editor {
 
     /// `<C-v>` の選択矩形。描画に使う。
     pub fn visual_rect(&self) -> Option<Rect> {
-        let visual = self.visual?;
+        let visual = self.visual.as_ref()?;
         (visual.kind == VisualKind::Block).then(|| Rect::from_points(visual.anchor, self.cursor))
+    }
+
+    /// `v` で通ってきた軌跡。描画に使う (§6)。
+    pub fn visual_trail(&self) -> &[Point] {
+        match self.visual.as_ref() {
+            Some(visual) if visual.kind == VisualKind::Touch => &visual.trail,
+            _ => &[],
+        }
     }
 
     /// `v` / `<C-v>` — ビジュアルモードに入る。
@@ -288,6 +301,7 @@ impl Editor {
         self.visual = Some(VisualState {
             kind,
             anchor: self.cursor,
+            trail: vec![self.cursor],
         });
         self.mode = Mode::Visual;
         if kind == VisualKind::Touch {
@@ -298,10 +312,20 @@ impl Editor {
 
     /// 経路が掠めたオブジェクトを選択に加える。`<C-v>` では矩形から選び直す。
     fn extend_selection_along(&mut self, path: &[Point]) {
-        let Some(visual) = self.visual else {
+        let Some(visual) = self.visual.as_mut() else {
             return;
         };
-        match visual.kind {
+        let kind = visual.kind;
+        let anchor = visual.anchor;
+        if kind == VisualKind::Touch {
+            // 動かなかった打鍵で同じ点を重ねない。
+            for &point in path {
+                if visual.trail.last() != Some(&point) {
+                    visual.trail.push(point);
+                }
+            }
+        }
+        match kind {
             VisualKind::Touch => {
                 let mut from = self.cursor;
                 let mut found = Vec::new();
@@ -320,7 +344,7 @@ impl Editor {
             VisualKind::Block => {
                 // 矩形は動かすたびに引き直すので、選択も毎回作り直す。
                 let cursor = path.last().copied().unwrap_or(self.cursor);
-                let rect = Rect::from_points(visual.anchor, cursor);
+                let rect = Rect::from_points(anchor, cursor);
                 self.selection = self
                     .document
                     .objects_in_z_order()
@@ -480,11 +504,6 @@ impl Editor {
         match operator {
             Operator::Delete => self.delete_at(&targets),
             Operator::Yank => self.yank_at(&targets),
-            Operator::Move
-            | Operator::Scale
-            | Operator::Rotate
-            | Operator::ScaleAtCenter
-            | Operator::RotateAtCenter => self.start_transform(operator, &targets),
         }
     }
 
@@ -574,16 +593,26 @@ impl Editor {
         self.transform.as_ref().map(PendingTransform::label)
     }
 
-    fn start_transform(&mut self, operator: Operator, targets: &[ZIndex]) {
+    /// `m` `s` `r` `S` `R` — 暗黙の対象 (選択集合、空ならカーソル直下) を掴んで変形を始める。
+    ///
+    /// オペレータと違って目的語を待たないので、`s10+` のように押した直後から
+    /// 量を指定できる (§4.1)。
+    fn start_transform(&mut self, verb: TransformVerb) {
+        let targets = self.resolve_target(Target::Selection);
+        if self.visual.is_some() {
+            self.leave_visual();
+        }
+        self.selection.clear();
         let originals: Vec<Object> = targets
             .iter()
             .filter_map(|&z| self.document.object_at_z(z).cloned())
             .collect();
         if originals.is_empty() {
+            self.report_error("no target: place the cursor on an object or select first");
             return;
         }
         // 大文字は対象自身の中心、小文字はカーソルを基準点にする (§4.1)。
-        let pivot = if operator.pivots_at_center() {
+        let pivot = if verb.pivots_at_center() {
             let bounds = originals
                 .iter()
                 .map(Object::bounding_box)
@@ -594,7 +623,7 @@ impl Editor {
             self.cursor
         };
         self.transform = Some(PendingTransform {
-            operator,
+            verb,
             pivot,
             targets: originals.iter().map(|object| object.id).collect(),
             originals,
@@ -622,16 +651,15 @@ impl Editor {
             _ => return true,
         };
         let count = f64::from(count.max(1));
-        match pending.operator {
-            Operator::Move => pending.delta += Vec2::new(dx, dy) * count * grid,
-            Operator::Scale | Operator::ScaleAtCenter => {
+        match pending.verb {
+            TransformVerb::Move => pending.delta += Vec2::new(dx, dy) * count * grid,
+            TransformVerb::Scale | TransformVerb::ScaleAtCenter => {
                 // hjkl は軸別。1押し 1%。
                 pending.scale.x += dx * count / 100.0;
                 pending.scale.y += dy * count / 100.0;
             }
             // h/l で±。1押し 1度。上下は回転に使わない。
-            Operator::Rotate | Operator::RotateAtCenter => pending.angle += dx * count,
-            Operator::Delete | Operator::Yank => {}
+            TransformVerb::Rotate | TransformVerb::RotateAtCenter => pending.angle += dx * count,
         }
         self.refresh_transform_preview();
         true
@@ -642,7 +670,10 @@ impl Editor {
         let Some(pending) = self.transform.as_mut() else {
             return;
         };
-        if !matches!(pending.operator, Operator::Scale | Operator::ScaleAtCenter) {
+        if !matches!(
+            pending.verb,
+            TransformVerb::Scale | TransformVerb::ScaleAtCenter
+        ) {
             return;
         }
         let amount = sign * f64::from(count.max(1)) / 100.0;
@@ -671,7 +702,7 @@ impl Editor {
         }
         // `m` は「掴んで運ぶ」ので、対象と一緒にカーソルも動く (§9)。
         if let Some(pending) = self.transform.as_ref()
-            && pending.operator == Operator::Move
+            && pending.verb == TransformVerb::Move
         {
             self.cursor = self.clamp_to_grid(pending.origin_cursor + pending.delta);
         }
@@ -846,9 +877,9 @@ impl Editor {
             }
             "set" => self.set_option(argument),
             "resize" => self.resize_canvas(argument),
-            "move" => self.command_transform(Operator::Move, argument),
-            "scale" => self.command_transform(Operator::ScaleAtCenter, argument),
-            "rotate" => self.command_transform(Operator::RotateAtCenter, argument),
+            "move" => self.command_transform(TransformVerb::Move, argument),
+            "scale" => self.command_transform(TransformVerb::ScaleAtCenter, argument),
+            "rotate" => self.command_transform(TransformVerb::RotateAtCenter, argument),
             _ => self.report_error(format!("unknown command: {name}")),
         }
     }
@@ -927,44 +958,43 @@ impl Editor {
     /// `:move X Y` `:scale N[%]` `:rotate N` — 数値指定の変形 (§4.4)。
     ///
     /// 対話版と違って即座に確定する。基準点は対話版の大文字と同じく対象自身の中心。
-    fn command_transform(&mut self, operator: Operator, argument: Option<&str>) {
-        let targets = self.resolve_target(Target::Selection);
-        if targets.is_empty() {
-            self.report_error("no target: select objects or place the cursor on one");
-            return;
-        }
+    fn command_transform(&mut self, verb: TransformVerb, argument: Option<&str>) {
         let Some(argument) = argument.filter(|a| !a.is_empty()) else {
             self.report_error("missing amount");
             return;
         };
 
-        self.start_transform(operator, &targets);
+        self.start_transform(verb);
         let Some(pending) = self.transform.as_mut() else {
+            // 対象が無ければ start_transform がエラーを出している。
             return;
         };
-        let ok = match operator {
-            Operator::Move => match parse_pair(argument) {
+        let ok = match verb {
+            TransformVerb::Move => match parse_pair(argument) {
                 Some((x, y)) => {
                     pending.delta = Vec2::new(x, y);
                     true
                 }
                 None => false,
             },
-            Operator::ScaleAtCenter => match argument.trim_end_matches('%').trim().parse::<f64>() {
-                Ok(percent) if percent > 0.0 => {
-                    pending.scale = Vec2::new(percent / 100.0, percent / 100.0);
-                    true
+            TransformVerb::ScaleAtCenter | TransformVerb::Scale => {
+                match argument.trim_end_matches('%').trim().parse::<f64>() {
+                    Ok(percent) if percent > 0.0 => {
+                        pending.scale = Vec2::new(percent / 100.0, percent / 100.0);
+                        true
+                    }
+                    _ => false,
                 }
-                _ => false,
-            },
-            Operator::RotateAtCenter => match argument.trim().parse::<f64>() {
-                Ok(degrees) => {
-                    pending.angle = degrees;
-                    true
+            }
+            TransformVerb::RotateAtCenter | TransformVerb::Rotate => {
+                match argument.trim().parse::<f64>() {
+                    Ok(degrees) => {
+                        pending.angle = degrees;
+                        true
+                    }
+                    _ => false,
                 }
-                _ => false,
-            },
-            _ => false,
+            }
         };
         if ok {
             self.confirm_transform();
@@ -1819,7 +1849,7 @@ mod tests {
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(96.0, 96.0);
 
-        feed(&mut editor, "mm"); // 暗黙の対象 (カーソル直下) を掴む
+        feed(&mut editor, "m"); // 暗黙の対象 (カーソル直下) を掴む
         feed(&mut editor, "5l2j");
         // 掴んでいる間はカーソルも一緒に動く
         assert_eq!(editor.cursor(), Point::new(136.0, 112.0));
@@ -1828,12 +1858,101 @@ mod tests {
     }
 
     #[test]
+    fn 変形動詞は目的語を待たずに始まる() {
+        // s の直後にそのまま量を指定できる。オペレータだった頃は `+` が
+        // 目的語として解釈されて破棄されていた (§9)。
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // 幅16
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "s10+");
+        assert!(
+            editor.transform_label().is_some(),
+            "押した時点で変形が始まる"
+        );
+        feed(&mut editor, "<CR>");
+
+        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        assert!((bounds.x1 - bounds.x0 - 17.6).abs() < 1e-6, "+10%");
+    }
+
+    #[test]
+    fn 回転も直接量を指定できる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "r90l<CR>");
+
+        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        assert!((bounds.y1 - 112.0).abs() < 1e-6, "始点を支点に真下へ倒れる");
+    }
+
+    #[test]
+    fn 対象がなければ変形はエラーになる() {
+        let mut editor = editor_at(400.0, 400.0);
+        feed(&mut editor, "s");
+        assert!(editor.transform_label().is_none());
+        assert!(editor.message().is_some_and(|m| m.is_error));
+    }
+
+    #[test]
+    fn ビジュアルで選んでから変形できる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v8j");
+        assert_eq!(editor.selection().len(), 2);
+
+        feed(&mut editor, "m4l<CR>");
+        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(anchors(&editor)[0], Point::new(128.0, 96.0));
+        assert_eq!(anchors(&editor)[1], Point::new(128.0, 160.0));
+    }
+
+    #[test]
+    fn vの軌跡が記録され抜けると消える() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "v");
+        assert_eq!(editor.visual_trail(), [Point::new(96.0, 96.0)]);
+        feed(&mut editor, "4l2j");
+        assert_eq!(
+            editor.visual_trail(),
+            [
+                Point::new(96.0, 96.0),
+                Point::new(128.0, 96.0),
+                Point::new(128.0, 112.0)
+            ]
+        );
+
+        feed(&mut editor, "<Esc>");
+        assert!(editor.visual_trail().is_empty());
+    }
+
+    #[test]
+    fn 矩形選択では軌跡を描かない() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "<C-v>4l2j");
+        assert!(
+            editor.visual_trail().is_empty(),
+            "矩形そのものが見えるので不要"
+        );
+        assert!(editor.visual_rect().is_some());
+    }
+
+    #[test]
     fn 変形はescで取り消せカーソルも戻る() {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(96.0, 96.0);
 
-        feed(&mut editor, "mm5l2j<Esc>");
+        feed(&mut editor, "m5l2j<Esc>");
         assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)], "形は元通り");
         assert_eq!(editor.cursor(), Point::new(96.0, 96.0), "カーソルも戻る");
     }
@@ -1843,7 +1962,7 @@ mod tests {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(96.0, 96.0);
-        feed(&mut editor, "mm5l<CR>");
+        feed(&mut editor, "m5l<CR>");
         assert_eq!(anchors(&editor), vec![Point::new(136.0, 96.0)]);
 
         feed(&mut editor, "u");
@@ -1856,7 +1975,7 @@ mod tests {
         draw_line_at(&mut editor, 96.0, 96.0); // (96,96)-(112,96)
         // 始点にカーソルを置いて 90度回すと、線は下向きになる
         editor.cursor = Point::new(96.0, 96.0);
-        feed(&mut editor, "rr90l<CR>");
+        feed(&mut editor, "r90l<CR>");
 
         let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
         assert!((bounds.x1 - 96.0).abs() < 1e-6, "支点の x に畳まれる");
@@ -1870,7 +1989,7 @@ mod tests {
         // カーソルを遠くに置いても、支点は対象の中心
         editor.cursor = Point::new(400.0, 400.0);
         feed(&mut editor, "w"); // 選択のためカーソルを載せる
-        feed(&mut editor, "RR180l<CR>");
+        feed(&mut editor, "R180l<CR>");
 
         // 180度回しても中心対称なので、位置は変わらない
         let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
@@ -1884,7 +2003,7 @@ mod tests {
         draw_line_at(&mut editor, 96.0, 96.0); // 幅16
         editor.cursor = Point::new(96.0, 96.0);
         // 支点が始点なので、100% 増やすと幅が倍になる
-        feed(&mut editor, "ss100+<CR>");
+        feed(&mut editor, "s100+<CR>");
 
         let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
         assert!((bounds.x1 - bounds.x0 - 32.0).abs() < 1e-6, "幅が倍");
