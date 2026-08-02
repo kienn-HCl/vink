@@ -105,12 +105,14 @@ pub enum SimpleAction {
     Repeat,
     /// ノーマルモードからのモード遷移。
     EnterMode(Mode),
-    /// ドローモードの `Space` — ペンの上げ下げ (§4.2)。
-    TogglePen,
-    /// ドローモードの `Backspace` — 直前のセグメントを取り消す (§4.2)。
-    UndoSegment,
+    /// ドローモードの `Space` — カーソル位置に頂点を打つ (§4.2)。
+    PlaceVertex,
+    /// ドローモードの `Backspace` — 直前の頂点を取り消す (§4.2)。
+    UndoVertex,
     /// ドローモードの `ESC` — パスを確定してノーマルへ戻る (§4.2)。
     FinishPath,
+    /// ドローモードの `Enter` — パスを確定し、その場から新しいパスを始める (§4.2)。
+    FinishAndContinue,
 }
 
 /// オペレータが取る目的語。

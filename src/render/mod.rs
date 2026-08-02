@@ -44,6 +44,8 @@ pub struct Theme {
     pub status_mode: Color,
     pub status_info: Color,
     pub status_error: Color,
+    /// ドローモードのラバーバンド (未確定の線)。
+    pub draw_preview: Color,
 }
 
 impl Default for Theme {
@@ -59,6 +61,7 @@ impl Default for Theme {
             status_mode: Color::from_rgb8(0x7f, 0xc8, 0x6a),
             status_info: Color::from_rgb8(0x8a, 0xb8, 0xe0),
             status_error: Color::from_rgb8(0xe8, 0x7a, 0x70),
+            draw_preview: Color::from_rgb8(0x9a, 0x9a, 0xb0),
         }
     }
 }
@@ -134,8 +137,9 @@ impl Painter {
 
     /// ドキュメントのオブジェクトと、作図中のパス (§3.1, §4.2)。
     ///
-    /// 作図中のパスも確定後と同じ見た目で描く。確定前後で線が変わらないほうが、
-    /// 引いている最中の形を判断しやすい。
+    /// 確定済みの頂点列は確定後と同じ見た目で、最後の頂点からカーソルまでの
+    /// 未確定区間 (ラバーバンド) は薄い色で描く。打つ前の線との区別がつかないと、
+    /// どこまでが確定したのか画面から読めない。
     fn draw_objects(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport) {
         let transform = viewport.affine();
         for layer in editor.document.layers() {
@@ -146,6 +150,15 @@ impl Painter {
         }
         if let Some(path) = editor.drawing_path() {
             self.stroke_shape(scene, transform, path, &Style::default());
+        }
+        if let Some(line) = editor.preview_line() {
+            scene.stroke(
+                &Stroke::new(Style::default().stroke_width),
+                transform,
+                self.theme.draw_preview,
+                None,
+                &line,
+            );
         }
     }
 
@@ -266,10 +279,6 @@ impl Painter {
         }
 
         put(editor.mode.label(), self.theme.status_mode);
-        if editor.pen_down() == Some(false) {
-            // ペンが上がっていることは形に現れないので、ここでしか分からない。
-            put(" (pen up)", self.theme.status_mode);
-        }
 
         let cursor = editor.cursor();
         put(

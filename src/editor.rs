@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use vello::kurbo::{BezPath, PathEl, Point};
+use vello::kurbo::{BezPath, Line, PathEl, Point};
 
 use crate::document::{Document, Shape, Style};
 use crate::input::key::{Key, KeyCode};
@@ -26,18 +26,16 @@ pub struct Message {
     pub is_error: bool,
 }
 
-/// ドローモード中だけ存在する状態 (§4.2)。
+/// ドローモード中だけ存在する状態 (§4.2、頂点方式)。
+///
+/// hjkl は移動だけで線を確定せず、`Space` を押した位置が頂点になる。
+/// 繋がった1本のパスが1オブジェクトなので、パスのサブパスは常に1つ
+/// (先頭の `MoveTo` 1つと、それに続く `LineTo` の列)。
 #[derive(Debug, Clone)]
 struct DrawState {
-    /// 作図中のパス。確定するまでドキュメントには入らない。
+    /// 確定済みの頂点列。確定するまでドキュメントには入らない。
+    /// 始点を `Backspace` で消した直後だけ空になる。
     path: BezPath,
-    /// ペンが下りているか。上がっている間は移動のみ。
-    pen_down: bool,
-    /// 次のセグメントの前に `MoveTo` が要るか。
-    ///
-    /// パスの開始直後と、ペンを上げてから下ろした直後に立つ。SVG のサブパスと
-    /// ペンの上げ下げが対応する。
-    needs_move: bool,
 }
 
 pub struct Editor {
@@ -91,14 +89,16 @@ impl Editor {
         &self.command_line
     }
 
-    /// 作図中ならペンが下りているか。ドローモードでなければ `None`。
-    pub fn pen_down(&self) -> Option<bool> {
-        self.draw.as_ref().map(|d| d.pen_down)
-    }
-
     /// 作図中のパス。確定前なので、描画はするがドキュメントには入っていない。
     pub fn drawing_path(&self) -> Option<&BezPath> {
         self.draw.as_ref().map(|d| &d.path)
+    }
+
+    /// ラバーバンド (最後の頂点からカーソルへの未確定の線)。ドローモード中のみ。
+    pub fn preview_line(&self) -> Option<Line> {
+        let draw = self.draw.as_ref()?;
+        let last = current_point(&draw.path)?;
+        (last != self.cursor).then(|| Line::new(last, self.cursor))
     }
 
     /// `:q` が実行されたか。
@@ -139,9 +139,10 @@ impl Editor {
                 self.command_line.clear();
             }
             SimpleAction::EnterMode(_) => {}
-            SimpleAction::TogglePen => self.toggle_pen(),
-            SimpleAction::UndoSegment => self.undo_segment(),
+            SimpleAction::PlaceVertex => self.place_vertex(),
+            SimpleAction::UndoVertex => self.undo_vertex(),
             SimpleAction::FinishPath => self.finish_path(),
+            SimpleAction::FinishAndContinue => self.finish_and_continue(),
             // undo/redo・ペースト・削除・ドットリピートは M3 以降。
             SimpleAction::Undo
             | SimpleAction::Redo
@@ -151,46 +152,45 @@ impl Editor {
         }
     }
 
-    // --- ドローモード (§4.2) ---
+    // --- ドローモード (§4.2、頂点方式) ---
 
-    /// `i` — カーソル位置から新規パスを開始する。
+    /// `i` — カーソル位置を始点として新規パスを開始する。
     fn start_path(&mut self) {
         self.mode = Mode::Draw;
-        self.draw = Some(DrawState {
-            path: BezPath::new(),
-            pen_down: true,
-            needs_move: true,
-        });
+        let mut path = BezPath::new();
+        path.move_to(self.cursor);
+        self.draw = Some(DrawState { path });
     }
 
-    /// `Space` — ペンの上げ下げ。下ろした位置から新しいサブパスが始まる。
-    fn toggle_pen(&mut self) {
-        if let Some(draw) = self.draw.as_mut() {
-            draw.pen_down = !draw.pen_down;
-            if draw.pen_down {
-                draw.needs_move = true;
-            }
-        }
-    }
-
-    /// `Backspace` — 直前のセグメントを取り消し、カーソルをその始点へ戻す。
-    fn undo_segment(&mut self) {
+    /// `Space` — カーソル位置に頂点を打ち、直前の頂点と直線で結ぶ。
+    fn place_vertex(&mut self) {
         let Some(draw) = self.draw.as_mut() else {
             return;
         };
-        draw.path.pop();
-        let point = current_point(&draw.path);
-        draw.needs_move = point.is_none();
-        if let Some(point) = point {
-            self.cursor = point;
+        match current_point(&draw.path) {
+            // 始点を消した後の打ち直し。ここが新しい始点になる。
+            None => draw.path.move_to(self.cursor),
+            Some(last) if last != self.cursor => draw.path.line_to(self.cursor),
+            // 直前の頂点と同じ位置。長さ0の線は作らない。
+            Some(_) => {}
         }
     }
 
-    /// `ESC` — パスを確定してノーマルモードへ戻る。
+    /// `Backspace` — 直前の頂点を取り消す。カーソルは動かさない。
     ///
-    /// 線を1本も引かずに抜けた場合は、空のオブジェクトを作らずに捨てる。
-    fn finish_path(&mut self) {
-        self.mode = Mode::Normal;
+    /// ラバーバンドが1つ前の頂点から張り直されるだけなので、打ち損じた頂点を
+    /// 消してもカーソル位置 (次に打ちたい場所) は失われない。
+    fn undo_vertex(&mut self) {
+        if let Some(draw) = self.draw.as_mut() {
+            draw.path.pop();
+        }
+    }
+
+    /// 確定処理の本体。頂点を結ぶ線が1本以上あればオブジェクトにする。
+    ///
+    /// 最後の頂点からカーソルまでの未確定区間 (ラバーバンド) は、打っていない
+    /// 以上ここで捨てられる。線を1本も打たずに終えた場合は何も作らない。
+    fn commit_path(&mut self) {
         let Some(draw) = self.draw.take() else {
             return;
         };
@@ -198,11 +198,25 @@ impl Editor {
             .path
             .elements()
             .iter()
-            .any(|el| !matches!(el, PathEl::MoveTo(_)))
+            .any(|el| matches!(el, PathEl::LineTo(_)))
         {
             self.document
                 .insert(Shape::Path(draw.path), Style::default());
         }
+    }
+
+    /// `ESC` — パスを確定してノーマルモードへ戻る。
+    fn finish_path(&mut self) {
+        self.commit_path();
+        self.mode = Mode::Normal;
+    }
+
+    /// `Enter` — パスを確定し、ドローモードに留まってカーソル位置から次のパスを始める。
+    ///
+    /// まだ線を打っていない場合は何も確定されず、始点を置き直すだけになる。
+    fn finish_and_continue(&mut self) {
+        self.commit_path();
+        self.start_path();
     }
 
     // --- コマンドラインモード (§4.4) ---
@@ -305,6 +319,8 @@ impl Editor {
 
     // --- カーソル移動 (§3.2, §3.3) ---
 
+    /// モーションはどのモードでも「ただ移動する」だけで、副作用を持たない。
+    /// ドローモードで線になるのは `Space` で頂点を打った瞬間 (§4.2)。
     fn move_cursor(&mut self, motion: Motion) {
         let step = |count: u32| f64::from(count) * self.grid;
         let canvas = self.document.canvas;
@@ -323,20 +339,7 @@ impl Editor {
             // オブジェクト間ジャンプは M3。
             Motion::NextObject(_) | Motion::PrevObject(_) => return,
         };
-        let to = self.clamp_to_grid(target);
-        self.cursor = to;
-
-        // ドローモードでは、移動がそのまま直線セグメントになる (§4.2)。
-        if let Some(draw) = self.draw.as_mut()
-            && draw.pen_down
-            && to != from
-        {
-            if draw.needs_move {
-                draw.path.move_to(from);
-                draw.needs_move = false;
-            }
-            draw.path.line_to(to);
-        }
+        self.cursor = self.clamp_to_grid(target);
     }
 
     /// キャンバス内に収めたうえでグリッド交点に載せる。
@@ -466,119 +469,107 @@ mod tests {
         assert_eq!(c.y % DEFAULT_GRID, 0.0);
     }
 
-    // --- ドローモード (§4.2) ---
+    // --- ドローモード (§4.2、頂点方式) ---
 
-    #[test]
-    fn iでドローモードに入りペンが下りている() {
-        let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "i");
-        assert_eq!(editor.mode, Mode::Draw);
-        assert_eq!(editor.pen_down(), Some(true));
-        // 押しただけでは点も打たない
-        assert!(path_of(&editor).is_empty());
+    /// 確定済みオブジェクトのパス要素を取り出す。
+    fn object_path(editor: &Editor, index: usize) -> Vec<PathEl> {
+        let Shape::Path(path) = &editor.document.layers()[0].objects[index].shape;
+        path.elements().to_vec()
     }
 
     #[test]
-    fn hjklで直線セグメントを引く() {
+    fn iでドローモードに入り始点が置かれる() {
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "ill");
+        feed(&mut editor, "i");
+        assert_eq!(editor.mode, Mode::Draw);
+        assert_eq!(
+            path_of(&editor),
+            vec![PathEl::MoveTo(Point::new(80.0, 80.0))]
+        );
+        // カーソルが始点に重なっている間はラバーバンドも無い
+        assert_eq!(editor.preview_line(), None);
+    }
+
+    #[test]
+    fn 移動だけでは線を確定しない() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i3l2j");
+        assert_eq!(
+            path_of(&editor),
+            vec![PathEl::MoveTo(Point::new(80.0, 80.0))]
+        );
+        // 始点からカーソルまでラバーバンドが張られる
+        assert_eq!(
+            editor.preview_line(),
+            Some(Line::new((80.0, 80.0), (104.0, 96.0)))
+        );
+    }
+
+    #[test]
+    fn spaceで頂点を打つと斜め線が引ける() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i3l3j<Space>");
         assert_eq!(
             path_of(&editor),
             vec![
                 PathEl::MoveTo(Point::new(80.0, 80.0)),
-                PathEl::LineTo(Point::new(88.0, 80.0)),
+                PathEl::LineTo(Point::new(104.0, 104.0)),
+            ]
+        );
+        // 打った直後はラバーバンドが消える
+        assert_eq!(editor.preview_line(), None);
+    }
+
+    #[test]
+    fn 同じ位置に頂点を打っても長さ0の線を作らない() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i<Space><Space>");
+        assert_eq!(
+            path_of(&editor),
+            vec![PathEl::MoveTo(Point::new(80.0, 80.0))]
+        );
+    }
+
+    #[test]
+    fn backspaceで頂点を取り消してもカーソルは動かない() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i3l<Space>3j<Space><BS>");
+        assert_eq!(
+            path_of(&editor),
+            vec![
+                PathEl::MoveTo(Point::new(80.0, 80.0)),
+                PathEl::LineTo(Point::new(104.0, 80.0)),
+            ]
+        );
+        // カーソルは取り消した頂点の位置に残り、ラバーバンドが張り直される
+        assert_eq!(editor.cursor(), Point::new(104.0, 104.0));
+        assert_eq!(
+            editor.preview_line(),
+            Some(Line::new((104.0, 80.0), (104.0, 104.0)))
+        );
+    }
+
+    #[test]
+    fn backspaceで始点まで消しても打ち直せる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "il<BS><BS>");
+        assert!(path_of(&editor).is_empty());
+        assert_eq!(editor.preview_line(), None);
+        // 次の Space が新しい始点になる
+        feed(&mut editor, "<Space>l<Space>");
+        assert_eq!(
+            path_of(&editor),
+            vec![
+                PathEl::MoveTo(Point::new(88.0, 80.0)),
                 PathEl::LineTo(Point::new(96.0, 80.0)),
             ]
         );
     }
 
     #[test]
-    fn カウント付きの移動は1本のセグメントになる() {
+    fn escで確定してノーマルへ戻る() {
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "i3l");
-        assert_eq!(
-            path_of(&editor),
-            vec![
-                PathEl::MoveTo(Point::new(80.0, 80.0)),
-                PathEl::LineTo(Point::new(104.0, 80.0)),
-            ]
-        );
-    }
-
-    #[test]
-    fn ペンを上げると移動だけになる() {
-        let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "il<Space>ll");
-        assert_eq!(editor.pen_down(), Some(false));
-        assert_eq!(editor.cursor(), Point::new(104.0, 80.0));
-        assert_eq!(
-            path_of(&editor),
-            vec![
-                PathEl::MoveTo(Point::new(80.0, 80.0)),
-                PathEl::LineTo(Point::new(88.0, 80.0)),
-            ]
-        );
-    }
-
-    #[test]
-    fn ペンを下ろし直すと新しいサブパスが始まる() {
-        let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "il<Space>l<Space>l");
-        assert_eq!(
-            path_of(&editor),
-            vec![
-                PathEl::MoveTo(Point::new(80.0, 80.0)),
-                PathEl::LineTo(Point::new(88.0, 80.0)),
-                // ペンを上げている間に 96 まで移動し、そこから引き直す
-                PathEl::MoveTo(Point::new(96.0, 80.0)),
-                PathEl::LineTo(Point::new(104.0, 80.0)),
-            ]
-        );
-    }
-
-    #[test]
-    fn キャンバス端で動けないときはセグメントを作らない() {
-        let mut editor = editor_at(0.0, 0.0);
-        feed(&mut editor, "ihhh");
-        assert!(path_of(&editor).is_empty());
-    }
-
-    #[test]
-    fn backspaceで直前のセグメントを取り消す() {
-        let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "ill");
-        feed(&mut editor, "<BS>");
-        assert_eq!(
-            path_of(&editor),
-            vec![
-                PathEl::MoveTo(Point::new(80.0, 80.0)),
-                PathEl::LineTo(Point::new(88.0, 80.0)),
-            ]
-        );
-        // カーソルもセグメントの始点へ戻る
-        assert_eq!(editor.cursor(), Point::new(88.0, 80.0));
-    }
-
-    #[test]
-    fn backspaceで空になっても壊れない() {
-        let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "il<BS><BS><BS>");
-        assert!(path_of(&editor).is_empty());
-        // 空にしてから引き直せる
-        feed(&mut editor, "l");
-        assert_eq!(
-            path_of(&editor),
-            vec![
-                PathEl::MoveTo(Point::new(80.0, 80.0)),
-                PathEl::LineTo(Point::new(88.0, 80.0)),
-            ]
-        );
-    }
-
-    #[test]
-    fn escでパスが確定してノーマルへ戻る() {
-        let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "ill<Esc>");
+        feed(&mut editor, "i5l<Space><Esc>");
         assert_eq!(editor.mode, Mode::Normal);
         assert!(editor.drawing_path().is_none());
         assert_eq!(editor.document.object_count(), 1);
@@ -586,22 +577,69 @@ mod tests {
     }
 
     #[test]
-    fn 線を引かずに抜けてもオブジェクトを作らない() {
+    fn 確定時に未確定のラバーバンド区間は捨てられる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i3l<Space>3l<Esc>");
+        assert_eq!(
+            object_path(&editor, 0),
+            vec![
+                PathEl::MoveTo(Point::new(80.0, 80.0)),
+                PathEl::LineTo(Point::new(104.0, 80.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn 頂点を打たずに抜けてもオブジェクトを作らない() {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i<Esc>");
         assert_eq!(editor.document.object_count(), 0);
         assert!(!editor.document.is_modified());
 
-        // 移動だけしてペンを下ろさなかった場合も同じ
-        feed(&mut editor, "i<Space>ll<Esc>");
+        // 移動だけして頂点を打たなかった場合も同じ
+        feed(&mut editor, "ill<Esc>");
         assert_eq!(editor.document.object_count(), 0);
+    }
+
+    #[test]
+    fn enterで確定して続きから新しいパスを始める() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i3l<Space><CR>3j<Space><Esc>");
+        // 繋がったパスごとに別オブジェクトになる
+        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(
+            object_path(&editor, 0),
+            vec![
+                PathEl::MoveTo(Point::new(80.0, 80.0)),
+                PathEl::LineTo(Point::new(104.0, 80.0)),
+            ]
+        );
+        assert_eq!(
+            object_path(&editor, 1),
+            vec![
+                PathEl::MoveTo(Point::new(104.0, 80.0)),
+                PathEl::LineTo(Point::new(104.0, 104.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn 線を打つ前のenterは始点を置き直すだけ() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i3l<CR>");
+        assert_eq!(editor.mode, Mode::Draw);
+        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(
+            path_of(&editor),
+            vec![PathEl::MoveTo(Point::new(104.0, 80.0))]
+        );
     }
 
     #[test]
     fn 確定後はノーマルモードのモーションが効く() {
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "ill<Esc>gg");
-        assert_eq!(editor.cursor(), Point::new(96.0, 0.0));
+        feed(&mut editor, "il<Space><Esc>gg");
+        assert_eq!(editor.cursor(), Point::new(88.0, 0.0));
         assert_eq!(editor.document.object_count(), 1);
     }
 
@@ -648,7 +686,7 @@ mod tests {
     #[test]
     fn qは未保存の変更があると拒否する() {
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "ill<Esc>");
+        feed(&mut editor, "il<Space>l<Space><Esc>");
         feed(&mut editor, ":q<CR>");
         assert!(!editor.should_quit());
         assert!(editor.message().is_some_and(|m| m.is_error));
@@ -657,7 +695,7 @@ mod tests {
     #[test]
     fn q強制は未保存でも終了する() {
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "ill<Esc>");
+        feed(&mut editor, "il<Space>l<Space><Esc>");
         feed(&mut editor, ":q!<CR>");
         assert!(editor.should_quit());
     }
@@ -675,7 +713,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "ill<Esc>");
+        feed(&mut editor, "il<Space>l<Space><Esc>");
         feed(&mut editor, &format!(":w {}<CR>", path.display()));
 
         assert!(editor.message().is_some_and(|m| !m.is_error));
@@ -686,7 +724,7 @@ mod tests {
         assert!(svg.contains("<path d=\"M80,80 L88,80 L96,80\""), "{svg}");
 
         // 2回目は引数なしで同じ場所に書ける
-        feed(&mut editor, "il<Esc>");
+        feed(&mut editor, "il<Space><Esc>");
         feed(&mut editor, ":w<CR>");
         assert!(editor.message().is_some_and(|m| !m.is_error));
         assert_eq!(
@@ -706,7 +744,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "ill<Esc>");
+        feed(&mut editor, "il<Space>l<Space><Esc>");
         feed(&mut editor, &format!(":wq {}<CR>", path.display()));
         assert!(editor.should_quit());
         assert!(path.exists());
@@ -717,7 +755,7 @@ mod tests {
     #[test]
     fn 書き出しに失敗したらwqでも終了しない() {
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "ill<Esc>");
+        feed(&mut editor, "il<Space>l<Space><Esc>");
         // 存在しないディレクトリの下には書けない
         feed(&mut editor, ":wq /nonexistent-dir-for-vink/out.svg<CR>");
         assert!(!editor.should_quit());

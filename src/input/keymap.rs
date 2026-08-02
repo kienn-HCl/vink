@@ -155,11 +155,11 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     (":", Bind::Simple(SimpleAction::EnterMode(Mode::Command))),
 ];
 
-/// ドローモードの割り当て (§4.2)。
+/// ドローモードの割り当て (§4.2、頂点方式)。
 ///
-/// hjkl はノーマルモードと同じモーションだが、ドローモードでは
-/// 「カーソルを動かしつつ直線セグメントを引く」意味になる。同じモーションを
-/// モードが読み替える形にしてあるので、モーションを増やしても両モードに効く。
+/// hjkl はノーマルモードと同じモーションで、意味も同じ「ただの移動」。
+/// 線を確定するのは `Space` (頂点を打つ) だけで、移動と編集が分離している。
+/// 縦横の移動を合成してから打てば斜め線になる。
 ///
 /// 未収録: `R` 矩形 / `C` 円 (図形挿入 / M6)、`~` ベジェ化 (§8)。
 const DRAW_MODE: &[(&str, Bind)] = &[
@@ -167,8 +167,9 @@ const DRAW_MODE: &[(&str, Bind)] = &[
     ("j", Bind::Motion(MotionKind::Down)),
     ("k", Bind::Motion(MotionKind::Up)),
     ("l", Bind::Motion(MotionKind::Right)),
-    ("<Space>", Bind::Simple(SimpleAction::TogglePen)),
-    ("<BS>", Bind::Simple(SimpleAction::UndoSegment)),
+    ("<Space>", Bind::Simple(SimpleAction::PlaceVertex)),
+    ("<BS>", Bind::Simple(SimpleAction::UndoVertex)),
+    ("<CR>", Bind::Simple(SimpleAction::FinishAndContinue)),
     ("<Esc>", Bind::Simple(SimpleAction::FinishPath)),
 ];
 
@@ -218,8 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn ドローモードは同じhjklを別の意味で持つ() {
-        // 表はモードごとに独立している。意味の読み替えはエディタ側が行う (§4.2)。
+    fn ドローモードの表はノーマルモードと独立している() {
         let keymap = Keymap::default();
         assert_eq!(
             keymap.mode(Mode::Draw).lookup(&keys("j")),
@@ -227,7 +227,11 @@ mod tests {
         );
         assert_eq!(
             keymap.mode(Mode::Draw).lookup(&keys("<Space>")),
-            Lookup::Bound(Bind::Simple(SimpleAction::TogglePen))
+            Lookup::Bound(Bind::Simple(SimpleAction::PlaceVertex))
+        );
+        assert_eq!(
+            keymap.mode(Mode::Draw).lookup(&keys("<CR>")),
+            Lookup::Bound(Bind::Simple(SimpleAction::FinishAndContinue))
         );
         // ノーマルモード専用の割り当ては引けない
         assert_eq!(keymap.mode(Mode::Draw).lookup(&keys("gg")), Lookup::None);
