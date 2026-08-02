@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use vello::kurbo::{Affine, BezPath, Line, PathEl, Point, Rect, Size, Vec2};
 
 use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
-use crate::hint::{self, Hint, HintOutcome, HintState, HintTarget};
+use crate::hint::{self, Hint, HintOutcome, HintState};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
 use crate::input::{
@@ -20,10 +20,6 @@ use crate::svg;
 
 /// グリッド幅の既定値 (§3.3)。`:set grid=N` で変更する (M4)。
 pub const DEFAULT_GRID: f64 = 8.0;
-
-/// ヒントラベル1つが占めるおおよその幅 (キャンバス座標)。
-/// 隣り合うラベルを何段に分ければ重ならないかを、これとグリッド幅から決める。
-const HINT_LABEL_EXTENT: f64 = 22.0;
 
 /// カーソル直下と判定する許容半径。グリッド1つぶん (§9)。
 ///
@@ -50,17 +46,6 @@ struct Register {
 pub struct Message {
     pub text: String,
     pub is_error: bool,
-}
-
-/// ヒントジャンプの段階 (§4.1 の `f` / `F`)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HintStage {
-    /// `f` の1段階目。縦線 (列) を選ぶ。
-    Column,
-    /// `f` の2段階目。選んだ列の上で交点を選ぶ。
-    PointOnColumn,
-    /// `F`。オブジェクトを選ぶ。
-    Object,
 }
 
 /// マクロの状態 (§4.1)。
@@ -224,7 +209,12 @@ pub struct Editor {
     /// `q` / `@` の直後、レジスタ名の入力を待っている状態。
     awaiting_register: Option<AwaitingRegister>,
     /// ヒント表示中の状態 (§4.1)。
-    hint: Option<(HintStage, HintState)>,
+    hint: Option<HintState>,
+    /// カーソルからの相対目盛りを表示するか (§6)。`:set ruler` で切り替える。
+    ///
+    /// 格子は規則的なので、いくつ離れているか読めれば `15j` で正確に動ける。
+    /// vim の `relativenumber` と同じ役目。
+    pub relative_ruler: bool,
     register: Option<Register>,
     draw: Option<DrawState>,
     /// コマンドラインモードで入力中の文字列 (`:` は含まない)。
@@ -252,6 +242,7 @@ impl Default for Editor {
             macros: Macros::default(),
             awaiting_register: None,
             hint: None,
+            relative_ruler: false,
             register: None,
             draw: None,
             command_line: String::new(),
@@ -388,8 +379,7 @@ impl Editor {
             }
             SimpleAction::Transform(verb) => self.start_transform(verb),
             SimpleAction::Repeat => self.repeat_last_edit(),
-            SimpleAction::HintGrid => self.start_grid_hint(),
-            SimpleAction::HintObject => self.start_object_hint(),
+            SimpleAction::Hint => self.start_hint(),
             SimpleAction::MacroRecord => self.toggle_macro_record(),
             SimpleAction::MacroPlay => {
                 self.awaiting_register = Some(AwaitingRegister::Play { count });
@@ -875,65 +865,18 @@ impl Editor {
         self.cursor = pending.origin_cursor;
     }
 
-    // --- ヒントジャンプ (§4.1 の `f` / `F`) ---
+    // --- ヒントジャンプ (§4.1 の `f`) ---
 
     /// 表示中のヒント。描画に使う。
     pub fn hints(&self) -> Option<&HintState> {
-        self.hint.as_ref().map(|(_, state)| state)
+        self.hint.as_ref()
     }
 
-    /// 隣り合うラベルが重ならないために必要な段数。
+    /// `f` — オブジェクトへのヒントジャンプ。
     ///
-    /// グリッドが細かいと1段では文字が潰れるので、段違いに配置する (§6)。
-    fn hint_tiers(&self) -> usize {
-        (HINT_LABEL_EXTENT / self.grid).ceil().max(1.0) as usize
-    }
-
-    /// `f` — グリッド交点への2段階ジャンプ。まず縦線を選ぶ。
-    fn start_grid_hint(&mut self) {
-        let canvas = self.document.canvas;
-        let columns = (canvas.width / self.grid).floor() as usize + 1;
-        let tiers = self.hint_tiers();
-        let hints = hint::labels(columns)
-            .into_iter()
-            .enumerate()
-            .map(|(i, label)| {
-                let x = i as f64 * self.grid;
-                Hint {
-                    label,
-                    // ラベルは列の上端に並べる (§6)。
-                    at: Point::new(x, 0.0),
-                    tier: i % tiers,
-                    target: HintTarget::Column { x },
-                }
-            })
-            .collect();
-        self.hint = Some((HintStage::Column, HintState::new(hints)));
-    }
-
-    /// `f` の2段階目。選んだ列の上に交点を並べる。
-    fn start_point_hint(&mut self, x: f64) {
-        let canvas = self.document.canvas;
-        let rows = (canvas.height / self.grid).floor() as usize + 1;
-        let tiers = self.hint_tiers();
-        let hints = hint::labels(rows)
-            .into_iter()
-            .enumerate()
-            .map(|(i, label)| {
-                let point = Point::new(x, i as f64 * self.grid);
-                Hint {
-                    label,
-                    at: point,
-                    tier: i % tiers,
-                    target: HintTarget::Point(point),
-                }
-            })
-            .collect();
-        self.hint = Some((HintStage::PointOnColumn, HintState::new(hints)));
-    }
-
-    /// `F` — オブジェクトへの1段階ジャンプ。
-    fn start_object_hint(&mut self) {
+    /// グリッド交点は対象にしない。規則的に並んでいるので、相対目盛りを見て
+    /// `15j` のように数えて動けば足りる (§9)。
+    fn start_hint(&mut self) {
         let objects: Vec<(ObjectId, Point)> = self
             .document
             .objects_in_z_order()
@@ -949,17 +892,15 @@ impl Editor {
             .map(|(label, (id, at))| Hint {
                 label,
                 at,
-                // オブジェクトは間隔が読めないので段違いにしない。
-                tier: 0,
-                target: HintTarget::Object(id),
+                target: id,
             })
             .collect();
-        self.hint = Some((HintStage::Object, HintState::new(hints)));
+        self.hint = Some(HintState::new(hints));
     }
 
     /// ヒント表示中の打鍵。ラベルの入力として扱う。
     fn feed_hint(&mut self, key: Key) {
-        // ESC はヒントごと取り消す。2段階目でも1段階目には戻らない (§4.1)。
+        // ESC でヒントを取り消す。
         if key.code == KeyCode::Esc && !key.ctrl {
             self.hint = None;
             return;
@@ -968,51 +909,35 @@ impl Editor {
             self.hint = None;
             return;
         };
-        let Some((stage, state)) = self.hint.as_mut() else {
+        let Some(state) = self.hint.as_mut() else {
             return;
         };
-        let stage = *stage;
         match state.feed(c) {
             HintOutcome::Pending => {}
             HintOutcome::NoMatch => {
                 self.hint = None;
                 self.report_error("no such hint");
             }
-            HintOutcome::Chosen(target) => {
+            HintOutcome::Chosen(id) => {
                 self.hint = None;
-                self.take_hint(stage, target);
+                self.take_hint(id);
             }
         }
     }
 
-    /// 選ばれたヒントを処理する。
-    fn take_hint(&mut self, stage: HintStage, target: HintTarget) {
-        match target {
-            // 1段階目。選んだ列で2段階目を開く。
-            HintTarget::Column { x } => self.start_point_hint(x),
-            HintTarget::Point(point) => self.jump_to(point),
-            HintTarget::Object(id) => {
-                // ビジュアルモードの `F` は選択への個別追加になる (§4.3)。
-                if self.visual.is_some() && stage == HintStage::Object {
-                    if !self.selection.contains(&id) {
-                        self.selection.push(id);
-                    }
-                    return;
-                }
-                if let Some(anchor) = self.document.object_by_id(id).map(Object::anchor) {
-                    self.jump_to(anchor);
-                }
-            }
-        }
-    }
-
-    /// ヒントで選ばれた位置へ飛ぶ。ビジュアルモードなら通過ルールを効かせる。
-    fn jump_to(&mut self, point: Point) {
-        let destination = self.clamp_to_grid(point);
+    /// 選ばれたオブジェクトへ移る。
+    ///
+    /// ビジュアルモードでは選択への個別追加になる (§4.3)。
+    fn take_hint(&mut self, id: ObjectId) {
         if self.visual.is_some() {
-            self.extend_selection_along(&[destination]);
+            if !self.selection.contains(&id) {
+                self.selection.push(id);
+            }
+            return;
         }
-        self.cursor = destination;
+        if let Some(anchor) = self.document.object_by_id(id).map(Object::anchor) {
+            self.cursor = self.clamp_to_grid(anchor);
+        }
     }
 
     // --- マクロ (§4.1) ---
@@ -1286,8 +1211,24 @@ impl Editor {
     ///
     /// ドキュメントの編集ではないので履歴には積まない (vim の `:set` も undo できない)。
     fn set_option(&mut self, argument: Option<&str>) {
-        let Some((name, value)) = argument.and_then(|a| a.split_once('=')) else {
-            self.report_error("usage: :set grid=N");
+        let Some(argument) = argument.map(str::trim).filter(|a| !a.is_empty()) else {
+            self.report_error("usage: :set grid=N | :set ruler | :set noruler");
+            return;
+        };
+        // 値を取らない真偽の設定は `ruler` / `noruler` の形で書く (vim と同じ)。
+        match argument {
+            "ruler" => {
+                self.relative_ruler = true;
+                return;
+            }
+            "noruler" => {
+                self.relative_ruler = false;
+                return;
+            }
+            _ => {}
+        }
+        let Some((name, value)) = argument.split_once('=') else {
+            self.report_error(format!("unknown option: {argument}"));
             return;
         };
         match name.trim() {
@@ -2543,100 +2484,44 @@ mod tests {
     // --- ヒントジャンプ (§4.1) ---
 
     #[test]
-    fn fは二段階で交点へ飛ぶ() {
-        // 既定のキャンバス 800x600、グリッド 8 なら 101列 x 76行。
-        // どちらも2文字ラベルに収まる。
-        let mut editor = editor_at(96.0, 96.0);
-        feed(&mut editor, "f");
-        assert_eq!(editor.hints().unwrap().hints.len(), 101, "列の数");
-
-        // 1段階目: 3列目 (x=16) を選ぶ。101個なので2文字ラベル。
-        let third = editor.hints().unwrap().hints[2].label.clone();
-        feed(&mut editor, &third);
-        assert_eq!(editor.hints().unwrap().hints.len(), 76, "行の数");
-
-        // 2段階目: 5行目 (y=32) を選ぶ
-        let fifth = editor.hints().unwrap().hints[4].label.clone();
-        feed(&mut editor, &fifth);
-        assert!(editor.hints().is_none(), "確定してヒントが消える");
-        assert_eq!(editor.cursor(), Point::new(16.0, 32.0));
-    }
-
-    #[test]
-    fn 大文字fでオブジェクトへ飛ぶ() {
+    fn fでオブジェクトへ飛ぶ() {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
         draw_line_at(&mut editor, 296.0, 304.0);
         editor.cursor = Point::new(0.0, 0.0);
 
-        feed(&mut editor, "F");
+        feed(&mut editor, "f");
         assert_eq!(editor.hints().unwrap().hints.len(), 2);
         // 2個なので1文字ラベル。2つ目を選ぶ。
         let second = editor.hints().unwrap().hints[1].label.clone();
         feed(&mut editor, &second);
+        assert!(editor.hints().is_none());
         assert_eq!(editor.cursor(), anchor_of(296.0, 304.0));
     }
 
     #[test]
-    fn オブジェクトがなければ大文字fはエラー() {
+    fn オブジェクトがなければfはエラー() {
         let mut editor = editor_at(96.0, 96.0);
-        feed(&mut editor, "F");
+        feed(&mut editor, "f");
         assert!(editor.hints().is_none());
         assert!(editor.message().is_some_and(|m| m.is_error));
     }
 
     #[test]
     fn escでヒントを取り消す() {
-        let mut editor = editor_at(96.0, 96.0);
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(0.0, 0.0);
+
         feed(&mut editor, "f");
         assert!(editor.hints().is_some());
         feed(&mut editor, "<Esc>");
         assert!(editor.hints().is_none());
-        assert_eq!(
-            editor.cursor(),
-            Point::new(96.0, 96.0),
-            "カーソルは動かない"
-        );
+        assert_eq!(editor.cursor(), Point::new(0.0, 0.0), "カーソルは動かない");
     }
 
     #[test]
-    fn 二段階目のescは一段階目に戻らない() {
-        let mut editor = editor_at(96.0, 96.0);
-        feed(&mut editor, "f");
-        let first = editor.hints().unwrap().hints[0].label.clone();
-        feed(&mut editor, &first);
-        feed(&mut editor, "<Esc>");
-        assert!(editor.hints().is_none(), "ヒントごと抜ける");
-    }
-
-    #[test]
-    fn ドローモードでもfが使える() {
-        let mut editor = editor_at(96.0, 96.0);
-        feed(&mut editor, "i");
-        feed(&mut editor, "f");
-        assert!(editor.hints().is_some());
-
-        let column = editor.hints().unwrap().hints[10].label.clone();
-        feed(&mut editor, &column);
-        let row = editor.hints().unwrap().hints[10].label.clone();
-        feed(&mut editor, &row);
-        assert_eq!(editor.cursor(), Point::new(80.0, 80.0));
-
-        // 飛んだ先で頂点を打つと、斜め線が引ける
-        feed(&mut editor, "<Space><Esc>");
-        assert_eq!(editor.document.object_count(), 1);
-        let Shape::Path(path) = &editor.document.object_at_z(0).unwrap().shape;
-        assert_eq!(
-            path.elements(),
-            [
-                PathEl::MoveTo(Point::new(96.0, 96.0)),
-                PathEl::LineTo(Point::new(80.0, 80.0)),
-            ]
-        );
-    }
-
-    #[test]
-    fn ビジュアルモードの大文字fは選択に追加する() {
+    fn ビジュアルモードのfは選択に追加する() {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
         draw_line_at(&mut editor, 296.0, 304.0);
@@ -2644,7 +2529,7 @@ mod tests {
 
         feed(&mut editor, "v");
         assert_eq!(editor.selection().len(), 0);
-        feed(&mut editor, "F");
+        feed(&mut editor, "f");
         let second = editor.hints().unwrap().hints[1].label.clone();
         feed(&mut editor, &second);
 
@@ -2655,11 +2540,42 @@ mod tests {
 
     #[test]
     fn ヒント中の他の打鍵は取り消しになる() {
-        let mut editor = editor_at(96.0, 96.0);
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
         feed(&mut editor, "f");
         // ラベルにならない打鍵
         feed(&mut editor, "1");
         assert!(editor.hints().is_none());
+    }
+
+    #[test]
+    fn ドローモードにfはない() {
+        // 交点は規則的なので、相対目盛りを見て数えれば足りる (§9)。
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "i");
+        feed(&mut editor, "f");
+        assert!(editor.hints().is_none());
+        assert_eq!(editor.mode, Mode::Draw, "ドローモードのまま");
+    }
+
+    // --- 相対目盛り (§6) ---
+
+    #[test]
+    fn setで相対目盛りを切り替える() {
+        let mut editor = Editor::default();
+        assert!(!editor.relative_ruler, "既定では出さない");
+
+        feed(&mut editor, ":set ruler<CR>");
+        assert!(editor.relative_ruler);
+        feed(&mut editor, ":set noruler<CR>");
+        assert!(!editor.relative_ruler);
+    }
+
+    #[test]
+    fn 知らない設定はエラーになる() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":set nosuch<CR>");
+        assert!(editor.message().is_some_and(|m| m.is_error));
     }
 
     // --- マクロ (§4.1) ---

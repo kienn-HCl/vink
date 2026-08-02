@@ -12,7 +12,6 @@ use vello::peniko::{Color, Fill};
 
 use crate::document::{Shape, Style};
 use crate::editor::Editor;
-use crate::hint::HintTarget;
 use crate::mode::Mode;
 use text::Font;
 
@@ -31,6 +30,14 @@ const CURSOR_ARM: f64 = 9.0;
 const GRID_MAJOR_EVERY: u32 = 8;
 /// グリッド線の間隔がこれ未満 (画面px) になったら細線を省く。
 const GRID_MIN_SPACING: f64 = 3.0;
+/// 相対目盛りの文字サイズ (論理px)。
+const RULER_FONT_SIZE: f64 = 10.0;
+/// 相対目盛りを何グリッドおきに置くか。
+const RULER_STEP: u32 = 5;
+/// 目印線の長さ (論理px、中心から片側)。
+const RULER_TICK: f64 = 4.0;
+/// 目印線と数値のあいだの隙間 (論理px)。
+const RULER_GAP: f64 = 2.0;
 /// ヒントラベルの文字サイズ (論理px)。
 const HINT_FONT_SIZE: f64 = 11.0;
 /// ヒントラベルの余白 (論理px)。
@@ -58,6 +65,10 @@ pub struct Theme {
     /// ヒントラベルの背景と文字 (§6)。
     pub hint_background: Color,
     pub hint_foreground: Color,
+    /// カーソルからの相対目盛り (§6)。
+    pub ruler: Color,
+    /// 相対目盛りのガイド線。どの行・列の目盛りかを示す。
+    pub ruler_guide: Color,
 }
 
 impl Default for Theme {
@@ -80,6 +91,9 @@ impl Default for Theme {
             // 図形と紛れないよう、目に付く色を当てる。
             hint_background: Color::from_rgb8(0xf5, 0xd0, 0x42),
             hint_foreground: Color::from_rgb8(0x20, 0x20, 0x24),
+            // 図形より目立たず、グリッド線よりは読める濃さ。
+            ruler: Color::from_rgb8(0x70, 0x70, 0x88),
+            ruler_guide: Color::from_rgb8(0xb8, 0xb8, 0xcc),
         }
     }
 }
@@ -150,8 +164,90 @@ impl Painter {
         self.draw_canvas(scene, editor, viewport);
         self.draw_objects(scene, editor, viewport);
         self.draw_cursor(scene, editor, viewport, scale);
+        self.draw_relative_ruler(scene, editor, viewport, scale);
         self.draw_hints(scene, editor, viewport, scale);
         self.draw_status_line(scene, editor, window, status_height, scale);
+    }
+
+    /// カーソルからの相対目盛り (§6)。`:set ruler` で表示する。
+    ///
+    /// カーソルの行と列にだけ目盛りを置く。キャンバス全体に敷くと図形が読めなくなるが、
+    /// 十字方向だけなら邪魔にならず、`15j` のようにカウントを打つのに足りる。
+    /// vim の `relativenumber` と同じ役目を2次元でやるもの。
+    ///
+    /// 数値だけではどの線を指すのか分からないので、カーソルから伸びるガイド線と、
+    /// 各目盛りに直交する目印線を添えて繋ぐ。
+    fn draw_relative_ruler(
+        &self,
+        scene: &mut Scene,
+        editor: &Editor,
+        viewport: Viewport,
+        scale: f64,
+    ) {
+        if !editor.relative_ruler {
+            return;
+        }
+        let canvas = editor.document.canvas;
+        let cursor = editor.cursor();
+        let size = RULER_FONT_SIZE * scale;
+        let tick = RULER_TICK * scale;
+        let gap = RULER_GAP * scale;
+        let stroke = Stroke::new(1.0);
+        // 1px の線は半ピクセルずらすと縁がにじまない。
+        let crisp = |v: f64| v.round() + 0.5;
+
+        // カーソルから伸びる十字のガイド線。どの行・列の目盛りかを示す。
+        let origin = viewport.to_screen(cursor);
+        let near = viewport.to_screen(Point::ZERO);
+        let far = viewport.to_screen(Point::new(canvas.width, canvas.height));
+        for line in [
+            Line::new((near.x, crisp(origin.y)), (far.x, crisp(origin.y))),
+            Line::new((crisp(origin.x), near.y), (crisp(origin.x), far.y)),
+        ] {
+            scene.stroke(
+                &stroke,
+                Affine::IDENTITY,
+                self.theme.ruler_guide,
+                None,
+                &line,
+            );
+        }
+
+        let mut steps = RULER_STEP;
+        while f64::from(steps) * editor.grid <= canvas.width.max(canvas.height) {
+            let offset = f64::from(steps) * editor.grid;
+            let label = steps.to_string();
+            let width = self.font.width(&label, size);
+            // カーソルから四方へ同じ距離の点。キャンバス内のものだけ描く。
+            for (at, horizontal) in [
+                (Point::new(cursor.x - offset, cursor.y), true),
+                (Point::new(cursor.x + offset, cursor.y), true),
+                (Point::new(cursor.x, cursor.y - offset), false),
+                (Point::new(cursor.x, cursor.y + offset), false),
+            ] {
+                if !(0.0..=canvas.width).contains(&at.x) || !(0.0..=canvas.height).contains(&at.y) {
+                    continue;
+                }
+                let p = viewport.to_screen(at);
+                // ガイド線に直交する目印。数値と位置をここで繋ぐ。
+                let mark = if horizontal {
+                    Line::new((crisp(p.x), p.y - tick), (crisp(p.x), p.y + tick))
+                } else {
+                    Line::new((p.x - tick, crisp(p.y)), (p.x + tick, crisp(p.y)))
+                };
+                scene.stroke(&stroke, Affine::IDENTITY, self.theme.ruler, None, &mark);
+
+                // 数値は目印のすぐ外側。横の目盛りは上、縦の目盛りは右へ。
+                let text_at = if horizontal {
+                    Point::new(p.x - width / 2.0, p.y - tick - gap)
+                } else {
+                    Point::new(p.x + tick + gap, p.y + size / 3.0)
+                };
+                self.font
+                    .draw(scene, &label, text_at, size, self.theme.ruler);
+            }
+            steps += RULER_STEP;
+        }
     }
 
     /// ヒントのラベル (§6)。図形の上に重ねて描く。
@@ -165,18 +261,12 @@ impl Painter {
         for hint in hints.visible() {
             let at = viewport.to_screen(hint.at);
             let width = self.font.width(&hint.label, size);
-            // 隣り合うラベルが重ならないよう段をずらす。列は縦に、それ以外は横に。
-            let offset = hint.tier as f64;
-            let (dx, dy) = match hint.target {
-                HintTarget::Column { .. } => (0.0, offset * height),
-                _ => (offset * (width + padding * 4.0), 0.0),
-            };
             // ラベルは対象の右上に置く。対象そのものを隠さないため。
             let box_rect = Rect::new(
-                at.x + dx + padding,
-                at.y + dy - height + padding,
-                at.x + dx + width + padding * 3.0,
-                at.y + dy + padding,
+                at.x + padding,
+                at.y - height + padding,
+                at.x + width + padding * 3.0,
+                at.y + padding,
             );
             scene.fill(
                 Fill::NonZero,

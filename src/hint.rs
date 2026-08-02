@@ -1,8 +1,8 @@
-//! ヒントジャンプのラベル生成と状態 (仕様書 §4.1 の `f` / `F`)。
+//! ヒントジャンプのラベル生成と状態 (仕様書 §4.1 の `f`)。
 //!
-//! `f` はグリッド交点への2段階ジャンプ。まず縦線(列)を選び、次にその列上の交点を選ぶ。
-//! 2段階に分けることで、間引きをせずすべての交点へ2文字ラベルで届く。
-//! `F` はオブジェクトへの1段階ジャンプ。
+//! 対象はオブジェクトのみ。グリッド交点は規則的に並んでいるので、相対目盛りを見て
+//! `15j` のように数えて動けば足りる (§9)。ヒントは不規則な位置にあるものを
+//! 直接指すための道具。
 
 use vello::kurbo::Point;
 
@@ -43,21 +43,8 @@ pub struct Hint {
     pub label: String,
     /// ラベルを描く位置 (キャンバス座標)。
     pub at: Point,
-    /// 何段目に描くか。グリッドが細かいとラベルが重なって読めないので、
-    /// 隣り合う候補を段違いにずらす (§6)。
-    pub tier: usize,
-    pub target: HintTarget,
-}
-
-/// ヒントが指しているもの。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum HintTarget {
-    /// `f` の1段階目。この x 座標の列を選ぶ。
-    Column { x: f64 },
-    /// `f` の2段階目。この交点へ飛ぶ。
-    Point(Point),
-    /// `F`。このオブジェクトの代表点へ飛ぶ。
-    Object(ObjectId),
+    /// このラベルが指すオブジェクト。
+    pub target: ObjectId,
 }
 
 /// ヒント表示中の状態。
@@ -92,7 +79,7 @@ impl HintState {
                 .find(|hint| hint.label == self.typed)
                 .map(|hint| hint.target)
             {
-                Some(target) => HintOutcome::Chosen(target),
+                Some(id) => HintOutcome::Chosen(id),
                 None => HintOutcome::Pending,
             },
         }
@@ -112,7 +99,7 @@ pub enum HintOutcome {
     /// まだ候補が絞りきれていない。
     Pending,
     /// 対象が決まった。
-    Chosen(HintTarget),
+    Chosen(ObjectId),
     /// どのラベルにも一致しない。
     NoMatch,
 }
@@ -157,8 +144,7 @@ mod tests {
             .map(|(i, label)| Hint {
                 label,
                 at: Point::new(i as f64, 0.0),
-                tier: 0,
-                target: HintTarget::Column { x: i as f64 },
+                target: ObjectId(i as u64),
             })
             .collect();
         HintState::new(hints)
@@ -167,20 +153,14 @@ mod tests {
     #[test]
     fn 一文字ラベルは一打で確定する() {
         let mut hints = state(3);
-        assert_eq!(
-            hints.feed('s'),
-            HintOutcome::Chosen(HintTarget::Column { x: 1.0 })
-        );
+        assert_eq!(hints.feed('s'), HintOutcome::Chosen(ObjectId(1)));
     }
 
     #[test]
     fn 二文字ラベルは二打で確定する() {
         let mut hints = state(30);
         assert_eq!(hints.feed('a'), HintOutcome::Pending);
-        assert_eq!(
-            hints.feed('s'),
-            HintOutcome::Chosen(HintTarget::Column { x: 1.0 })
-        );
+        assert_eq!(hints.feed('s'), HintOutcome::Chosen(ObjectId(1)));
     }
 
     #[test]
