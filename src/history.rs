@@ -36,6 +36,11 @@ impl Command {
                 transform_all(document, targets, *affine);
             }
             CommandKind::Resize { to, .. } => document.set_canvas(*to),
+            CommandKind::Group(commands) => {
+                for command in commands {
+                    command.apply(document);
+                }
+            }
         }
     }
 
@@ -47,6 +52,12 @@ impl Command {
                 transform_all(document, targets, affine.inverse());
             }
             CommandKind::Resize { from, .. } => document.set_canvas(*from),
+            CommandKind::Group(commands) => {
+                // 積んだ順の逆から戻す。
+                for command in commands.iter().rev() {
+                    command.revert(document);
+                }
+            }
         }
     }
 }
@@ -65,6 +76,11 @@ pub enum CommandKind {
     },
     /// キャンバスサイズの変更 (§4.4 の `:resize`)。
     Resize { from: Size, to: Size },
+    /// 複数の編集をまとめて1つの undo 単位にしたもの (§3.1)。
+    ///
+    /// マクロ再生のように、一度の打鍵が内部で何度も編集を起こす場合に使う。
+    /// 逆適用は逆順に行う。
+    Group(Vec<Command>),
 }
 
 fn transform_all(document: &mut Document, targets: &[ObjectId], affine: Affine) {
@@ -98,6 +114,14 @@ struct Node {
     children: Vec<usize>,
 }
 
+/// 記録中のグループ。マクロ再生のあいだ、編集をここへ溜める。
+#[derive(Debug, Clone, Default)]
+struct GroupRecording {
+    commands: Vec<Command>,
+    /// 入れ子の深さ。最も外側が閉じたときだけ履歴へ積む。
+    depth: u32,
+}
+
 /// undoツリー (§3.1)。
 #[derive(Debug, Clone, Default)]
 pub struct History {
@@ -106,12 +130,54 @@ pub struct History {
     roots: Vec<usize>,
     /// 現在位置。`None` は「何も適用していない」状態。
     current: Option<usize>,
+    /// グループ記録中のみ存在する。
+    group: Option<GroupRecording>,
 }
 
 impl History {
+    /// グループの記録を始める。閉じるまでの編集は1つの undo 単位にまとまる (§3.1)。
+    ///
+    /// 入れ子で呼ばれても、最も外側が閉じたときにだけ履歴へ積む。
+    pub fn begin_group(&mut self) {
+        let group = self.group.get_or_insert_with(GroupRecording::default);
+        group.depth += 1;
+    }
+
+    /// グループの記録を終える。溜めた編集を1つのコマンドとして積む。
+    ///
+    /// 編集が1つも起きなかった場合は、何もしない空のノードを作らない。
+    pub fn end_group(&mut self) {
+        let Some(group) = self.group.as_mut() else {
+            return;
+        };
+        group.depth -= 1;
+        if group.depth > 0 {
+            return;
+        }
+        let commands = std::mem::take(&mut group.commands);
+        self.group = None;
+        match commands.len() {
+            0 => {}
+            // 1つだけなら包む意味がないので、そのまま積む。
+            1 => self.push_node(commands.into_iter().next().expect("1つある")),
+            _ => self.push_node(Command::new(CommandKind::Group(commands))),
+        }
+    }
+
     /// コマンドを適用し、現在位置の子として積む。
+    ///
+    /// グループ記録中は履歴に積まず、グループへ溜める。
     pub fn push(&mut self, command: Command, document: &mut Document) {
         command.apply(document);
+        if let Some(group) = self.group.as_mut() {
+            group.commands.push(command);
+            return;
+        }
+        self.push_node(command);
+    }
+
+    /// 適用済みのコマンドをノードとして積む。
+    fn push_node(&mut self, command: Command) {
         let index = self.nodes.len();
         self.nodes.push(Node {
             command,
@@ -126,7 +192,17 @@ impl History {
     }
 
     /// 現在のコマンドを逆適用して1つ戻る。戻れたら true。
+    ///
+    /// グループ記録中は、そのグループの中だけで戻す。外側の履歴に触ると、
+    /// グループを閉じたときに実際の状態と食い違うため。
     pub fn undo(&mut self, document: &mut Document) -> bool {
+        if let Some(group) = self.group.as_mut() {
+            let Some(command) = group.commands.pop() else {
+                return false;
+            };
+            command.revert(document);
+            return true;
+        }
         let Some(index) = self.current else {
             return false;
         };
@@ -136,7 +212,12 @@ impl History {
     }
 
     /// 最新の枝へ1つ進んで再適用する。進めたら true。
+    ///
+    /// グループ記録中は、戻したコマンドを保持していないので何もしない。
     pub fn redo(&mut self, document: &mut Document) -> bool {
+        if self.group.is_some() {
+            return false;
+        }
         let children = match self.current {
             Some(index) => &self.nodes[index].children,
             None => &self.roots,

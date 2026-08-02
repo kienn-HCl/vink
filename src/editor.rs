@@ -282,12 +282,6 @@ impl Editor {
     pub fn feed_key(&mut self, key: Key) {
         self.message = None;
 
-        // `q` / `@` の直後はレジスタ名の入力。キーマップは引かない。
-        if let Some(awaiting) = self.awaiting_register.take() {
-            self.take_register_name(awaiting, key);
-            return;
-        }
-
         // 録画中は打鍵をそのまま溜める。`q` で終わるので、その打鍵は溜めない。
         if self.macros.recording.is_some() && !self.is_record_toggle(key) {
             self.macros.buffer.push(key);
@@ -297,7 +291,15 @@ impl Editor {
     }
 
     /// 打鍵をモードに応じて処理する。マクロの再生もここへ流し込む。
+    ///
+    /// レジスタ名の待ち受けもここで見る。`@a` の中に `@b` があるような
+    /// 入れ子のマクロは、再生した打鍵がこの経路を通るため。
     fn dispatch_key(&mut self, key: Key) {
+        // `q` / `@` の直後はレジスタ名の入力。キーマップは引かない。
+        if let Some(awaiting) = self.awaiting_register.take() {
+            self.take_register_name(awaiting, key);
+            return;
+        }
         if self.mode == Mode::Command {
             self.feed_command_line(key);
             return;
@@ -891,6 +893,9 @@ impl Editor {
             self.report_error("macro nested too deeply");
             return;
         }
+        // 再生ぜんたいで1つの undo 単位にする (§3.1)。中で何個の編集が起きても
+        // `u` 一回で丸ごと戻る。入れ子の `@` は外側のグループに吸収される。
+        self.history.begin_group();
         self.macros.depth += 1;
         for _ in 0..count.max(1) {
             for key in &keys {
@@ -898,6 +903,7 @@ impl Editor {
             }
         }
         self.macros.depth -= 1;
+        self.history.end_group();
     }
 
     // --- ドットリピート (§4.1) ---
@@ -2416,6 +2422,71 @@ mod tests {
         let mut editor = editor_at(96.0, 96.0);
         feed(&mut editor, "qa2lq");
         assert_eq!(editor.macros.registers[&'a'], Key::parse_seq("2l").unwrap());
+    }
+
+    #[test]
+    fn マクロ再生は全体で1つのundo単位になる() {
+        // vim の実測に合わせる。手で打てば打鍵ごとに戻るが、@a の再生は丸ごと1つ (§3.1)。
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "qa");
+        feed(&mut editor, "i2l<Space><Esc>4j");
+        feed(&mut editor, "q");
+        assert_eq!(editor.document.object_count(), 1);
+
+        feed(&mut editor, "3@a");
+        assert_eq!(editor.document.object_count(), 4);
+
+        // `u` 一回で再生ぶん3つがまとめて戻る
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.object_count(), 1);
+        // さらに戻すと記録中に描いた1本が消える
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.object_count(), 0);
+    }
+
+    #[test]
+    fn マクロのundoはredoで戻せる() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "qa");
+        feed(&mut editor, "i2l<Space><Esc>4j");
+        feed(&mut editor, "q");
+        feed(&mut editor, "3@a");
+        let after_play = anchors(&editor);
+
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.object_count(), 1);
+        feed(&mut editor, "<C-r>");
+        assert_eq!(anchors(&editor), after_play, "再生ぶんがまとめて戻る");
+    }
+
+    #[test]
+    fn 編集を起こさないマクロは履歴に積まれない() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        // 移動だけのマクロ
+        feed(&mut editor, "qa4lq");
+        feed(&mut editor, "@a");
+
+        // `u` は描いた線を戻す。空のマクロぶんで空振りしない
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.object_count(), 0);
+    }
+
+    #[test]
+    fn 入れ子のマクロも最外が1単位になる() {
+        let mut editor = editor_at(96.0, 96.0);
+        // b: 線を1本引いて右へ移る
+        feed(&mut editor, "qb");
+        feed(&mut editor, "i2l<Space><Esc>4l");
+        feed(&mut editor, "q");
+        // a: b を2回呼ぶ
+        feed(&mut editor, "qa2@bq");
+        assert_eq!(editor.document.object_count(), 3, "記録中に b が2回走る");
+
+        feed(&mut editor, "@a");
+        assert_eq!(editor.document.object_count(), 5);
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.object_count(), 3, "@a 全体が1回で戻る");
     }
 
     #[test]
