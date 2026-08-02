@@ -234,6 +234,12 @@ impl Editor {
 
     /// 確定したコマンドを適用する。
     pub fn apply(&mut self, command: Command) {
+        // 変形中はドキュメントがプレビューで書き換わっている。そこへ別の編集を通すと
+        // 履歴とプレビューが食い違い、確定も取消も正しく効かなくなる (§9)。
+        if self.transform.is_some() && !accepted_during_transform(command) {
+            self.report_error("transform in progress: Enter to confirm, ESC to cancel");
+            return;
+        }
         match command {
             Command::Move(motion) => self.move_cursor(motion),
             Command::Simple { action, count } => self.apply_simple(action, count),
@@ -1059,6 +1065,24 @@ impl Editor {
             axis(p.x, self.document.canvas.width),
             axis(p.y, self.document.canvas.height),
         )
+    }
+}
+
+/// 変形中に受け付けるコマンドか (§4.1)。
+///
+/// 量の指定と、確定・取消だけを通す。それ以外は、変形を終えてからでないと
+/// 安全に適用できない。
+fn accepted_during_transform(command: Command) -> bool {
+    match command {
+        // モーションはカーソル移動ではなく変形量の指定になる。
+        Command::Move(_) => true,
+        Command::Simple { action, .. } => matches!(
+            action,
+            SimpleAction::ScaleUniform { .. }
+                | SimpleAction::ConfirmTransform
+                | SimpleAction::CancelTransform
+        ),
+        Command::Apply { .. } => false,
     }
 }
 
@@ -1955,6 +1979,52 @@ mod tests {
         feed(&mut editor, "m5l2j<Esc>");
         assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)], "形は元通り");
         assert_eq!(editor.cursor(), Point::new(96.0, 96.0), "カーソルも戻る");
+    }
+
+    #[test]
+    fn 変形中は他の編集を受け付けない() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "s50+");
+
+        // undo は履歴とプレビューを食い違わせるので通さない
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.object_count(), 2);
+        assert!(editor.message().is_some_and(|m| m.is_error));
+
+        // 削除も通さない
+        feed(&mut editor, "x");
+        assert_eq!(editor.document.object_count(), 2);
+
+        // 別の変形動詞で上書きされない
+        feed(&mut editor, "r");
+        assert_eq!(
+            editor.transform_label().as_deref(),
+            Some("SCALE 150%, 150%")
+        );
+
+        // 量の指定と確定は通る
+        feed(&mut editor, "50+<CR>");
+        assert!(editor.transform_label().is_none());
+        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        assert!(
+            (bounds.x1 - bounds.x0 - 32.0).abs() < 1e-6,
+            "+100% で幅が倍"
+        );
+    }
+
+    #[test]
+    fn 変形中に削除してもオブジェクトが失われない() {
+        // 以前は x でプレビュー中のオブジェクトが消え、ESC でも戻らなかった。
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "s50+x<Esc>");
+        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)], "形も元通り");
     }
 
     #[test]
