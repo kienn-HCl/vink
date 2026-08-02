@@ -172,6 +172,8 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("u", Bind::Simple(SimpleAction::Undo)),
     ("<C-r>", Bind::Simple(SimpleAction::Redo)),
     (".", Bind::Simple(SimpleAction::Repeat)),
+    ("q", Bind::Simple(SimpleAction::MacroRecord)),
+    ("@", Bind::Simple(SimpleAction::MacroPlay)),
     // モード遷移
     ("i", Bind::Simple(SimpleAction::EnterMode(Mode::Draw))),
     (":", Bind::Simple(SimpleAction::EnterMode(Mode::Command))),

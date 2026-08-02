@@ -345,6 +345,11 @@ impl Painter {
             self.theme.status_foreground,
         );
 
+        // マクロ録画中の表示 (§6)。
+        if let Some(register) = editor.recording_register() {
+            put(&format!(" | rec @{register}"), self.theme.status_error);
+        }
+
         if let Some(message) = editor.message() {
             let color = if message.is_error {
                 self.theme.status_error

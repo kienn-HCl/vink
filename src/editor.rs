@@ -3,6 +3,7 @@
 //! モードごとの状態 (作図中のパス、コマンドラインの入力) もここが持つ。
 //! 選択集合 (§3.2) と undoツリー (§3.1) は M3 で足す。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use vello::kurbo::{Affine, BezPath, Line, PathEl, Point, Rect, Size, Vec2};
@@ -44,6 +45,52 @@ struct Register {
 pub struct Message {
     pub text: String,
     pub is_error: bool,
+}
+
+/// マクロの状態 (§4.1)。
+///
+/// ドットリピートが「編集コマンドの繰り返し」なのに対し、マクロは打鍵そのものを
+/// 記録して流し直す。移動もモード遷移も含めて再現できる。
+#[derive(Debug, Clone, Default)]
+struct Macros {
+    /// 録画中のレジスタ名。
+    recording: Option<char>,
+    /// 録画中に溜めている打鍵。
+    buffer: Vec<Key>,
+    registers: HashMap<char, Vec<Key>>,
+    /// 再生の入れ子の深さ。マクロが自分自身を呼ぶ形を止めるために数える。
+    depth: u32,
+}
+
+/// マクロ再生の入れ子をここまでに制限する。
+/// 自己再帰を書けてしまうため、際限なく潜らせない。
+const MACRO_MAX_DEPTH: u32 = 32;
+
+/// レジスタ名を待っている状態。`q` と `@` の直後は次の打鍵が名前になる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwaitingRegister {
+    Record,
+    Play { count: u32 },
+}
+
+/// `.` で繰り返せる編集 (§4.1)。
+///
+/// キー列ではなく確定したコマンドを覚える。§4.1 が「直前の編集コマンドを
+/// カーソル位置/現選択に対して繰り返す」と書いているとおり、対象は再生時に
+/// 解決し直すので、別のオブジェクトへ移ってから `.` を押せばそちらに効く。
+#[derive(Debug, Clone)]
+enum RepeatableEdit {
+    /// オペレータ + 目的語。
+    Operator { operator: Operator, target: Target },
+    /// 単発の編集 (`x` `p` `P`)。
+    Simple(SimpleAction),
+    /// 変形。確定したときの量をそのまま適用する。
+    Transform {
+        verb: TransformVerb,
+        delta: Vec2,
+        scale: Vec2,
+        angle: f64,
+    },
 }
 
 /// ビジュアルモードの2種類 (§4.3)。
@@ -152,6 +199,14 @@ pub struct Editor {
     visual: Option<VisualState>,
     /// 変形の実行中だけ存在する状態 (§4.1)。
     transform: Option<PendingTransform>,
+    /// `.` が繰り返す直前の編集 (§4.1)。
+    last_edit: Option<RepeatableEdit>,
+    /// `.` の再生中。再生した編集で `last_edit` を上書きしないための目印。
+    repeating: bool,
+    /// マクロの録画と再生 (§4.1)。
+    macros: Macros,
+    /// `q` / `@` の直後、レジスタ名の入力を待っている状態。
+    awaiting_register: Option<AwaitingRegister>,
     register: Option<Register>,
     draw: Option<DrawState>,
     /// コマンドラインモードで入力中の文字列 (`:` は含まない)。
@@ -174,6 +229,10 @@ impl Default for Editor {
             selection: Vec::new(),
             visual: None,
             transform: None,
+            last_edit: None,
+            repeating: false,
+            macros: Macros::default(),
+            awaiting_register: None,
             register: None,
             draw: None,
             command_line: String::new(),
@@ -222,6 +281,23 @@ impl Editor {
     /// コマンドラインモードだけはキーマップを引かず、文字入力としてそのまま受ける。
     pub fn feed_key(&mut self, key: Key) {
         self.message = None;
+
+        // `q` / `@` の直後はレジスタ名の入力。キーマップは引かない。
+        if let Some(awaiting) = self.awaiting_register.take() {
+            self.take_register_name(awaiting, key);
+            return;
+        }
+
+        // 録画中は打鍵をそのまま溜める。`q` で終わるので、その打鍵は溜めない。
+        if self.macros.recording.is_some() && !self.is_record_toggle(key) {
+            self.macros.buffer.push(key);
+        }
+
+        self.dispatch_key(key);
+    }
+
+    /// 打鍵をモードに応じて処理する。マクロの再生もここへ流し込む。
+    fn dispatch_key(&mut self, key: Key) {
         if self.mode == Mode::Command {
             self.feed_command_line(key);
             return;
@@ -230,6 +306,11 @@ impl Editor {
         if let Outcome::Command(command) = self.parser.feed(key, mode) {
             self.apply(command);
         }
+    }
+
+    /// 録画を終える `q` かどうか。ノーマルモードでの `q` だけが終了になる。
+    fn is_record_toggle(&self, key: Key) -> bool {
+        self.mode == Mode::Normal && key == Key::char('q')
     }
 
     /// 確定したコマンドを適用する。
@@ -261,8 +342,15 @@ impl Editor {
             SimpleAction::FinishAndContinue => self.finish_and_continue(),
             SimpleAction::Undo => self.undo(),
             SimpleAction::Redo => self.redo(),
-            SimpleAction::DeleteUnderCursor => self.delete_under_cursor(),
-            SimpleAction::Paste(handle) => self.paste(handle),
+            // ドキュメントを変える単発の編集は `.` の対象になる (§4.1)。
+            SimpleAction::DeleteUnderCursor => {
+                self.remember_edit(RepeatableEdit::Simple(action));
+                self.delete_under_cursor();
+            }
+            SimpleAction::Paste(handle) => {
+                self.remember_edit(RepeatableEdit::Simple(action));
+                self.paste(handle);
+            }
             SimpleAction::VisualTouch => self.start_visual(VisualKind::Touch),
             SimpleAction::VisualBlock => self.start_visual(VisualKind::Block),
             SimpleAction::CancelVisual => {
@@ -273,10 +361,13 @@ impl Editor {
                 self.adjust_scale_uniform(if grow { 1.0 } else { -1.0 }, count);
             }
             SimpleAction::Transform(verb) => self.start_transform(verb),
+            SimpleAction::Repeat => self.repeat_last_edit(),
+            SimpleAction::MacroRecord => self.toggle_macro_record(),
+            SimpleAction::MacroPlay => {
+                self.awaiting_register = Some(AwaitingRegister::Play { count });
+            }
             SimpleAction::ConfirmTransform => self.confirm_transform(),
             SimpleAction::CancelTransform => self.cancel_transform(),
-            // ドットリピートは M5。
-            SimpleAction::Repeat => {}
         }
     }
 
@@ -508,7 +599,11 @@ impl Editor {
             return;
         }
         match operator {
-            Operator::Delete => self.delete_at(&targets),
+            Operator::Delete => {
+                // ヤンクはドキュメントを変えないので `.` の対象にしない (vim と同じ)。
+                self.remember_edit(RepeatableEdit::Operator { operator, target });
+                self.delete_at(&targets);
+            }
             Operator::Yank => self.yank_at(&targets),
         }
     }
@@ -725,6 +820,12 @@ impl Editor {
         }
         let affine = pending.affine();
         if affine != Affine::IDENTITY {
+            self.remember_edit(RepeatableEdit::Transform {
+                verb: pending.verb,
+                delta: pending.delta,
+                scale: pending.scale,
+                angle: pending.angle,
+            });
             self.history.push(
                 EditCommand::new(CommandKind::Transform {
                     targets: pending.targets,
@@ -744,6 +845,99 @@ impl Editor {
             self.document.restore_object(object);
         }
         self.cursor = pending.origin_cursor;
+    }
+
+    // --- マクロ (§4.1) ---
+
+    /// 録画中のレジスタ名。ステータスラインに出す (§6)。
+    pub fn recording_register(&self) -> Option<char> {
+        self.macros.recording
+    }
+
+    /// `q` — 録画中なら終了、そうでなければレジスタ名の入力を待つ。
+    fn toggle_macro_record(&mut self) {
+        match self.macros.recording.take() {
+            Some(register) => {
+                let keys = std::mem::take(&mut self.macros.buffer);
+                self.macros.registers.insert(register, keys);
+                self.report_info(format!("recorded @{register}"));
+            }
+            None => self.awaiting_register = Some(AwaitingRegister::Record),
+        }
+    }
+
+    /// レジスタ名の打鍵を受け取る。
+    fn take_register_name(&mut self, awaiting: AwaitingRegister, key: Key) {
+        let Some(register) = key.register_name() else {
+            self.report_error("register must be a letter or digit");
+            return;
+        };
+        match awaiting {
+            AwaitingRegister::Record => {
+                self.macros.recording = Some(register);
+                self.macros.buffer.clear();
+            }
+            AwaitingRegister::Play { count } => self.play_macro(register, count),
+        }
+    }
+
+    /// `@<reg>` — 記録した打鍵を流し直す。`<count>@<reg>` なら回数ぶん繰り返す。
+    fn play_macro(&mut self, register: char, count: u32) {
+        let Some(keys) = self.macros.registers.get(&register).cloned() else {
+            self.report_error(format!("register @{register} is empty"));
+            return;
+        };
+        if self.macros.depth >= MACRO_MAX_DEPTH {
+            self.report_error("macro nested too deeply");
+            return;
+        }
+        self.macros.depth += 1;
+        for _ in 0..count.max(1) {
+            for key in &keys {
+                self.dispatch_key(*key);
+            }
+        }
+        self.macros.depth -= 1;
+    }
+
+    // --- ドットリピート (§4.1) ---
+
+    /// 直前の編集として覚える。`.` の再生中は上書きしない。
+    fn remember_edit(&mut self, edit: RepeatableEdit) {
+        if !self.repeating {
+            self.last_edit = Some(edit);
+        }
+    }
+
+    /// `.` — 直前の編集を、いまのカーソル位置/選択に対して繰り返す。
+    fn repeat_last_edit(&mut self) {
+        let Some(edit) = self.last_edit.clone() else {
+            self.report_error("nothing to repeat");
+            return;
+        };
+        self.repeating = true;
+        match edit {
+            RepeatableEdit::Operator { operator, target } => {
+                self.apply_operator(operator, target);
+            }
+            RepeatableEdit::Simple(action) => self.apply_simple(action, 1),
+            RepeatableEdit::Transform {
+                verb,
+                delta,
+                scale,
+                angle,
+            } => {
+                self.start_transform(verb);
+                if let Some(pending) = self.transform.as_mut() {
+                    pending.delta = delta;
+                    pending.scale = scale;
+                    pending.angle = angle;
+                    self.refresh_transform_preview();
+                    self.confirm_transform();
+                }
+            }
+        }
+        self.repeating = false;
     }
 
     // --- undo / redo (§3.1) ---
@@ -2077,6 +2271,196 @@ mod tests {
 
         let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
         assert!((bounds.x1 - bounds.x0 - 32.0).abs() < 1e-6, "幅が倍");
+    }
+
+    // --- ドットリピート (§4.1) ---
+
+    #[test]
+    fn ドットで削除を別のオブジェクトに繰り返す() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 304.0);
+
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "dd");
+        assert_eq!(editor.document.object_count(), 1);
+
+        // 別のオブジェクトへ移って `.` を押すと、そちらが対象になる
+        editor.cursor = Point::new(96.0, 304.0);
+        feed(&mut editor, ".");
+        assert_eq!(editor.document.object_count(), 0);
+    }
+
+    #[test]
+    fn ドットで変形を繰り返す() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // 幅16
+        draw_line_at(&mut editor, 96.0, 304.0);
+
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "s100+<CR>");
+        let first = editor.document.object_at_z(0).unwrap().bounding_box();
+        assert!((first.x1 - first.x0 - 32.0).abs() < 1e-6);
+
+        editor.cursor = Point::new(96.0, 304.0);
+        feed(&mut editor, ".");
+        let second = editor.document.object_at_z(1).unwrap().bounding_box();
+        assert!(
+            (second.x1 - second.x0 - 32.0).abs() < 1e-6,
+            "同じ倍率が効く"
+        );
+    }
+
+    #[test]
+    fn ドットでペーストを繰り返す() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "yy");
+
+        editor.cursor = Point::new(200.0, 200.0);
+        feed(&mut editor, "P");
+        editor.cursor = Point::new(300.0, 300.0);
+        feed(&mut editor, ".");
+        assert_eq!(editor.document.object_count(), 3);
+        assert_eq!(anchors(&editor)[2], Point::new(300.0, 300.0));
+    }
+
+    #[test]
+    fn ドットはヤンクを繰り返さない() {
+        // ヤンクはドキュメントを変えないので編集ではない (vim と同じ)。
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 304.0);
+
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "dd");
+        assert_eq!(editor.document.object_count(), 1);
+
+        // 2本目をヤンクしても、直前の編集は `dd` のまま
+        editor.cursor = Point::new(96.0, 304.0);
+        feed(&mut editor, "yy");
+        feed(&mut editor, ".");
+        assert_eq!(editor.document.object_count(), 0, "dd が繰り返された");
+    }
+
+    #[test]
+    fn 繰り返す編集がなければエラーになる() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, ".");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+    }
+
+    #[test]
+    fn ドットの再生では直前の編集が入れ替わらない() {
+        let mut editor = Editor::default();
+        for i in 0..3 {
+            draw_line_at(&mut editor, 96.0, 96.0 + f64::from(i) * 200.0);
+        }
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "dd");
+
+        // 何度押しても `dd` が繰り返される
+        editor.cursor = Point::new(96.0, 296.0);
+        feed(&mut editor, ".");
+        editor.cursor = Point::new(96.0, 496.0);
+        feed(&mut editor, ".");
+        assert_eq!(editor.document.object_count(), 0);
+    }
+
+    // --- マクロ (§4.1) ---
+
+    #[test]
+    fn マクロに打鍵を記録して再生する() {
+        let mut editor = editor_at(96.0, 96.0);
+
+        // 「右へ2グリッドの線を描いて、下へ4グリッド移る」を記録する
+        feed(&mut editor, "qa");
+        assert_eq!(editor.recording_register(), Some('a'));
+        feed(&mut editor, "i2l<Space><Esc>4j");
+        feed(&mut editor, "q");
+        assert_eq!(editor.recording_register(), None);
+        assert_eq!(editor.document.object_count(), 1);
+
+        // 再生すると同じ形がもう1つできる。打鍵の再現なので、記録の終わりに
+        // カーソルが動いていたぶんだけ次の figure がずれて並ぶ。
+        assert_eq!(editor.cursor(), Point::new(112.0, 128.0));
+        feed(&mut editor, "@a");
+        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(anchors(&editor)[1], Point::new(112.0, 128.0));
+    }
+
+    #[test]
+    fn カウント付きでマクロを繰り返せる() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "qa");
+        feed(&mut editor, "i2l<Space><Esc>4j");
+        feed(&mut editor, "q");
+
+        feed(&mut editor, "3@a");
+        assert_eq!(editor.document.object_count(), 4, "元の1つ + 3回ぶん");
+        // 1回ごとに右へ2グリッド、下へ4グリッドずれて階段状に並ぶ
+        assert_eq!(
+            anchors(&editor),
+            vec![
+                Point::new(96.0, 96.0),
+                Point::new(112.0, 128.0),
+                Point::new(128.0, 160.0),
+                Point::new(144.0, 192.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn 録画したキーに終了のqは含まれない() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "qa2lq");
+        assert_eq!(editor.macros.registers[&'a'], Key::parse_seq("2l").unwrap());
+    }
+
+    #[test]
+    fn 空のレジスタを再生するとエラーになる() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "@z");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+    }
+
+    #[test]
+    fn レジスタ名にならない打鍵は弾く() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "q<Esc>");
+        assert_eq!(editor.recording_register(), None);
+        assert!(editor.message().is_some_and(|m| m.is_error));
+    }
+
+    #[test]
+    fn 自分を呼ぶマクロでも止まる() {
+        // `@a` を含む `a` を作ると自己再帰になる。深さで止める。
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "qa");
+        feed(&mut editor, "i2l<Space><Esc>@a");
+        feed(&mut editor, "q");
+
+        feed(&mut editor, "@a");
+        // 止まっていること自体が確認したい点。深さの上限まで描かれる。
+        assert!(editor.document.object_count() <= MACRO_MAX_DEPTH as usize + 2);
+        assert_eq!(editor.macros.depth, 0, "深さが戻っている");
+    }
+
+    #[test]
+    fn マクロはモード遷移ごと再現する() {
+        let mut editor = editor_at(96.0, 96.0);
+        // ドローモードへの出入りを含む記録
+        feed(&mut editor, "qb");
+        feed(&mut editor, "i2l<Space>2j<Space><Esc>");
+        feed(&mut editor, "q");
+        assert_eq!(editor.mode, Mode::Normal);
+
+        editor.cursor = Point::new(300.0, 300.0);
+        feed(&mut editor, "@b");
+        assert_eq!(editor.mode, Mode::Normal, "再生後もノーマルに戻る");
+        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(anchors(&editor)[1], Point::new(300.0, 300.0));
     }
 
     // --- コマンドラインモード (§4.4) ---

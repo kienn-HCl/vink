@@ -51,6 +51,14 @@ impl Key {
         }
     }
 
+    /// マクロのレジスタ名として使える打鍵なら、その文字を返す (§4.1)。
+    pub fn register_name(self) -> Option<char> {
+        match self.code {
+            KeyCode::Char(c) if !self.ctrl && c.is_ascii_alphanumeric() => Some(c),
+            _ => None,
+        }
+    }
+
     /// vim風記法の1キー列を解釈する。
     ///
     /// - 通常の文字はそのまま1キー: `"hjkl"` → 4キー

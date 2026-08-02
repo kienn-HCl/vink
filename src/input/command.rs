@@ -133,6 +133,10 @@ pub enum SimpleAction {
     CancelVisual,
     /// `m` `s` `r` `S` `R` — 暗黙の対象を掴んで変形を始める (§4.1)。
     Transform(TransformVerb),
+    /// `q` — マクロの録画を開始する (次のキーがレジスタ名) / 録画中なら終了する。
+    MacroRecord,
+    /// `@` — マクロを再生する (次のキーがレジスタ名)。
+    MacroPlay,
     /// 変形中の `+` / `-` — 縦横まとめて拡大・縮小する (§4.1)。
     ScaleUniform { grow: bool },
     /// 変形中の `Enter` — 変形を確定する。
