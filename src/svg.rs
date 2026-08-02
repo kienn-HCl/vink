@@ -94,7 +94,9 @@ mod tests {
         let mut path = BezPath::new();
         path.move_to(Point::new(8.0, 16.0));
         path.line_to(Point::new(24.0, 16.0));
-        document.insert(Shape::Path(path), Style::default());
+        let object = document.new_object(Shape::Path(path), Style::default());
+        let placement = document.append_placement(object);
+        document.insert_placement(&placement);
         document
     }
 

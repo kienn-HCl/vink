@@ -136,10 +136,22 @@ impl Parser {
                 Outcome::Command(command)
             }
             Bind::Operator(operator) => {
-                if self.operator.is_some() {
-                    // オペレータの重ね掛け (vim の `dd` にあたる形) は未定義 (§9)。
-                    self.reset();
-                    return Outcome::Unbound;
+                match self.operator {
+                    // 同じオペレータを重ねると目的語を省略した形になり、暗黙の対象
+                    // (選択集合、空ならカーソル直下) を採る。vim の `dd` と同型 (§3.2)。
+                    Some(pending) if pending == operator => {
+                        self.reset();
+                        return Outcome::Command(Command::Apply {
+                            operator,
+                            target: Target::Selection,
+                        });
+                    }
+                    // 種類の違うオペレータの重ね掛けは意味を持たない。
+                    Some(_) => {
+                        self.reset();
+                        return Outcome::Unbound;
+                    }
+                    None => {}
                 }
                 self.operator = Some(operator);
                 self.keys.clear();
@@ -344,9 +356,28 @@ mod tests {
     }
 
     #[test]
-    fn オペレータの重ね掛けは未定義として破棄される() {
+    fn 同じオペレータの重ね掛けは暗黙の対象を採る() {
+        // vim の `dd` `yy` と同型。目的語を省略した形 (§3.2)。
+        assert_eq!(
+            feed("dd"),
+            Outcome::Command(Command::Apply {
+                operator: Operator::Delete,
+                target: Target::Selection,
+            })
+        );
+        assert_eq!(
+            feed("yy"),
+            Outcome::Command(Command::Apply {
+                operator: Operator::Yank,
+                target: Target::Selection,
+            })
+        );
+    }
+
+    #[test]
+    fn 種類の違うオペレータの重ね掛けは破棄される() {
         let mut parser = Parser::default();
-        assert_eq!(feed_into(&mut parser, "dd"), Outcome::Unbound);
+        assert_eq!(feed_into(&mut parser, "dy"), Outcome::Unbound);
         assert!(!parser.has_pending());
     }
 }

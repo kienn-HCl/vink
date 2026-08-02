@@ -9,8 +9,15 @@
 
 use std::path::PathBuf;
 
-use vello::kurbo::{BezPath, Size};
+use vello::kurbo::{Affine, BezPath, Point, Rect, Shape as _, Size, Vec2};
+use vello::kurbo::{ParamCurveNearest as _, PathSeg};
 use vello::peniko::Color;
+
+/// z順の位置。レイヤー順 → レイヤー内の並び順に通し番号を振ったもの。
+///
+/// §3.1 が「モーションのオブジェクト順序はレイヤー内のz順を正とする」と定めているので、
+/// `w` / `b` の移動もオペレータの対象もこの順で数える。
+pub type ZIndex = usize;
 
 /// キャンバスサイズの既定値。仕様に定めがないので暫定 (§9)。`:resize WxH` で変更する (M4)。
 pub const DEFAULT_CANVAS: Size = Size::new(800.0, 600.0);
@@ -43,14 +50,57 @@ pub enum Shape {
     Path(BezPath),
 }
 
-/// §3.1 が要求する生成順の ID を振ってあるが、読むのは
-/// オブジェクトを対象に取る操作 (`w` `b` モーション、オペレータ) が入る M3 から。
-#[allow(dead_code, reason = "id を参照するのは M3 のオブジェクト操作から")]
 #[derive(Debug, Clone)]
 pub struct Object {
+    /// 生成順の識別子 (§3.1)。
     pub id: ObjectId,
     pub shape: Shape,
     pub style: Style,
+}
+
+impl Object {
+    pub fn bounding_box(&self) -> Rect {
+        match &self.shape {
+            Shape::Path(path) => path.bounding_box(),
+        }
+    }
+
+    /// モーションの飛び先になる代表点。§4.1 が定めるバウンディングボックス中心。
+    pub fn anchor(&self) -> Point {
+        let b = self.bounding_box();
+        Point::new((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0)
+    }
+
+    /// 点から図形までの距離。カーソル直下の判定に使う (§3.2)。
+    ///
+    /// 線の上に乗っているかを見たいので、塗りの内側かどうかではなく
+    /// 輪郭までの距離を測る。
+    pub fn distance_to(&self, point: Point) -> f64 {
+        match &self.shape {
+            Shape::Path(path) => path
+                .segments()
+                .map(|segment: PathSeg| segment.nearest(point, DISTANCE_ACCURACY).distance_sq)
+                .fold(f64::INFINITY, f64::min)
+                .sqrt(),
+        }
+    }
+
+    pub fn translate(&mut self, delta: Vec2) {
+        match &mut self.shape {
+            Shape::Path(path) => path.apply_affine(Affine::translate(delta)),
+        }
+    }
+}
+
+/// 距離計算の許容誤差。カーソル判定はグリッド単位なので、これで十分細かい。
+const DISTANCE_ACCURACY: f64 = 0.1;
+
+/// オブジェクトの居場所。undo で元の位置へ戻せるように、レイヤーと並び順を覚える。
+#[derive(Debug, Clone)]
+pub struct Placement {
+    pub layer: usize,
+    pub index: usize,
+    pub object: Object,
 }
 
 #[derive(Debug, Clone)]
@@ -109,21 +159,105 @@ impl Document {
         self.modified = false;
     }
 
-    /// レイヤーをまたいだオブジェクトの総数。
-    #[allow(dead_code, reason = "いまはテストからのみ使う。ステータス表示は M4")]
+    /// レイヤーをまたいだオブジェクトの総数。z順の長さでもある。
     pub fn object_count(&self) -> usize {
         self.layers.iter().map(|l| l.objects.len()).sum()
     }
 
-    /// 追記先のレイヤーにオブジェクトを追加し、振った ID を返す。
-    pub fn insert(&mut self, shape: Shape, style: Style) -> ObjectId {
+    /// 新しい ID を振ったオブジェクトを組み立てる。ドキュメントにはまだ入れない。
+    ///
+    /// 挿入は編集コマンド経由で行うので (§3.1)、ここでは ID の発行だけを引き受ける。
+    pub fn new_object(&mut self, shape: Shape, style: Style) -> Object {
         let id = ObjectId(self.next_id);
         self.next_id += 1;
-        self.layers[self.active_layer]
-            .objects
-            .push(Object { id, shape, style });
+        Object { id, shape, style }
+    }
+
+    /// 追記先のレイヤーの末尾に置くときの居場所。
+    pub fn append_placement(&self, object: Object) -> Placement {
+        Placement {
+            layer: self.active_layer,
+            index: self.layers[self.active_layer].objects.len(),
+            object,
+        }
+    }
+
+    /// z順の位置を (レイヤー, レイヤー内の並び順) に直す。
+    fn locate(&self, z: ZIndex) -> Option<(usize, usize)> {
+        let mut remaining = z;
+        for (layer, objects) in self.layers.iter().enumerate() {
+            if remaining < objects.objects.len() {
+                return Some((layer, remaining));
+            }
+            remaining -= objects.objects.len();
+        }
+        None
+    }
+
+    /// (レイヤー, レイヤー内の並び順) を z順の位置に直す。
+    fn z_index(&self, layer: usize, index: usize) -> ZIndex {
+        self.layers[..layer]
+            .iter()
+            .map(|l| l.objects.len())
+            .sum::<usize>()
+            + index
+    }
+
+    pub fn object_at_z(&self, z: ZIndex) -> Option<&Object> {
+        let (layer, index) = self.locate(z)?;
+        Some(&self.layers[layer].objects[index])
+    }
+
+    /// z順に並べたオブジェクト。
+    pub fn objects_in_z_order(&self) -> impl Iterator<Item = &Object> {
+        self.layers.iter().flat_map(|l| l.objects.iter())
+    }
+
+    /// ID の指す居場所を z順で返す。
+    pub fn z_of(&self, id: ObjectId) -> Option<ZIndex> {
+        for (layer, l) in self.layers.iter().enumerate() {
+            if let Some(index) = l.objects.iter().position(|o| o.id == id) {
+                return Some(self.z_index(layer, index));
+            }
+        }
+        None
+    }
+
+    /// 指定した居場所に差し込む。undo による復元で使う。
+    pub fn insert_placement(&mut self, placement: &Placement) {
+        let objects = &mut self.layers[placement.layer].objects;
+        let index = placement.index.min(objects.len());
+        objects.insert(index, placement.object.clone());
         self.modified = true;
-        id
+    }
+
+    /// z順の位置にあるオブジェクトの居場所を、取り出さずに読む。
+    /// 削除コマンドを組み立てるときに使う。
+    pub fn placement_at_z(&self, z: ZIndex) -> Option<Placement> {
+        let (layer, index) = self.locate(z)?;
+        Some(Placement {
+            layer,
+            index,
+            object: self.layers[layer].objects[index].clone(),
+        })
+    }
+
+    /// z順の位置にあるオブジェクトを取り出す。
+    pub fn take_at_z(&mut self, z: ZIndex) -> Option<Placement> {
+        let (layer, index) = self.locate(z)?;
+        let object = self.layers[layer].objects.remove(index);
+        self.modified = true;
+        Some(Placement {
+            layer,
+            index,
+            object,
+        })
+    }
+
+    /// ID の指すオブジェクトを取り出す。
+    pub fn take_by_id(&mut self, id: ObjectId) -> Option<Placement> {
+        let z = self.z_of(id)?;
+        self.take_at_z(z)
     }
 }
 
@@ -132,11 +266,20 @@ mod tests {
     use super::*;
     use vello::kurbo::Point;
 
-    fn line() -> Shape {
+    fn line_from(x: f64, y: f64) -> Shape {
         let mut path = BezPath::new();
-        path.move_to(Point::ZERO);
-        path.line_to(Point::new(8.0, 8.0));
+        path.move_to(Point::new(x, y));
+        path.line_to(Point::new(x + 40.0, y + 20.0));
         Shape::Path(path)
+    }
+
+    /// 末尾に1つ足す。
+    fn push(document: &mut Document, x: f64, y: f64) -> ObjectId {
+        let object = document.new_object(line_from(x, y), Style::default());
+        let id = object.id;
+        let placement = document.append_placement(object);
+        document.insert_placement(&placement);
+        id
     }
 
     #[test]
@@ -150,17 +293,75 @@ mod tests {
     #[test]
     fn idは生成順に振られる() {
         let mut doc = Document::default();
-        assert_eq!(doc.insert(line(), Style::default()), ObjectId(0));
-        assert_eq!(doc.insert(line(), Style::default()), ObjectId(1));
+        assert_eq!(push(&mut doc, 0.0, 0.0), ObjectId(0));
+        assert_eq!(push(&mut doc, 100.0, 0.0), ObjectId(1));
         assert_eq!(doc.object_count(), 2);
     }
 
     #[test]
     fn 挿入すると変更済みになり保存でクリアされる() {
         let mut doc = Document::default();
-        doc.insert(line(), Style::default());
+        push(&mut doc, 0.0, 0.0);
         assert!(doc.is_modified());
         doc.mark_saved();
         assert!(!doc.is_modified());
+    }
+
+    #[test]
+    fn z順で引ける() {
+        let mut doc = Document::default();
+        let first = push(&mut doc, 0.0, 0.0);
+        let second = push(&mut doc, 100.0, 0.0);
+        assert_eq!(doc.object_at_z(0).unwrap().id, first);
+        assert_eq!(doc.object_at_z(1).unwrap().id, second);
+        assert!(doc.object_at_z(2).is_none());
+        assert_eq!(doc.z_of(second), Some(1));
+    }
+
+    #[test]
+    fn 代表点はバウンディングボックス中心() {
+        let mut doc = Document::default();
+        push(&mut doc, 100.0, 200.0);
+        // (100,200)-(140,220) の中心
+        assert_eq!(
+            doc.object_at_z(0).unwrap().anchor(),
+            Point::new(120.0, 210.0)
+        );
+    }
+
+    #[test]
+    fn 線までの距離を測れる() {
+        let mut doc = Document::default();
+        push(&mut doc, 0.0, 0.0);
+        let object = doc.object_at_z(0).unwrap();
+        // 始点に重なっていれば 0
+        assert!(object.distance_to(Point::ZERO) < 1e-6);
+        // 線から離れた点
+        assert!(object.distance_to(Point::new(0.0, 100.0)) > 50.0);
+    }
+
+    #[test]
+    fn 取り出しと差し戻しで並び順が保たれる() {
+        let mut doc = Document::default();
+        let ids: Vec<_> = [0.0, 100.0, 200.0]
+            .iter()
+            .map(|&x| push(&mut doc, x, 0.0))
+            .collect();
+
+        let placement = doc.take_at_z(1).unwrap();
+        assert_eq!(doc.object_count(), 2);
+        assert_eq!(doc.object_at_z(1).unwrap().id, ids[2]);
+
+        doc.insert_placement(&placement);
+        assert_eq!(doc.object_at_z(1).unwrap().id, ids[1]);
+        assert_eq!(doc.object_at_z(2).unwrap().id, ids[2]);
+    }
+
+    #[test]
+    fn 平行移動できる() {
+        let mut object = Document::default().new_object(line_from(0.0, 0.0), Style::default());
+        object.translate(Vec2::new(10.0, 20.0));
+        assert_eq!(object.bounding_box().x0, 10.0);
+        assert_eq!(object.bounding_box().y0, 20.0);
     }
 }

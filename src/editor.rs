@@ -3,18 +3,36 @@
 //! モードごとの状態 (作図中のパス、コマンドラインの入力) もここが持つ。
 //! 選択集合 (§3.2) と undoツリー (§3.1) は M3 で足す。
 
+use std::ops::Range;
 use std::path::PathBuf;
 
-use vello::kurbo::{BezPath, Line, PathEl, Point};
+use vello::kurbo::{BezPath, Line, PathEl, Point, Vec2};
 
-use crate::document::{Document, Shape, Style};
+use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
+use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
-use crate::input::{Command, Motion, Outcome, Parser, SimpleAction};
+use crate::input::{Command, Motion, Operator, Outcome, Parser, SimpleAction, Target};
 use crate::mode::Mode;
 use crate::svg;
 
 /// グリッド幅の既定値 (§3.3)。`:set grid=N` で変更する (M4)。
 pub const DEFAULT_GRID: f64 = 8.0;
+
+/// カーソル直下と判定する許容半径。グリッド1つぶん (§9)。
+///
+/// カーソルは常にグリッド交点にあるので、隣の交点まで届かない範囲に限っている。
+/// これより広くすると、隣の交点に乗っているつもりの線まで拾ってしまう。
+pub const HIT_RADIUS: f64 = DEFAULT_GRID;
+
+/// ヤンクしたオブジェクトの控え。
+///
+/// 位置は絶対座標のまま保持し、ヤンクしたときのカーソルを基準点として覚えておく。
+/// `p` はこの基準点からの相対配置で貼るので、複数オブジェクトの位置関係が保たれる (§9)。
+#[derive(Debug, Clone)]
+struct Register {
+    objects: Vec<Object>,
+    origin: Point,
+}
 
 /// ステータスラインに出す一時的な通知。
 ///
@@ -47,6 +65,11 @@ pub struct Editor {
     cursor: Point,
     /// 入力の状態機械 (§5)。
     pub parser: Parser,
+    /// undoツリー (§3.1)。ドキュメントへの編集はすべてここを通す。
+    history: History,
+    /// 選択集合 (§3.2)。カーソルとは別に保持する。ビジュアルモード (M4) が埋める。
+    selection: Vec<ObjectId>,
+    register: Option<Register>,
     draw: Option<DrawState>,
     /// コマンドラインモードで入力中の文字列 (`:` は含まない)。
     command_line: String,
@@ -64,6 +87,9 @@ impl Default for Editor {
             grid: DEFAULT_GRID,
             cursor,
             parser: Parser::default(),
+            history: History::default(),
+            selection: Vec::new(),
+            register: None,
             draw: None,
             command_line: String::new(),
             message: None,
@@ -126,8 +152,7 @@ impl Editor {
         match command {
             Command::Move(motion) => self.move_cursor(motion),
             Command::Simple(action) => self.apply_simple(action),
-            // オペレータは対象となるオブジェクトモデルの操作が要るので M3。
-            Command::Apply { .. } => {}
+            Command::Apply { operator, target } => self.apply_operator(operator, target),
         }
     }
 
@@ -143,12 +168,201 @@ impl Editor {
             SimpleAction::UndoVertex => self.undo_vertex(),
             SimpleAction::FinishPath => self.finish_path(),
             SimpleAction::FinishAndContinue => self.finish_and_continue(),
-            // undo/redo・ペースト・削除・ドットリピートは M3 以降。
-            SimpleAction::Undo
-            | SimpleAction::Redo
-            | SimpleAction::DeleteUnderCursor
-            | SimpleAction::Paste { .. }
-            | SimpleAction::Repeat => {}
+            SimpleAction::Undo => self.undo(),
+            SimpleAction::Redo => self.redo(),
+            SimpleAction::DeleteUnderCursor => self.delete_under_cursor(),
+            SimpleAction::Paste { before } => self.paste(before),
+            // ドットリピートは M5。
+            SimpleAction::Repeat => {}
+        }
+    }
+
+    // --- オブジェクトを対象に取る操作 (§3.2, §4.1) ---
+
+    /// カーソル直下のオブジェクト。複数あればカーソルに近いほう、
+    /// 同距離なら z順で上のものを採る。
+    fn object_under_cursor(&self) -> Option<ZIndex> {
+        let mut best: Option<(ZIndex, f64)> = None;
+        for (z, object) in self.document.objects_in_z_order().enumerate() {
+            let distance = object.distance_to(self.cursor);
+            if distance > HIT_RADIUS {
+                continue;
+            }
+            // `<=` にしてあるので、同距離なら後ろ (z順で上) が勝つ。
+            if best.is_none_or(|(_, best_distance)| distance <= best_distance) {
+                best = Some((z, distance));
+            }
+        }
+        best.map(|(z, _)| z)
+    }
+
+    /// `w` / `b` の飛び先。
+    ///
+    /// カーソルがオブジェクトに乗っていれば、そこを起点に数える。
+    /// 乗っていなければ `w` は先頭から、`b` は末尾から数える。
+    fn jump_target(&self, forward: bool, count: u32) -> Option<ZIndex> {
+        let len = self.document.object_count();
+        if len == 0 {
+            return None;
+        }
+        let count = count.max(1) as usize;
+        let under = self.object_under_cursor();
+        Some(if forward {
+            let start = under.map_or(0, |z| z + 1);
+            (start + count - 1).min(len - 1)
+        } else {
+            under.unwrap_or(len).saturating_sub(count)
+        })
+    }
+
+    /// オペレータがモーションで指す対象の範囲。
+    ///
+    /// `dw` は「次のオブジェクトを削除」、`d3w` なら次の3つ (§4.1)。
+    /// hjkl のような位置モーションは対象を作らない。2D では「カーソルからそこまで」が
+    /// 何を含むのか決まっていないため (§9)。
+    fn motion_range(&self, motion: Motion) -> Option<Range<ZIndex>> {
+        let len = self.document.object_count();
+        if len == 0 {
+            return None;
+        }
+        let under = self.object_under_cursor();
+        let range = match motion {
+            Motion::NextObject(count) => {
+                let start = under.map_or(0, |z| z + 1);
+                start..(start + count.max(1) as usize).min(len)
+            }
+            Motion::PrevObject(count) => {
+                let end = under.unwrap_or(len);
+                end.saturating_sub(count.max(1) as usize)..end
+            }
+            _ => return None,
+        };
+        (range.start < range.end).then_some(range)
+    }
+
+    /// オペレータの対象を z順の位置で返す。
+    ///
+    /// 選択集合が空なら、カーソル直下を暗黙の対象にする (§3.2)。
+    fn resolve_target(&self, target: Target) -> Vec<ZIndex> {
+        match target {
+            Target::Motion(motion) => self
+                .motion_range(motion)
+                .map(Vec::from_iter)
+                .unwrap_or_default(),
+            Target::Selection => {
+                if self.selection.is_empty() {
+                    self.object_under_cursor().into_iter().collect()
+                } else {
+                    self.selection
+                        .iter()
+                        .filter_map(|&id| self.document.z_of(id))
+                        .collect()
+                }
+            }
+        }
+    }
+
+    fn apply_operator(&mut self, operator: Operator, target: Target) {
+        let targets = self.resolve_target(target);
+        if targets.is_empty() {
+            return;
+        }
+        match operator {
+            Operator::Delete => self.delete_at(&targets),
+            Operator::Yank => self.yank_at(&targets),
+            // 変形系は数値の指定方法込みで M4。
+            Operator::Move | Operator::Scale | Operator::Rotate => {}
+        }
+    }
+
+    fn placements_at(&self, targets: &[ZIndex]) -> Vec<Placement> {
+        targets
+            .iter()
+            .filter_map(|&z| self.document.placement_at_z(z))
+            .collect()
+    }
+
+    fn delete_at(&mut self, targets: &[ZIndex]) {
+        let placements = self.placements_at(targets);
+        if placements.is_empty() {
+            return;
+        }
+        self.selection.clear();
+        self.history.push(
+            EditCommand::new(CommandKind::Delete(placements)),
+            &mut self.document,
+        );
+    }
+
+    /// `y` — 対象をレジスタへ控える。
+    ///
+    /// §4.1 は「クリップボードへ」と書いているが、システムクリップボードとの連携は
+    /// SVG 断片の受け渡し形式を決める必要があるので後回しにしてある (§9)。
+    fn yank_at(&mut self, targets: &[ZIndex]) {
+        let objects: Vec<Object> = targets
+            .iter()
+            .filter_map(|&z| self.document.object_at_z(z).cloned())
+            .collect();
+        if objects.is_empty() {
+            return;
+        }
+        self.report_info(format!("yanked {} object(s)", objects.len()));
+        self.register = Some(Register {
+            objects,
+            origin: self.cursor,
+        });
+    }
+
+    /// `x` — カーソル直下のオブジェクトを削除する (`d` の短縮 / §4.1)。
+    fn delete_under_cursor(&mut self) {
+        if let Some(z) = self.object_under_cursor() {
+            self.delete_at(&[z]);
+        }
+    }
+
+    /// `p` / `P` — レジスタの中身を貼る。
+    ///
+    /// `p` はヤンク時のカーソルからの相対位置を保ってカーソル位置へ、
+    /// `P` は元の座標のまま貼る (§9)。どちらも新しい ID を振った別オブジェクトになる。
+    fn paste(&mut self, keep_position: bool) {
+        let Some(register) = self.register.clone() else {
+            self.report_error("register is empty");
+            return;
+        };
+        let delta = if keep_position {
+            Vec2::ZERO
+        } else {
+            self.cursor - register.origin
+        };
+
+        let mut placements = Vec::new();
+        for (offset, source) in register.objects.iter().enumerate() {
+            let mut object = self.document.new_object(source.shape.clone(), source.style);
+            object.translate(delta);
+            let mut placement = self.document.append_placement(object);
+            // append_placement は挿入前の末尾を返すので、同時に足すぶんだけずらす。
+            placement.index += offset;
+            placements.push(placement);
+        }
+        self.history.push(
+            EditCommand::new(CommandKind::Insert(placements)),
+            &mut self.document,
+        );
+    }
+
+    // --- undo / redo (§3.1) ---
+
+    fn undo(&mut self) {
+        self.selection.clear();
+        if !self.history.undo(&mut self.document) {
+            self.report_info("already at oldest change");
+        }
+    }
+
+    fn redo(&mut self) {
+        self.selection.clear();
+        if !self.history.redo(&mut self.document) {
+            self.report_info("already at newest change");
         }
     }
 
@@ -200,8 +414,14 @@ impl Editor {
             .iter()
             .any(|el| matches!(el, PathEl::LineTo(_)))
         {
-            self.document
-                .insert(Shape::Path(draw.path), Style::default());
+            let object = self
+                .document
+                .new_object(Shape::Path(draw.path), Style::default());
+            let placement = self.document.append_placement(object);
+            self.history.push(
+                EditCommand::new(CommandKind::Insert(vec![placement])),
+                &mut self.document,
+            );
         }
     }
 
@@ -336,8 +556,17 @@ impl Editor {
             Motion::ColumnEnd => Point::new(from.x, canvas.height),
             Motion::LineStart => Point::new(0.0, from.y),
             Motion::LineEnd => Point::new(canvas.width, from.y),
-            // オブジェクト間ジャンプは M3。
-            Motion::NextObject(_) | Motion::PrevObject(_) => return,
+            // オブジェクトへのジャンプ。飛び先は代表点 = バウンディングボックス中心 (§4.1)。
+            Motion::NextObject(count) | Motion::PrevObject(count) => {
+                let forward = matches!(motion, Motion::NextObject(_));
+                let Some(z) = self.jump_target(forward, count) else {
+                    return;
+                };
+                match self.document.object_at_z(z) {
+                    Some(object) => object.anchor(),
+                    None => return,
+                }
+            }
         };
         self.cursor = self.clamp_to_grid(target);
     }
@@ -389,6 +618,31 @@ mod tests {
 
     fn path_of(editor: &Editor) -> Vec<PathEl> {
         editor.drawing_path().unwrap().elements().to_vec()
+    }
+
+    /// (x, y) から右へ 2グリッドの線を1本描く。描き終わるとカーソルは終点に残る。
+    ///
+    /// カーソルは常にグリッド交点にスナップされる (§3.2) ので、代表点も交点に乗るよう
+    /// 始点をグリッドの倍数、長さを偶数グリッドにしてある。代表点は (x + 8, y)。
+    fn draw_line_at(editor: &mut Editor, x: f64, y: f64) {
+        assert_eq!(x % DEFAULT_GRID, 0.0, "始点はグリッド交点に置く");
+        assert_eq!(y % DEFAULT_GRID, 0.0, "始点はグリッド交点に置く");
+        editor.cursor = Point::new(x, y);
+        feed(editor, "i2l<Space><Esc>");
+    }
+
+    /// `draw_line_at(x, y)` で描いた線の代表点。
+    fn anchor_of(x: f64, y: f64) -> Point {
+        Point::new(x + DEFAULT_GRID, y)
+    }
+
+    /// ドキュメントにあるオブジェクトの代表点を z順に並べる。
+    fn anchors(editor: &Editor) -> Vec<Point> {
+        editor
+            .document
+            .objects_in_z_order()
+            .map(|o| o.anchor())
+            .collect()
     }
 
     // --- M1 から引き継いだカーソル移動 ---
@@ -641,6 +895,273 @@ mod tests {
         feed(&mut editor, "il<Space><Esc>gg");
         assert_eq!(editor.cursor(), Point::new(88.0, 0.0));
         assert_eq!(editor.document.object_count(), 1);
+    }
+
+    // --- オブジェクトを対象に取る操作 (§3.2, §4.1) ---
+
+    #[test]
+    fn カーソル直下のオブジェクトを判定する() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // (96,96)-(112,96)
+        assert_eq!(editor.object_under_cursor(), Some(0));
+
+        // 線から HIT_RADIUS を超えて離れると外れる
+        editor.cursor = Point::new(96.0, 96.0 + HIT_RADIUS * 2.0);
+        assert_eq!(editor.object_under_cursor(), None);
+        // 半径ぎりぎりなら拾う
+        editor.cursor = Point::new(96.0, 96.0 + HIT_RADIUS);
+        assert_eq!(editor.object_under_cursor(), Some(0));
+    }
+
+    #[test]
+    fn 重なった線はz順で上のものを拾う() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        assert_eq!(editor.object_under_cursor(), Some(1));
+    }
+
+    #[test]
+    fn wで次のオブジェクトの代表点へ飛ぶ() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 200.0);
+        assert_eq!(
+            anchors(&editor),
+            vec![anchor_of(96.0, 96.0), anchor_of(296.0, 200.0)]
+        );
+
+        // どのオブジェクトにも乗っていない位置からは先頭へ
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "w");
+        assert_eq!(editor.cursor(), anchor_of(96.0, 96.0));
+        // 乗っている状態からは次へ
+        feed(&mut editor, "w");
+        assert_eq!(editor.cursor(), anchor_of(296.0, 200.0));
+        // 末尾では止まる
+        feed(&mut editor, "w");
+        assert_eq!(editor.cursor(), anchor_of(296.0, 200.0));
+    }
+
+    #[test]
+    fn bで前のオブジェクトへ戻る() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 200.0);
+
+        // 描き終わったカーソルは2本目の線の上にある
+        feed(&mut editor, "b");
+        assert_eq!(
+            editor.cursor(),
+            anchor_of(96.0, 96.0),
+            "乗っている線の1つ前へ"
+        );
+        feed(&mut editor, "b");
+        assert_eq!(editor.cursor(), anchor_of(96.0, 96.0), "先頭で止まる");
+
+        // どこにも乗っていない位置からは末尾へ
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "b");
+        assert_eq!(editor.cursor(), anchor_of(296.0, 200.0));
+    }
+
+    #[test]
+    fn wはカウントで飛ばせる() {
+        let mut editor = Editor::default();
+        for i in 0..3 {
+            draw_line_at(&mut editor, 96.0 + f64::from(i) * 200.0, 96.0);
+        }
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "3w");
+        assert_eq!(editor.cursor(), anchor_of(496.0, 96.0));
+    }
+
+    #[test]
+    fn オブジェクトが無ければwは動かない() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "w");
+        assert_eq!(editor.cursor(), Point::new(80.0, 80.0));
+    }
+
+    #[test]
+    fn dwで次のオブジェクトを削除する() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 200.0);
+        editor.cursor = Point::new(0.0, 400.0);
+
+        feed(&mut editor, "dw");
+        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(anchors(&editor), vec![anchor_of(296.0, 200.0)]);
+    }
+
+    #[test]
+    fn カウント付きのdwで複数まとめて削除する() {
+        let mut editor = Editor::default();
+        for i in 0..3 {
+            draw_line_at(&mut editor, 96.0 + f64::from(i) * 200.0, 96.0);
+        }
+        editor.cursor = Point::new(0.0, 400.0);
+
+        feed(&mut editor, "2dw");
+        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(anchors(&editor), vec![anchor_of(496.0, 96.0)]);
+    }
+
+    #[test]
+    fn xでカーソル直下のオブジェクトを削除する() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 200.0);
+
+        // 2本目の終点にカーソルが残っている
+        feed(&mut editor, "x");
+        assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)]);
+
+        // 何も無いところで押しても何も起きない
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "x");
+        assert_eq!(editor.document.object_count(), 1);
+    }
+
+    #[test]
+    fn 位置モーションはオペレータの対象を作らない() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        feed(&mut editor, "dj");
+        assert_eq!(editor.document.object_count(), 1, "dj では消えない");
+    }
+
+    // --- ヤンクとペースト (§4.1, §9) ---
+
+    #[test]
+    fn ヤンクしてカーソル位置に相対配置で貼る() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+
+        // 線の終点 (116,100) でヤンク
+        editor.cursor = Point::new(112.0, 96.0);
+        feed(&mut editor, "yy");
+        assert_eq!(editor.document.object_count(), 1, "ヤンクは複製しない");
+
+        // 別の場所へ移って貼ると、ヤンク時のカーソルからの相対位置が保たれる
+        editor.cursor = Point::new(216.0, 296.0);
+        feed(&mut editor, "p");
+        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(
+            anchors(&editor),
+            vec![anchor_of(96.0, 96.0), Point::new(208.0, 296.0)]
+        );
+    }
+
+    #[test]
+    fn 大文字pは元の座標のまま貼る() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(112.0, 96.0);
+        feed(&mut editor, "yy");
+
+        editor.cursor = Point::new(400.0, 400.0);
+        feed(&mut editor, "P");
+        assert_eq!(
+            anchors(&editor),
+            vec![anchor_of(96.0, 96.0), anchor_of(96.0, 96.0)]
+        );
+    }
+
+    #[test]
+    fn 貼ったオブジェクトには新しいidが振られる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(112.0, 96.0);
+        feed(&mut editor, "yyp");
+        let ids: Vec<_> = editor.document.objects_in_z_order().map(|o| o.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn 空のレジスタで貼るとエラーになる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "p");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(editor.document.object_count(), 0);
+    }
+
+    #[test]
+    fn 削除した内容も貼り直せる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(112.0, 96.0);
+        // ヤンクしてから削除
+        feed(&mut editor, "yyx");
+        assert_eq!(editor.document.object_count(), 0);
+        feed(&mut editor, "P");
+        assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)]);
+    }
+
+    // --- undo / redo (§3.1) ---
+
+    #[test]
+    fn uで直前の描画を取り消しctrlrでやり直す() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 200.0);
+        assert_eq!(editor.document.object_count(), 2);
+
+        feed(&mut editor, "u");
+        assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)]);
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.object_count(), 0);
+
+        feed(&mut editor, "<C-r><C-r>");
+        assert_eq!(editor.document.object_count(), 2);
+    }
+
+    #[test]
+    fn 削除もundoで戻る() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 200.0);
+        feed(&mut editor, "x");
+        assert_eq!(editor.document.object_count(), 1);
+
+        feed(&mut editor, "u");
+        assert_eq!(
+            anchors(&editor),
+            vec![anchor_of(96.0, 96.0), anchor_of(296.0, 200.0)],
+            "並び順ごと戻る"
+        );
+    }
+
+    #[test]
+    fn ペーストもundoで戻る() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(112.0, 96.0);
+        feed(&mut editor, "yyp");
+        assert_eq!(editor.document.object_count(), 2);
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.object_count(), 1);
+    }
+
+    #[test]
+    fn これ以上戻れないときは知らせる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "u");
+        assert!(editor.message().is_some_and(|m| !m.is_error));
+        feed(&mut editor, "<C-r>");
+        assert!(editor.message().is_some());
+    }
+
+    #[test]
+    fn undoで戻した状態から保存できる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        feed(&mut editor, "u");
+        let svg = crate::svg::to_svg(&editor.document);
+        assert!(!svg.contains("<path"), "取り消した線は書き出されない");
     }
 
     // --- コマンドラインモード (§4.4) ---

@@ -49,8 +49,9 @@
 - **M2 (描く) 完了** — ドローモード(頂点方式: hjkl は移動のみ、`Space` で頂点、
   `Enter` 確定+続行、`ESC` 確定)、SVG 書き出し (`:w` `:wq` `:q` `:q!`)。
   繋がった1本のパスが1オブジェクト。
-- 次は M3 (編集の文法): オブジェクトモデル整備、`w`/`b` モーション、
-  オペレータ `d` `y` `p`、undo/redo。
+- **M3 (編集の文法) 完了** — オブジェクトモデル、`w`/`b` モーション、
+  オペレータ `d` `y` と `dd` `yy` `x`、ペースト `p` `P`、undoツリーと `u` / `<C-r>`。
+- 次は M4 (選択と変形): ビジュアルモード2種、`m` `s` `r`、`:` コマンドの数値変形。
 
 ### モジュール構成
 
@@ -62,7 +63,8 @@
 | `src/input/keymap.rs` | モード別キーマップ表 (§5) |
 | `src/input/parser.rs` | `[count][operator][count][motion]` のステートマシン (§5) |
 | `src/input/from_winit.rs` | winit のキーイベントを内部表現に落とす境界 |
-| `src/document.rs` | ドキュメントモデル。レイヤーとオブジェクト (§3.1) |
+| `src/document.rs` | ドキュメントモデル。レイヤーとオブジェクト、z順、当たり判定 (§3.1) |
+| `src/history.rs` | 編集コマンドと undoツリー (§3.1) |
 | `src/svg.rs` | SVG 書き出し (§4.4 の `:w`) |
 | `src/editor.rs` | エディタ状態 (カーソル・作図中のパス・コマンドライン) とコマンド適用 |
 | `src/render/` | vello シーンの組み立て (§6)。`text.rs` は埋め込みフォント描画 |
@@ -80,6 +82,9 @@
   「ただ移動する」だけで副作用を持たせない。ドローモードで線になるのは `Space` で頂点を
   打った瞬間 (`Editor::place_vertex`)。
 - **`:` コマンドを増やす** → `Editor::execute` の match に腕を足す。
+- **ドキュメントを変える操作を足す** → `history.rs` の `CommandKind` に variant を足し、
+  `apply` / `revert` を書く。エディタ側は `History::push` を呼ぶだけでよく、undo/redo は
+  自動的に効く。ドキュメントを直接書き換えると履歴に乗らないので、必ずコマンド経由にする。
 - **文法の語を増やす** → `command.rs` に variant を足す。オペレータとモーションは
   型で分かれており、パーサ側の変更は不要。
 - `Motion` / `Target` / `SimpleAction` には M2〜M5 用の variant が既に入っている
