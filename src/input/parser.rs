@@ -80,7 +80,7 @@ impl Parser {
     /// 1打鍵を食わせる。
     pub fn feed(&mut self, key: Key, mode: Mode) -> Outcome {
         // ESC は溜めている入力の破棄に使う。何も溜まっていなければ普通のキーとして
-        // 表を引くので、モード側が `<Esc>` を束縛できる (ドローモードの確定など / M2)。
+        // 表を引くので、モード側が `<Esc>` を束縛できる (ドローモードの確定など)。
         if key.code == KeyCode::Esc && !key.ctrl && self.has_pending() {
             self.reset();
             return Outcome::Cancelled;

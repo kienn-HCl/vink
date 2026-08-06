@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::command::{MotionKind, Operator, PasteHandle, SimpleAction, TransformVerb};
+use super::command::{MotionKind, Operator, PasteHandle, ShapeKind, SimpleAction, TransformVerb};
 use super::key::{Key, KeyParseError};
 use crate::mode::Mode;
 
@@ -120,11 +120,7 @@ impl Default for Keymap {
 
 /// ノーマルモードの割り当て (§4.1)。
 ///
-/// オペレータ類は文法として先に置いてある。押すとパーサはオペレータ待ちに入る
-/// (ステータスラインにも出る) が、対応する編集は M3 以降で実装する。
-///
-/// 未収録: `a` `o` `c` (ドローモードの他の入り方。対象オブジェクトを指す仕組みが要るので M3)、
-/// `v` `<C-v>` (ビジュアル / M4)、`f` ヒントジャンプ (M5)、`zz` `zi` `zo` (ビュー操作)。
+/// 未収録: `a` `o` `c` (ドローモードの他の入り方)、`zz` `zi` `zo` (ビュー操作)。
 /// 意味が確定していない段階で仮の束縛を置くと誤った意味を固定するため、あえて空けている。
 const NORMAL_MODE: &[(&str, Bind)] = &[
     // モーション
@@ -180,6 +176,7 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     (":", Bind::Simple(SimpleAction::EnterMode(Mode::Command))),
     ("v", Bind::Simple(SimpleAction::VisualTouch)),
     ("<C-v>", Bind::Simple(SimpleAction::VisualBlock)),
+    ("gv", Bind::Simple(SimpleAction::RestoreSelection)),
     // 変形中だけ意味を持つ。変形していないときは何も起きない。
     ("+", Bind::Simple(SimpleAction::ScaleUniform { grow: true })),
     (
@@ -195,8 +192,6 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
 /// モーションはノーマルモードと同じ。違うのは、通った経路が掠めたオブジェクトが
 /// 選択に積まれること (`v`) と、オペレータが目的語を取らずに即実行されることだけ。
 /// オペレータの即実行はパーサが引き受ける。
-///
-/// 未収録: `f` ヒントジャンプ (M5)、`gv` (M6)。
 const VISUAL_MODE: &[(&str, Bind)] = &[
     ("h", Bind::Motion(MotionKind::Left)),
     ("j", Bind::Motion(MotionKind::Down)),
@@ -240,7 +235,9 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
 /// 線を確定するのは `Space` (頂点を打つ) だけで、移動と編集が分離している。
 /// 縦横の移動を合成してから打てば斜め線になる。
 ///
-/// 未収録: `R` 矩形 / `C` 円 (図形挿入 / M6)、`~` ベジェ化 (§8)。
+/// `R` `C` は図形挿入で、押した時点で頂点方式から切り替わる。
+///
+/// 未収録: `~` ベジェ化 (§8)。
 const DRAW_MODE: &[(&str, Bind)] = &[
     ("h", Bind::Motion(MotionKind::Left)),
     ("j", Bind::Motion(MotionKind::Down)),
@@ -250,6 +247,14 @@ const DRAW_MODE: &[(&str, Bind)] = &[
     ("<BS>", Bind::Simple(SimpleAction::UndoVertex)),
     ("<CR>", Bind::Simple(SimpleAction::FinishAndContinue)),
     ("<Esc>", Bind::Simple(SimpleAction::FinishPath)),
+    (
+        "R",
+        Bind::Simple(SimpleAction::InsertShape(ShapeKind::Rect)),
+    ),
+    (
+        "C",
+        Bind::Simple(SimpleAction::InsertShape(ShapeKind::Ellipse)),
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

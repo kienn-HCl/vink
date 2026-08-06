@@ -1,7 +1,7 @@
 //! パーサが組み立てる語彙 — モーション・オペレータ・確定コマンド (仕様書 §4.1, §5)。
 //!
 //! 「オペレータ + モーション」という文法 (§1) をそのまま型にしている。
-//! M2以降で語を増やすときは、ここに variant を足して
+//! 語を増やすときは、ここに variant を足して
 //! [`crate::input::keymap`] の表に1行加えるだけで済むようにしてある。
 
 use crate::mode::Mode;
@@ -17,9 +17,9 @@ pub enum MotionKind {
     Up,
     /// `l` — 右へ1グリッド。
     Right,
-    /// `w` — 次のオブジェクトへ (M3)。
+    /// `w` — 次のオブジェクトへ。
     NextObject,
-    /// `b` — 前のオブジェクトへ (M3)。
+    /// `b` — 前のオブジェクトへ。
     PrevObject,
     /// `gg` — 現在列(現在のx座標)の上端。
     ColumnStart,
@@ -34,7 +34,7 @@ pub enum MotionKind {
 impl MotionKind {
     /// カウントを取らないモーション (`gg` `G` `0` `$`) かどうか。
     ///
-    /// これらに前置されたカウントは M1 では捨てる。vim の `10gg` 相当を
+    /// これらに前置されたカウントは捨てる。vim の `10gg` 相当を
     /// 導入するかは未定 (§9)。
     pub fn ignores_count(self) -> bool {
         matches!(
@@ -113,15 +113,15 @@ impl TransformVerb {
 /// 目的語を取らない単発の動作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimpleAction {
-    /// `u` — undo (M3)。
+    /// `u` — undo。
     Undo,
-    /// `<C-r>` — redo (M3)。
+    /// `<C-r>` — redo。
     Redo,
-    /// `x` — カーソル直下のオブジェクトを削除 (`d` の短縮 / M3)。
+    /// `x` — カーソル直下のオブジェクトを削除 (`d` の短縮)。
     DeleteUnderCursor,
     /// `p` / `P` — カーソル位置へペースト。
     Paste(PasteHandle),
-    /// `.` — 直前の編集コマンドの繰り返し (M5)。
+    /// `.` — 直前の編集コマンドの繰り返し。
     Repeat,
     /// ノーマルモードからのモード遷移。
     EnterMode(Mode),
@@ -135,6 +135,8 @@ pub enum SimpleAction {
     Transform(TransformVerb),
     /// `f` — オブジェクトへのヒントジャンプを始める (§4.1)。
     Hint,
+    /// `gv` — 直前の選択を復元してビジュアルモードへ戻る (§4.3)。
+    RestoreSelection,
     /// `q` — マクロの録画を開始する (次のキーがレジスタ名) / 録画中なら終了する。
     MacroRecord,
     /// `@` — マクロを再生する (次のキーがレジスタ名)。
@@ -153,6 +155,20 @@ pub enum SimpleAction {
     FinishPath,
     /// ドローモードの `Enter` — パスを確定し、その場から新しいパスを始める (§4.2)。
     FinishAndContinue,
+    /// ドローモードの `R` `C` — 図形の作図を始める (§4.2)。
+    InsertShape(ShapeKind),
+}
+
+/// 図形挿入コマンドが作る図形 (§4.2)。
+///
+/// パスに畳まずに図形のまま持つのは、SVG へ `<rect>` `<ellipse>` として
+/// 書き出すため (§3.1)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeKind {
+    /// `R` — 矩形。始点とカーソルが対角の2頂点になる。
+    Rect,
+    /// `C` — 円/楕円。始点が中心で、カーソルまでの差が縦横の半径になる。
+    Ellipse,
 }
 
 /// ペーストするとき、どの点をカーソルに合わせるか (§4.1)。
@@ -167,15 +183,11 @@ pub enum PasteHandle {
 }
 
 /// オペレータが取る目的語。
-#[allow(
-    dead_code,
-    reason = "Selection を構築するのは M4 (ビジュアルモード) 以降"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     /// モーションで指した範囲。
     Motion(Motion),
-    /// 現在の選択集合 (§3.2)。ビジュアルモードからの実行で使う (M4)。
+    /// 現在の選択集合 (§3.2)。ビジュアルモードからの実行で使う。
     Selection,
 }
 

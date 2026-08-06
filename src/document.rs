@@ -3,13 +3,13 @@
 //! ルート → レイヤー → オブジェクト の階層。SVG のシーングラフに対応させてあり、
 //! レイヤーは `<g>`、オブジェクトは `<path>` などに落ちる。
 //!
-//! §3.1 は「すべての編集を Command として表現し undoツリーに積む」ことも要求するが、
-//! その層は M3 で被せる。M2 の時点ではドローモードが確定したパスを push するだけで、
-//! 編集履歴は持たない。
+//! §3.1 が要求する「すべての編集を Command として表現し undoツリーに積む」層は
+//! [`crate::history`] にある。ここはドキュメントの形と当たり判定だけを持ち、
+//! 編集はコマンド経由で入ってくる。
 
 use std::path::PathBuf;
 
-use vello::kurbo::{Affine, BezPath, Line, Point, Rect, Shape as _, Size, Vec2};
+use vello::kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Shape as _, Size, Vec2};
 use vello::kurbo::{ParamCurve as _, ParamCurveNearest as _, PathEl, PathSeg};
 use vello::peniko::Color;
 
@@ -26,7 +26,7 @@ pub const DEFAULT_CANVAS: Size = Size::new(800.0, 600.0);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectId(pub u64);
 
-/// 線と塗りの指定。`:stroke` `:fill` で変更できるようにするのは M6。
+/// 線と塗りの指定。`:stroke` `:fill` で変更する (§4.4)。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Style {
     pub stroke: Color,
@@ -44,10 +44,61 @@ impl Default for Style {
     }
 }
 
-/// 描画されるもの。矩形・楕円・グループ (§3.1) は対応する挿入コマンドと一緒に足す。
-#[derive(Debug, Clone)]
+/// 描画されるもの (§3.1)。グループは §8 の課題として残っている。
+///
+/// 矩形と楕円をパスに畳まずに持つのは、SVG に `<rect>` `<ellipse>` として
+/// 書き出すため。他のツールで開いたときに図形として編集できる。
+#[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
     Path(BezPath),
+    Rect(Rect),
+    Ellipse(Ellipse),
+}
+
+impl Shape {
+    /// 輪郭をパスとして得る。当たり判定や描画で形を問わず扱うために使う。
+    pub fn to_path(&self) -> BezPath {
+        match self {
+            Shape::Path(path) => path.clone(),
+            Shape::Rect(rect) => rect.to_path(PATH_TOLERANCE),
+            Shape::Ellipse(ellipse) => ellipse.to_path(PATH_TOLERANCE),
+        }
+    }
+
+    /// 変換を適用する。
+    ///
+    /// 楕円はどんなアフィン変換でも楕円のままだが、矩形は回転やせん断で
+    /// 矩形でなくなる。そのときだけパスへ落とす。
+    fn transformed(&self, affine: Affine) -> Shape {
+        match self {
+            Shape::Path(path) => {
+                let mut path = path.clone();
+                path.apply_affine(affine);
+                Shape::Path(path)
+            }
+            Shape::Rect(rect) if is_axis_aligned(affine) => Shape::Rect(Rect::from_points(
+                affine * rect.origin(),
+                affine * Point::new(rect.x1, rect.y1),
+            )),
+            Shape::Rect(rect) => {
+                let mut path = rect.to_path(PATH_TOLERANCE);
+                path.apply_affine(affine);
+                Shape::Path(path)
+            }
+            Shape::Ellipse(ellipse) => Shape::Ellipse(affine * *ellipse),
+        }
+    }
+}
+
+/// 曲線をパスへ近似するときの許容誤差。
+const PATH_TOLERANCE: f64 = 0.1;
+
+/// 軸に平行なまま (平行移動と拡大縮小だけ) の変換か。
+///
+/// 回転やせん断が入ると矩形は矩形でいられない。
+fn is_axis_aligned(affine: Affine) -> bool {
+    let [_, b, c, _, _, _] = affine.as_coeffs();
+    b.abs() < 1e-9 && c.abs() < 1e-9
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +113,8 @@ impl Object {
     pub fn bounding_box(&self) -> Rect {
         match &self.shape {
             Shape::Path(path) => path.bounding_box(),
+            Shape::Rect(rect) => *rect,
+            Shape::Ellipse(ellipse) => ellipse.bounding_box(),
         }
     }
 
@@ -80,6 +133,9 @@ impl Object {
                     Point::new(b.x0, b.y0)
                 }
             },
+            // 図形の代表点は作成時の起点。矩形は角、楕円は中心 (§9)。
+            Shape::Rect(rect) => rect.origin(),
+            Shape::Ellipse(ellipse) => ellipse.center(),
         }
     }
 
@@ -88,23 +144,21 @@ impl Object {
     /// 線の上に乗っているかを見たいので、塗りの内側かどうかではなく
     /// 輪郭までの距離を測る。
     pub fn distance_to(&self, point: Point) -> f64 {
-        match &self.shape {
-            Shape::Path(path) => path
-                .segments()
-                .map(|segment: PathSeg| segment.nearest(point, DISTANCE_ACCURACY).distance_sq)
-                .fold(f64::INFINITY, f64::min)
-                .sqrt(),
-        }
+        self.shape
+            .to_path()
+            .segments()
+            .map(|segment: PathSeg| segment.nearest(point, DISTANCE_ACCURACY).distance_sq)
+            .fold(f64::INFINITY, f64::min)
+            .sqrt()
     }
 
     /// 線分から図形までの距離。通過ルールの判定に使う (§4.1)。
     pub fn distance_to_line(&self, line: Line) -> f64 {
-        match &self.shape {
-            Shape::Path(path) => path
-                .segments()
-                .map(|segment| segment_to_line_distance(segment, line))
-                .fold(f64::INFINITY, f64::min),
-        }
+        self.shape
+            .to_path()
+            .segments()
+            .map(|segment| segment_to_line_distance(segment, line))
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// 図形が矩形の中に完全に収まっているか。`Ctrl-v` の判定に使う (§4.3)。
@@ -120,9 +174,7 @@ impl Object {
     }
 
     pub fn apply_affine(&mut self, affine: Affine) {
-        match &mut self.shape {
-            Shape::Path(path) => path.apply_affine(affine),
-        }
+        self.shape = self.shape.transformed(affine);
     }
 }
 
@@ -235,6 +287,16 @@ impl Document {
 
     pub fn mark_saved(&mut self) {
         self.modified = false;
+    }
+
+    /// レイヤーをまるごと差し替える。SVG の読み込みで使う。
+    pub fn replace_layers(&mut self, layers: Vec<Layer>) {
+        self.layers = if layers.is_empty() {
+            vec![Layer::new("layer0")]
+        } else {
+            layers
+        };
+        self.active_layer = 0;
     }
 
     pub fn set_canvas(&mut self, size: Size) {
@@ -352,6 +414,17 @@ impl Document {
         for layer in &mut self.layers {
             if let Some(object) = layer.objects.iter_mut().find(|object| object.id == id) {
                 object.apply_affine(affine);
+                self.modified = true;
+                return;
+            }
+        }
+    }
+
+    /// ID の指すオブジェクトのスタイルを差し替える (§4.4 の `:fill` `:stroke`)。
+    pub fn set_style(&mut self, id: ObjectId, style: Style) {
+        for layer in &mut self.layers {
+            if let Some(object) = layer.objects.iter_mut().find(|object| object.id == id) {
+                object.style = style;
                 self.modified = true;
                 return;
             }

@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use vello::kurbo::{Affine, Size};
 
-use crate::document::{Document, ObjectId, Placement};
+use crate::document::{Document, ObjectId, Placement, Style};
 
 /// 編集の単位 (§3.1)。適用と逆適用ができる。
 #[allow(dead_code, reason = "timestamp を読むのは履歴リプレイ (§8) から")]
@@ -36,6 +36,11 @@ impl Command {
                 transform_all(document, targets, *affine);
             }
             CommandKind::Resize { to, .. } => document.set_canvas(*to),
+            CommandKind::Restyle { before, after } => {
+                for (id, _) in before {
+                    document.set_style(*id, *after);
+                }
+            }
             CommandKind::Group(commands) => {
                 for command in commands {
                     command.apply(document);
@@ -52,6 +57,11 @@ impl Command {
                 transform_all(document, targets, affine.inverse());
             }
             CommandKind::Resize { from, .. } => document.set_canvas(*from),
+            CommandKind::Restyle { before, .. } => {
+                for (id, style) in before {
+                    document.set_style(*id, *style);
+                }
+            }
             CommandKind::Group(commands) => {
                 // 積んだ順の逆から戻す。
                 for command in commands.iter().rev() {
@@ -76,6 +86,14 @@ pub enum CommandKind {
     },
     /// キャンバスサイズの変更 (§4.4 の `:resize`)。
     Resize { from: Size, to: Size },
+    /// スタイルの変更 (§4.4 の `:fill` `:stroke`)。
+    ///
+    /// 対象ごとに元のスタイルを持つ。オブジェクトによって元の値が違うため、
+    /// 逆適用には個別の控えが要る。
+    Restyle {
+        before: Vec<(ObjectId, Style)>,
+        after: Style,
+    },
     /// 複数の編集をまとめて1つの undo 単位にしたもの (§3.1)。
     ///
     /// マクロ再生のように、一度の打鍵が内部で何度も編集を起こす場合に使う。

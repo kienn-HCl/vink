@@ -6,14 +6,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use vello::kurbo::{Affine, BezPath, Line, PathEl, Point, Rect, Size, Vec2};
+use vello::kurbo::{Affine, BezPath, Ellipse, Line, PathEl, Point, Rect, Size, Vec2};
+use vello::peniko::Color;
 
 use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
 use crate::hint::{self, Hint, HintOutcome, HintState};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
 use crate::input::{
-    Command, Motion, Operator, Outcome, Parser, PasteHandle, SimpleAction, Target, TransformVerb,
+    Command, Motion, Operator, Outcome, Parser, PasteHandle, ShapeKind, SimpleAction, Target,
+    TransformVerb,
 };
 use crate::mode::Mode;
 use crate::svg;
@@ -183,6 +185,32 @@ struct DrawState {
     path: BezPath,
 }
 
+/// 図形挿入コマンドの作図中の状態 (§4.2 の `R` `C`)。
+#[derive(Debug, Clone, Copy)]
+struct ShapeDraft {
+    kind: ShapeKind,
+    /// `R` では対角の一方、`C` では中心。押した時点のカーソル位置。
+    anchor: Point,
+}
+
+impl ShapeDraft {
+    /// カーソル位置と合わせて図形を組み立てる。潰れているあいだは `None`。
+    fn to_shape(self, cursor: Point) -> Option<Shape> {
+        match self.kind {
+            ShapeKind::Rect => {
+                let rect = Rect::from_points(self.anchor, cursor);
+                (rect.width() > 0.0 && rect.height() > 0.0).then_some(Shape::Rect(rect))
+            }
+            ShapeKind::Ellipse => {
+                let offset = cursor - self.anchor;
+                let radii = Vec2::new(offset.x.abs(), offset.y.abs());
+                (radii.x > 0.0 && radii.y > 0.0)
+                    .then(|| Shape::Ellipse(Ellipse::new(self.anchor, radii, 0.0)))
+            }
+        }
+    }
+}
+
 pub struct Editor {
     pub mode: Mode,
     pub document: Document,
@@ -196,6 +224,8 @@ pub struct Editor {
     history: History,
     /// 選択集合 (§3.2)。カーソルとは別に保持する。
     selection: Vec<ObjectId>,
+    /// `gv` で復元する直前の選択 (§4.3)。オペレータが選択を消費するときに控える。
+    last_selection: Vec<ObjectId>,
     /// ビジュアルモード中だけ存在する状態 (§4.3)。
     visual: Option<VisualState>,
     /// 変形の実行中だけ存在する状態 (§4.1)。
@@ -210,6 +240,9 @@ pub struct Editor {
     awaiting_register: Option<AwaitingRegister>,
     /// ヒント表示中の状態 (§4.1)。
     hint: Option<HintState>,
+    /// 以後に描くものへ与えるスタイル (§4.4)。`:fill` `:stroke` を対象なしで
+    /// 実行すると、ここが変わる。
+    pub default_style: Style,
     /// カーソルからの相対目盛りを表示するか (§6)。`:set ruler` で切り替える。
     ///
     /// 格子は規則的なので、いくつ離れているか読めれば `15j` で正確に動ける。
@@ -217,6 +250,9 @@ pub struct Editor {
     pub relative_ruler: bool,
     register: Option<Register>,
     draw: Option<DrawState>,
+    /// 図形の大きさを指定している最中だけ存在する状態 (§4.2)。
+    /// これがあるあいだ `draw` は空で、頂点方式の作図とは排他になる。
+    shape_draft: Option<ShapeDraft>,
     /// コマンドラインモードで入力中の文字列 (`:` は含まない)。
     command_line: String,
     message: Option<Message>,
@@ -235,6 +271,7 @@ impl Default for Editor {
             parser: Parser::default(),
             history: History::default(),
             selection: Vec::new(),
+            last_selection: Vec::new(),
             visual: None,
             transform: None,
             last_edit: None,
@@ -242,9 +279,11 @@ impl Default for Editor {
             macros: Macros::default(),
             awaiting_register: None,
             hint: None,
+            default_style: Style::default(),
             relative_ruler: false,
             register: None,
             draw: None,
+            shape_draft: None,
             command_line: String::new(),
             message: None,
             quit: false,
@@ -272,6 +311,12 @@ impl Editor {
     /// 作図中のパス。確定前なので、描画はするがドキュメントには入っていない。
     pub fn drawing_path(&self) -> Option<&BezPath> {
         self.draw.as_ref().map(|d| &d.path)
+    }
+
+    /// 作図中の図形。大きさが 0 の間は形が定まらないので何も返さない。
+    pub fn drawing_shape(&self) -> Option<Shape> {
+        let draft = self.shape_draft?;
+        draft.to_shape(self.cursor)
     }
 
     /// ラバーバンド (最後の頂点からカーソルへの未確定の線)。ドローモード中のみ。
@@ -357,6 +402,7 @@ impl Editor {
             SimpleAction::UndoVertex => self.undo_vertex(),
             SimpleAction::FinishPath => self.finish_path(),
             SimpleAction::FinishAndContinue => self.finish_and_continue(),
+            SimpleAction::InsertShape(kind) => self.start_shape(kind),
             SimpleAction::Undo => self.undo(),
             SimpleAction::Redo => self.redo(),
             // ドキュメントを変える単発の編集は `.` の対象になる (§4.1)。
@@ -371,9 +417,11 @@ impl Editor {
             SimpleAction::VisualTouch => self.start_visual(VisualKind::Touch),
             SimpleAction::VisualBlock => self.start_visual(VisualKind::Block),
             SimpleAction::CancelVisual => {
-                self.selection.clear();
+                // ESC で捨てた選択も `gv` で戻せる (vim と同じ)。
+                self.consume_selection();
                 self.leave_visual();
             }
+            SimpleAction::RestoreSelection => self.restore_selection(),
             SimpleAction::ScaleUniform { grow } => {
                 self.adjust_scale_uniform(if grow { 1.0 } else { -1.0 }, count);
             }
@@ -474,6 +522,38 @@ impl Editor {
     fn leave_visual(&mut self) {
         self.visual = None;
         self.mode = Mode::Normal;
+    }
+
+    /// 選択を消費する。`gv` で戻せるように内容を控えてから空にする (§4.3)。
+    fn consume_selection(&mut self) {
+        if !self.selection.is_empty() {
+            self.last_selection = std::mem::take(&mut self.selection);
+        } else {
+            self.selection.clear();
+        }
+    }
+
+    /// `gv` — 直前の選択を復元してビジュアルモードへ戻る (§4.3)。
+    fn restore_selection(&mut self) {
+        // ドキュメントから消えたオブジェクトは復元しない。
+        let restored: Vec<ObjectId> = self
+            .last_selection
+            .iter()
+            .copied()
+            .filter(|&id| self.document.object_by_id(id).is_some())
+            .collect();
+        if restored.is_empty() {
+            self.report_error("no previous selection");
+            return;
+        }
+        self.selection = restored;
+        // 選択を積み上げる側の状態で戻す。矩形選択はアンカーが失われているため。
+        self.visual = Some(VisualState {
+            kind: VisualKind::Touch,
+            anchor: self.cursor,
+            trail: vec![self.cursor],
+        });
+        self.mode = Mode::Visual;
     }
 
     // --- オブジェクトを対象に取る操作 (§3.2, §4.1) ---
@@ -611,8 +691,8 @@ impl Editor {
             self.leave_visual();
         }
         // 対象が決まった時点で選択は役目を終える。vim と同じく、オペレータの実行で
-        // 選択は消費される。選び直しは `gv` (M6) で復元できるようにする。
-        self.selection.clear();
+        // 選択は消費される。選び直しは `gv` で復元する (§4.3)。
+        self.consume_selection();
         if targets.is_empty() {
             return;
         }
@@ -712,6 +792,24 @@ impl Editor {
         self.transform.as_ref().map(PendingTransform::label)
     }
 
+    /// 図形の作図中に、何を描いているかと今の大きさをステータスラインへ出す (§6)。
+    pub fn shape_label(&self) -> Option<String> {
+        let draft = self.shape_draft?;
+        let offset = self.cursor - draft.anchor;
+        Some(match draft.kind {
+            ShapeKind::Rect => format!(
+                "RECT {}x{}",
+                offset.x.abs().round() as i64,
+                offset.y.abs().round() as i64
+            ),
+            ShapeKind::Ellipse => format!(
+                "ELLIPSE r{}x{}",
+                offset.x.abs().round() as i64,
+                offset.y.abs().round() as i64
+            ),
+        })
+    }
+
     /// `m` `s` `r` `S` `R` — 暗黙の対象 (選択集合、空ならカーソル直下) を掴んで変形を始める。
     ///
     /// オペレータと違って目的語を待たないので、`s10+` のように押した直後から
@@ -721,7 +819,7 @@ impl Editor {
         if self.visual.is_some() {
             self.leave_visual();
         }
-        self.selection.clear();
+        self.consume_selection();
         let originals: Vec<Object> = targets
             .iter()
             .filter_map(|&z| self.document.object_at_z(z).cloned())
@@ -1063,6 +1161,35 @@ impl Editor {
         self.draw = Some(DrawState { path });
     }
 
+    /// `R` `C` — 図形の作図を始める (§4.2)。
+    ///
+    /// 描きかけのパスはここで確定させる。図形の大きさを指定するあいだカーソルが
+    /// 大きく動くので、パスのラバーバンドが一緒に伸びると何を描いているのか
+    /// 読めなくなる。線を1本も打っていなければ何も確定されない。
+    fn start_shape(&mut self, kind: ShapeKind) {
+        self.commit_path();
+        self.shape_draft = Some(ShapeDraft {
+            kind,
+            anchor: self.cursor,
+        });
+    }
+
+    /// 作図中の図形をオブジェクトにする。大きさが 0 なら何も作らない。
+    fn commit_shape(&mut self) {
+        let Some(draft) = self.shape_draft.take() else {
+            return;
+        };
+        let Some(shape) = draft.to_shape(self.cursor) else {
+            return;
+        };
+        let object = self.document.new_object(shape, self.default_style);
+        let placement = self.document.append_placement(object);
+        self.history.push(
+            EditCommand::new(CommandKind::Insert(vec![placement])),
+            &mut self.document,
+        );
+    }
+
     /// `Space` — カーソル位置に頂点を打ち、直前の頂点と直線で結ぶ。
     fn place_vertex(&mut self) {
         let Some(draw) = self.draw.as_mut() else {
@@ -1082,6 +1209,12 @@ impl Editor {
     /// ラバーバンドが1つ前の頂点から張り直されるだけなので、打ち損じた頂点を
     /// 消してもカーソル位置 (次に打ちたい場所) は失われない。
     fn undo_vertex(&mut self) {
+        // 図形の作図中なら、その図形を捨てて頂点方式へ戻る。ドローモードから
+        // 出ずにやり直せる逃げ道。
+        if self.shape_draft.take().is_some() {
+            self.start_path();
+            return;
+        }
         if let Some(draw) = self.draw.as_mut() {
             draw.path.pop();
         }
@@ -1103,7 +1236,7 @@ impl Editor {
         {
             let object = self
                 .document
-                .new_object(Shape::Path(draw.path), Style::default());
+                .new_object(Shape::Path(draw.path), self.default_style);
             let placement = self.document.append_placement(object);
             self.history.push(
                 EditCommand::new(CommandKind::Insert(vec![placement])),
@@ -1113,16 +1246,24 @@ impl Editor {
     }
 
     /// `ESC` — パスを確定してノーマルモードへ戻る。
+    ///
+    /// 図形の作図中は、未確定区間を破棄するのと同じ扱いでその図形を捨てる。
     fn finish_path(&mut self) {
+        self.shape_draft = None;
         self.commit_path();
         self.mode = Mode::Normal;
     }
 
-    /// `Enter` — パスを確定し、ドローモードに留まってカーソル位置から次のパスを始める。
+    /// `Enter` — 描いているものを確定し、ドローモードに留まってカーソル位置から
+    /// 次のパスを始める。
     ///
     /// まだ線を打っていない場合は何も確定されず、始点を置き直すだけになる。
     fn finish_and_continue(&mut self) {
-        self.commit_path();
+        if self.shape_draft.is_some() {
+            self.commit_shape();
+        } else {
+            self.commit_path();
+        }
         self.start_path();
     }
 
@@ -1152,8 +1293,7 @@ impl Editor {
 
     /// コマンドラインの内容を実行する。
     ///
-    /// M2 で実装するのはファイルの書き出しと終了だけ。`:e` は M6、
-    /// `:set` `:resize` と数値指定変形は M4。
+    /// 対応するコマンドは §4.4 の表のとおり。
     fn execute(&mut self, line: &str) {
         let line = line.trim();
         let (name, argument) = match line.split_once(char::is_whitespace) {
@@ -1172,7 +1312,13 @@ impl Editor {
                     self.quit = true;
                 }
             }
+            "e" => self.edit_file(argument, false),
+            "e!" => self.edit_file(argument, true),
+            "enew" => self.new_document(false),
+            "enew!" => self.new_document(true),
             "set" => self.set_option(argument),
+            "fill" => self.set_fill(argument),
+            "stroke" => self.set_stroke(argument),
             "resize" => self.resize_canvas(argument),
             "move" => self.command_transform(TransformVerb::Move, argument),
             "scale" => self.command_transform(TransformVerb::ScaleAtCenter, argument),
@@ -1242,6 +1388,139 @@ impl Editor {
             },
             other => self.report_error(format!("unknown option: {other}")),
         }
+    }
+
+    /// `:e file.svg` — SVG を読み込む (§4.4)。
+    ///
+    /// 読み込みは元のドキュメントを丸ごと置き換えるので、履歴も畳んで作り直す。
+    /// 未保存の変更があるときは `:e!` でないと通さない (`:q` と同じ扱い)。
+    fn edit_file(&mut self, argument: Option<&str>, force: bool) {
+        let Some(path) = argument.filter(|a| !a.is_empty()).map(PathBuf::from) else {
+            self.report_error("usage: :e <file.svg>");
+            return;
+        };
+        if !force && self.document.is_modified() {
+            self.report_error("unsaved changes: use :e! to discard");
+            return;
+        }
+        match svg::read_file(&path) {
+            Ok(document) => {
+                let count = document.object_count();
+                self.reset_document(document);
+                self.document.file = Some(path.clone());
+                self.report_info(format!("read {}: {count} object(s)", path.display()));
+            }
+            Err(error) => self.report_error(format!("read failed: {error}")),
+        }
+    }
+
+    /// `:enew` — 白紙から始める (§4.4)。
+    fn new_document(&mut self, force: bool) {
+        if !force && self.document.is_modified() {
+            self.report_error("unsaved changes: use :enew! to discard");
+            return;
+        }
+        self.reset_document(Document::default());
+    }
+
+    /// ドキュメントを差し替え、それに紐づく状態を初期化する。
+    ///
+    /// 履歴・選択・レジスタは古いドキュメントのオブジェクトを指しているので、
+    /// 持ち越すと存在しない ID を触ることになる。
+    fn reset_document(&mut self, document: Document) {
+        self.document = document;
+        self.history = History::default();
+        self.selection.clear();
+        self.last_selection.clear();
+        self.register = None;
+        self.last_edit = None;
+        self.visual = None;
+        self.transform = None;
+        self.draw = None;
+        self.hint = None;
+        self.mode = Mode::Normal;
+        self.cursor = self.clamp_to_grid(Point::new(
+            self.document.canvas.width / 2.0,
+            self.document.canvas.height / 2.0,
+        ));
+        self.document.mark_saved();
+    }
+
+    /// `:fill #RRGGBB` / `:fill none` — 塗り (§4.4)。
+    fn set_fill(&mut self, argument: Option<&str>) {
+        let Some(argument) = argument.map(str::trim).filter(|a| !a.is_empty()) else {
+            self.report_error("usage: :fill #RRGGBB | :fill none");
+            return;
+        };
+        let fill = if argument == "none" {
+            None
+        } else {
+            match parse_color(argument) {
+                Some(color) => Some(color),
+                None => {
+                    self.report_error(format!("bad color: {argument}"));
+                    return;
+                }
+            }
+        };
+        self.restyle(|style| style.fill = fill);
+    }
+
+    /// `:stroke #RRGGBB [width]` — 線 (§4.4)。
+    fn set_stroke(&mut self, argument: Option<&str>) {
+        let Some(argument) = argument.map(str::trim).filter(|a| !a.is_empty()) else {
+            self.report_error("usage: :stroke #RRGGBB [width]");
+            return;
+        };
+        let mut parts = argument.split_whitespace();
+        let Some(color) = parts.next().and_then(parse_color) else {
+            self.report_error(format!("bad color: {argument}"));
+            return;
+        };
+        let width = match parts.next() {
+            Some(text) => match text.parse::<f64>() {
+                Ok(width) if width > 0.0 => Some(width),
+                _ => {
+                    self.report_error(format!("bad width: {text}"));
+                    return;
+                }
+            },
+            None => None,
+        };
+        self.restyle(|style| {
+            style.stroke = color;
+            if let Some(width) = width {
+                style.stroke_width = width;
+            }
+        });
+    }
+
+    /// スタイルの変更を、選択集合(空ならカーソル直下)へ適用する。
+    ///
+    /// 対象が無ければ、以後に描くものの既定を変える (§4.4)。
+    fn restyle(&mut self, change: impl Fn(&mut Style)) {
+        let targets = self.resolve_target(Target::Selection);
+        if targets.is_empty() {
+            change(&mut self.default_style);
+            self.report_info("default style updated");
+            return;
+        }
+        // 対象ごとに元のスタイルを控える。1つ目を土台に変更後の値を作る。
+        let before: Vec<(ObjectId, Style)> = targets
+            .iter()
+            .filter_map(|&z| self.document.object_at_z(z))
+            .map(|object| (object.id, object.style))
+            .collect();
+        let Some(&(_, first)) = before.first() else {
+            return;
+        };
+        let mut after = first;
+        change(&mut after);
+        self.consume_selection();
+        self.history.push(
+            EditCommand::new(CommandKind::Restyle { before, after }),
+            &mut self.document,
+        );
     }
 
     /// `:resize WxH` — キャンバスサイズ (§4.4)。ドキュメントの編集なので履歴に積む。
@@ -1391,6 +1670,16 @@ fn accepted_during_transform(command: Command) -> bool {
         ),
         Command::Apply { .. } => false,
     }
+}
+
+/// `#RRGGBB` を読む (§4.4)。
+fn parse_color(text: &str) -> Option<Color> {
+    let hex = text.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some(Color::from_rgb8(byte(0)?, byte(2)?, byte(4)?))
 }
 
 /// `:move X Y` の引数を読む。空白かカンマで区切る。
@@ -1545,8 +1834,84 @@ mod tests {
 
     /// 確定済みオブジェクトのパス要素を取り出す。
     fn object_path(editor: &Editor, index: usize) -> Vec<PathEl> {
-        let Shape::Path(path) = &editor.document.layers()[0].objects[index].shape;
-        path.elements().to_vec()
+        editor.document.layers()[0].objects[index]
+            .shape
+            .to_path()
+            .elements()
+            .to_vec()
+    }
+
+    // --- 図形挿入 (§4.2 の `R` `C`) ---
+
+    #[test]
+    fn rで矩形を描くと矩形のまま入る() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iR3l2j<CR>");
+        assert_eq!(
+            editor.document.layers()[0].objects[0].shape,
+            Shape::Rect(Rect::new(80.0, 80.0, 104.0, 96.0))
+        );
+        // 確定後もドローモードに留まる
+        assert_eq!(editor.mode, Mode::Draw);
+    }
+
+    #[test]
+    fn cで描く楕円はカーソルまでの差が半径になる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iC2l1j<CR>");
+        assert_eq!(
+            editor.document.layers()[0].objects[0].shape,
+            Shape::Ellipse(Ellipse::new(
+                Point::new(80.0, 80.0),
+                Vec2::new(16.0, 8.0),
+                0.0
+            ))
+        );
+    }
+
+    #[test]
+    fn 潰れた図形は作られない() {
+        let mut editor = editor_at(80.0, 80.0);
+        // 縦に動いていないので高さ 0。
+        feed(&mut editor, "iR3l<CR>");
+        assert_eq!(editor.document.object_count(), 0);
+    }
+
+    #[test]
+    fn 図形の作図中のescは図形を捨てる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iR3l2j<Esc>");
+        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn 図形の作図中のbsは頂点方式へ戻る() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iR3l2j<BS>");
+        assert!(editor.drawing_shape().is_none());
+        assert_eq!(
+            path_of(&editor),
+            vec![PathEl::MoveTo(Point::new(104.0, 96.0))]
+        );
+    }
+
+    #[test]
+    fn 図形挿入は描きかけのパスを先に確定する() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i3l<Space>R2l2j<CR>");
+        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(
+            object_path(&editor, 0),
+            vec![
+                PathEl::MoveTo(Point::new(80.0, 80.0)),
+                PathEl::LineTo(Point::new(104.0, 80.0)),
+            ]
+        );
+        assert_eq!(
+            editor.document.layers()[0].objects[1].shape,
+            Shape::Rect(Rect::new(104.0, 80.0, 120.0, 96.0))
+        );
     }
 
     #[test]
@@ -2155,7 +2520,7 @@ mod tests {
         feed(&mut editor, "v8j");
         assert_eq!(editor.selection().len(), 2);
 
-        // 変形を確定したあとも選択は残らない (復元は `gv` / M6)
+        // 変形を確定したあとも選択は残らない (復元は `gv`)
         feed(&mut editor, "m4l<CR>");
         assert!(editor.selection().is_empty());
         assert_eq!(anchors(&editor).len(), 2, "対象は2本とも動いている");
@@ -2556,6 +2921,136 @@ mod tests {
         feed(&mut editor, "f");
         assert!(editor.hints().is_none());
         assert_eq!(editor.mode, Mode::Draw, "ドローモードのまま");
+    }
+
+    // --- 選択の復元 (§4.3 の `gv`) ---
+
+    #[test]
+    fn gvで直前の選択を戻す() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v8j");
+        assert_eq!(editor.selection().len(), 2);
+
+        // ESC で捨てた選択も戻せる
+        feed(&mut editor, "<Esc>");
+        assert!(editor.selection().is_empty());
+        feed(&mut editor, "gv");
+        assert_eq!(editor.selection().len(), 2);
+        assert_eq!(editor.mode, Mode::Visual);
+    }
+
+    #[test]
+    fn オペレータで消費した選択もgvで戻せる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "v8j");
+        feed(&mut editor, "m4l<CR>");
+        assert!(editor.selection().is_empty());
+
+        feed(&mut editor, "gv");
+        assert_eq!(editor.selection().len(), 2, "同じ2つが選び直される");
+    }
+
+    #[test]
+    fn 消えたオブジェクトはgvで戻らない() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "v8jd");
+        assert_eq!(editor.document.object_count(), 0);
+        feed(&mut editor, "gv");
+        assert!(editor.selection().is_empty());
+        assert!(editor.message().is_some_and(|m| m.is_error));
+    }
+
+    #[test]
+    fn 選択したことがなければgvはエラー() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "gv");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(editor.mode, Mode::Normal);
+    }
+
+    // --- スタイル指定 (§4.4) ---
+
+    #[test]
+    fn 対象がなければ既定のスタイルが変わる() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, ":stroke #ff0000 4<CR>");
+        assert_eq!(editor.default_style.stroke, Color::from_rgb8(255, 0, 0));
+        assert_eq!(editor.default_style.stroke_width, 4.0);
+
+        // 以後に描くものへ効く
+        feed(&mut editor, "il<Space><Esc>");
+        let style = editor.document.object_at_z(0).unwrap().style;
+        assert_eq!(style.stroke, Color::from_rgb8(255, 0, 0));
+        assert_eq!(style.stroke_width, 4.0);
+    }
+
+    #[test]
+    fn 選択したオブジェクトのスタイルを変える() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, ":fill #00ff00<CR>");
+        let style = editor.document.object_at_z(0).unwrap().style;
+        assert_eq!(style.fill, Some(Color::from_rgb8(0, 255, 0)));
+        // 既定は変わらない
+        assert_eq!(editor.default_style.fill, None);
+    }
+
+    #[test]
+    fn スタイル変更はundoで戻る() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        let before = editor.document.object_at_z(0).unwrap().style;
+
+        feed(&mut editor, ":stroke #123456<CR>");
+        assert_ne!(editor.document.object_at_z(0).unwrap().style, before);
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.object_at_z(0).unwrap().style, before);
+    }
+
+    #[test]
+    fn 塗りなしを指定できる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, ":fill #00ff00<CR>");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, ":fill none<CR>");
+        assert_eq!(editor.document.object_at_z(0).unwrap().style.fill, None);
+    }
+
+    #[test]
+    fn 不正な色はエラーになる() {
+        let mut editor = editor_at(96.0, 96.0);
+        for bad in [":fill #xyz<CR>", ":stroke red<CR>", ":stroke #12345<CR>"] {
+            feed(&mut editor, bad);
+            assert!(editor.message().is_some_and(|m| m.is_error), "{bad}");
+        }
+    }
+
+    #[test]
+    fn 色の指定を読める() {
+        assert_eq!(parse_color("#000000"), Some(Color::BLACK));
+        assert_eq!(
+            parse_color("#12abFF"),
+            Some(Color::from_rgb8(0x12, 0xab, 0xff))
+        );
+        assert_eq!(parse_color("123456"), None, "# が要る");
+        assert_eq!(parse_color("#1234567"), None, "桁が多い");
     }
 
     // --- 相対目盛り (§6) ---

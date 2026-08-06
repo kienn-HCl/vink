@@ -1,7 +1,8 @@
 //! 画面表示 (仕様書 §6)。
 //!
-//! エディタの状態から vello の [`Scene`] を組み立てる。M1 の描画対象は
-//! グリッド付きキャンバス・カーソル・ステータスラインの3つ。
+//! エディタの状態から vello の [`Scene`] を組み立てる。描画対象は
+//! グリッド付きキャンバス、オブジェクト、カーソル、相対目盛り、ヒントラベル、
+//! ステータスライン。
 
 pub mod text;
 
@@ -297,20 +298,37 @@ impl Painter {
         let transform = viewport.affine();
         for layer in editor.document.layers() {
             for object in &layer.objects {
-                let Shape::Path(path) = &object.shape;
-                self.stroke_shape(scene, transform, path, &object.style);
+                // 矩形と楕円はパスへ均さずそのまま渡す。vello が直接扱える。
+                match &object.shape {
+                    Shape::Path(path) => self.stroke_shape(scene, transform, path, &object.style),
+                    Shape::Rect(rect) => self.stroke_shape(scene, transform, rect, &object.style),
+                    Shape::Ellipse(ellipse) => {
+                        self.stroke_shape(scene, transform, ellipse, &object.style);
+                    }
+                }
             }
         }
+        // 作図中は、確定したときと同じスタイルで見せる。
         if let Some(path) = editor.drawing_path() {
-            self.stroke_shape(scene, transform, path, &Style::default());
+            self.stroke_shape(scene, transform, path, &editor.default_style);
         }
         if let Some(line) = editor.preview_line() {
             scene.stroke(
-                &Stroke::new(Style::default().stroke_width),
+                &Stroke::new(editor.default_style.stroke_width),
                 transform,
                 self.theme.draw_preview,
                 None,
                 &line,
+            );
+        }
+        // 作図中の矩形・楕円。ラバーバンドと同じく未確定なので薄い色で描く。
+        if let Some(shape) = editor.drawing_shape() {
+            scene.stroke(
+                &Stroke::new(editor.default_style.stroke_width),
+                transform,
+                self.theme.draw_preview,
+                None,
+                &shape.to_path(),
             );
         }
         self.draw_selection(scene, editor, viewport);
@@ -350,16 +368,22 @@ impl Painter {
         }
     }
 
-    fn stroke_shape(&self, scene: &mut Scene, transform: Affine, path: &BezPath, style: &Style) {
+    fn stroke_shape(
+        &self,
+        scene: &mut Scene,
+        transform: Affine,
+        shape: &impl vello::kurbo::Shape,
+        style: &Style,
+    ) {
         if let Some(fill) = style.fill {
-            scene.fill(Fill::NonZero, transform, fill, None, path);
+            scene.fill(Fill::NonZero, transform, fill, None, shape);
         }
         scene.stroke(
             &Stroke::new(style.stroke_width),
             transform,
             style.stroke,
             None,
-            path,
+            shape,
         );
     }
 
@@ -427,8 +451,8 @@ impl Painter {
 
     /// 最下部のステータスライン (§6)。
     ///
-    /// 出しているのはモード・ペンの上げ下げ・カーソル座標・入力中のキーシーケンス、
-    /// そして直前のコマンドの結果。選択数とマクロ録画表示は M4/M5 で足す。
+    /// 出しているのはモード (と変形・作図中の量)、カーソル座標、選択数、
+    /// 入力中のキーシーケンス、マクロ録画の状態、そして直前のコマンドの結果。
     ///
     /// コマンドラインモードの間は、入力中の行だけを出す (vim と同じ)。
     fn draw_status_line(
@@ -469,6 +493,10 @@ impl Painter {
         put(editor.mode.label(), self.theme.status_mode);
         // 変形中は、いまの量をモードの隣に出す。
         if let Some(label) = editor.transform_label() {
+            put(&format!(" {label}"), self.theme.status_mode);
+        }
+        // 図形の作図中は、種類と今の大きさを同じ位置に出す。
+        if let Some(label) = editor.shape_label() {
             put(&format!(" {label}"), self.theme.status_mode);
         }
 
