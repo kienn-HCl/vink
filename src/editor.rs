@@ -1843,6 +1843,64 @@ mod tests {
 
     // --- 図形挿入 (§4.2 の `R` `C`) ---
 
+    /// レイヤーを差し替えて図形を並べる。z順は引数の順。
+    fn editor_with_shapes(shapes: Vec<Shape>) -> Editor {
+        let mut editor = Editor::default();
+        let mut layer = crate::document::Layer::new("layer0");
+        for shape in shapes {
+            let object = editor.document.new_object(shape, Style::default());
+            layer.objects.push(object);
+        }
+        editor.document.replace_layers(vec![layer]);
+        editor
+    }
+
+    #[test]
+    fn wで飛んだ図形の上でそのまま編集できる() {
+        // 代表点が輪郭から離れていると、着地した先で `x` が空振りする。
+        // 楕円の中心を代表点にしていた頃に実際に起きた (§9)。
+        let shapes = vec![
+            Shape::Rect(Rect::new(400.0, 304.0, 464.0, 344.0)),
+            Shape::Ellipse(Ellipse::new(
+                Point::new(544.0, 344.0),
+                Vec2::new(48.0, 32.0),
+                0.0,
+            )),
+        ];
+        for index in 0..shapes.len() {
+            let mut editor = editor_with_shapes(shapes.clone());
+            editor.cursor = Point::new(8.0, 8.0);
+            feed(&mut editor, &"w".repeat(index + 1));
+            feed(&mut editor, "x");
+            assert_eq!(
+                editor.document.object_count(),
+                shapes.len() - 1,
+                "{}番目の図形へ w で飛んだ先で x が効かない",
+                index
+            );
+        }
+    }
+
+    #[test]
+    fn 図形の代表点は輪郭の上にある() {
+        for shape in [
+            Shape::Rect(Rect::new(400.0, 304.0, 464.0, 344.0)),
+            Shape::Ellipse(Ellipse::new(
+                Point::new(544.0, 344.0),
+                Vec2::new(48.0, 32.0),
+                0.0,
+            )),
+        ] {
+            let editor = editor_with_shapes(vec![shape]);
+            let object = editor.document.object_at_z(0).unwrap();
+            assert!(
+                object.distance_to(object.anchor()) <= HIT_RADIUS,
+                "代表点 {:?} が輪郭から離れている",
+                object.anchor()
+            );
+        }
+    }
+
     #[test]
     fn rで矩形を描くと矩形のまま入る() {
         let mut editor = editor_at(80.0, 80.0);

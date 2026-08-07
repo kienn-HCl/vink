@@ -41,10 +41,10 @@ pub fn to_svg(document: &Document) -> String {
                 Shape::Rect(rect) => writeln!(
                     out,
                     "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" {style}/>",
-                    rect.x0,
-                    rect.y0,
-                    rect.width(),
-                    rect.height()
+                    number(rect.x0),
+                    number(rect.y0),
+                    number(rect.width()),
+                    number(rect.height())
                 ),
                 Shape::Ellipse(ellipse) => {
                     let center = ellipse.center();
@@ -56,15 +56,18 @@ pub fn to_svg(document: &Document) -> String {
                         // 軸平行しか表せないため。
                         format!(
                             " transform=\"rotate({} {} {})\"",
-                            rotation.to_degrees(),
-                            center.x,
-                            center.y
+                            number(rotation.to_degrees()),
+                            number(center.x),
+                            number(center.y)
                         )
                     };
                     writeln!(
                         out,
                         "    <ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"{transform} {style}/>",
-                        center.x, center.y, radii.x, radii.y
+                        number(center.x),
+                        number(center.y),
+                        number(radii.x),
+                        number(radii.y)
                     )
                 }
             };
@@ -157,7 +160,7 @@ fn append_shape(node: roxmltree::Node, document: &mut Document, layer: &mut Laye
 
 /// 要素から図形を読む。
 fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
-    let number = |name: &str| {
+    let attr = |name: &str| {
         node.attribute(name)
             .and_then(|v| v.trim().parse::<f64>().ok())
     };
@@ -168,13 +171,13 @@ fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
             BezPath::from_svg(data).ok().map(Shape::Path)
         }
         "rect" => {
-            let (width, height) = (number("width")?, number("height")?);
-            let (x, y) = (number("x").unwrap_or(0.0), number("y").unwrap_or(0.0));
+            let (width, height) = (attr("width")?, attr("height")?);
+            let (x, y) = (attr("x").unwrap_or(0.0), attr("y").unwrap_or(0.0));
             Some(Shape::Rect(Rect::new(x, y, x + width, y + height)))
         }
         "ellipse" => {
-            let center = Point::new(number("cx").unwrap_or(0.0), number("cy").unwrap_or(0.0));
-            let radii = Vec2::new(number("rx")?, number("ry")?);
+            let center = Point::new(attr("cx").unwrap_or(0.0), attr("cy").unwrap_or(0.0));
+            let radii = Vec2::new(attr("rx")?, attr("ry")?);
             Some(Shape::Ellipse(Ellipse::new(
                 center,
                 radii,
@@ -182,14 +185,14 @@ fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
             )))
         }
         "circle" => {
-            let center = Point::new(number("cx").unwrap_or(0.0), number("cy").unwrap_or(0.0));
-            let r = number("r")?;
+            let center = Point::new(attr("cx").unwrap_or(0.0), attr("cy").unwrap_or(0.0));
+            let r = attr("r")?;
             Some(Shape::Ellipse(Ellipse::new(center, Vec2::new(r, r), 0.0)))
         }
         "line" => {
             let mut path = BezPath::new();
-            path.move_to(Point::new(number("x1")?, number("y1")?));
-            path.line_to(Point::new(number("x2")?, number("y2")?));
+            path.move_to(Point::new(attr("x1")?, attr("y1")?));
+            path.line_to(Point::new(attr("x2")?, attr("y2")?));
             Some(Shape::Path(path))
         }
         "polyline" | "polygon" => {
@@ -324,6 +327,23 @@ fn hex(color: Color) -> String {
 }
 
 /// 属性値に入ると困る文字を実体参照に置き換える。
+/// 属性に出す数値。
+///
+/// 回転や拡大の結果をそのまま出すと `30.000000000000004` のような浮動小数の誤差が
+/// 見えてしまう。小数6桁で丸めて末尾の 0 を落とす。グリッドは整数座標なので、
+/// この精度で情報は落ちない。
+fn number(value: f64) -> String {
+    let text = format!("{value:.6}");
+    match text.split_once('.') {
+        Some(_) => {
+            let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+            // `-0` は `0` と同じ位置なので、符号だけ残るのを避ける。
+            if trimmed == "-0" { "0" } else { trimmed }.to_owned()
+        }
+        None => text,
+    }
+}
+
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -343,6 +363,16 @@ fn escape(s: &str) -> String {
 mod tests {
     use super::*;
     use vello::kurbo::{BezPath, Point};
+
+    #[test]
+    fn 数値は浮動小数の誤差を落として出す() {
+        assert_eq!(number(30.000_000_000_000_004), "30");
+        assert_eq!(number(63.999_999_999_999_99), "64");
+        assert_eq!(number(400.0), "400");
+        assert_eq!(number(12.5), "12.5");
+        assert_eq!(number(-0.000_000_1), "0");
+        assert_eq!(number(-8.25), "-8.25");
+    }
 
     fn document_with_line() -> Document {
         let mut document = Document::default();

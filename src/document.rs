@@ -120,22 +120,21 @@ impl Object {
 
     /// モーションの飛び先であり、ペーストの持ち手にもなる代表点 (§4.1)。
     ///
-    /// パスの始点(最初の頂点)を採る。バウンディングボックス中心だと、凹んだ形では
-    /// 図形から離れた位置に落ちてしまい、`w` で飛んだ先で `dd` が空振りする。
-    /// 始点なら必ず図形の上にある。
+    /// 輪郭パスの始点を採る。中心だと図形から離れた位置に落ちてしまい、`w` で飛んだ先で
+    /// `dd` や変形が「カーソル直下に何もない」で空振りする。輪郭の始点なら必ず図形の
+    /// 上にある。矩形では `R` を押した角と一致し、楕円は右端 (中心 + 横半径) になる。
     pub fn anchor(&self) -> Point {
-        match &self.shape {
-            Shape::Path(path) => match path.elements().first() {
-                Some(PathEl::MoveTo(point)) => *point,
-                // パスが空、または MoveTo で始まっていない場合の保険。
-                _ => {
-                    let b = self.bounding_box();
-                    Point::new(b.x0, b.y0)
-                }
-            },
-            // 図形の代表点は作成時の起点。矩形は角、楕円は中心 (§9)。
-            Shape::Rect(rect) => rect.origin(),
-            Shape::Ellipse(ellipse) => ellipse.center(),
+        let start = match &self.shape {
+            Shape::Path(path) => path.elements().first().copied(),
+            shape => shape.to_path().elements().first().copied(),
+        };
+        match start {
+            Some(PathEl::MoveTo(point)) => point,
+            // パスが空、または MoveTo で始まっていない場合の保険。
+            _ => {
+                let b = self.bounding_box();
+                Point::new(b.x0, b.y0)
+            }
         }
     }
 
