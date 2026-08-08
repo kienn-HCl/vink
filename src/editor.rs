@@ -1792,9 +1792,9 @@ fn parse_pair(text: &str) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vello::kurbo::PathEl;
     use crate::document::DEFAULT_CANVAS;
     use crate::input::key::Key;
+    use vello::kurbo::PathEl;
     use vello::kurbo::Size;
 
     fn editor_at(x: f64, y: f64) -> Editor {
