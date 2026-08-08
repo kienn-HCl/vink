@@ -705,7 +705,7 @@ impl Editor {
                     let Some(object) = self.document.object_at_z(z) else {
                         break;
                     };
-                    points.push(self.clamp_to_grid(object.anchor()));
+                    points.push(self.clamp_to_canvas(object.anchor()));
                     at = Some(z);
                 }
                 points
@@ -1122,7 +1122,7 @@ impl Editor {
             return;
         }
         if let Some(anchor) = self.document.object_by_id(id).map(Object::anchor) {
-            self.cursor = self.clamp_to_grid(anchor);
+            self.cursor = self.clamp_to_canvas(anchor);
         }
     }
 
@@ -1722,7 +1722,7 @@ impl Editor {
         }
     }
 
-    /// キャンバス内に収めたうえでグリッド交点に載せる。
+    /// キャンバス内に収めたうえでグリッド交点に載せる。位置モーションの着地に使う。
     ///
     /// キャンバス幅がグリッド幅の倍数でない場合、端に寄せると交点から外れてしまうので、
     /// 端を越えない最大の交点まで戻す。
@@ -1735,6 +1735,17 @@ impl Editor {
             axis(p.x, self.document.canvas.width),
             axis(p.y, self.document.canvas.height),
         )
+    }
+
+    /// キャンバス内に収めるだけ。オブジェクトへの跳躍の着地に使う (§4.1)。
+    ///
+    /// 代表点をグリッドへ丸めると、狙ったオブジェクトの上から外れる。普通に描いた
+    /// 図形なら代表点はもともと交点に載っているので丸めても変わらず、変形で外れた
+    /// ときだけ害になる。丸めないことで、飛んだ先で編集が空振りせず、その端点から
+    /// 線を引き継げる。次に hjkl を押せば交点へ戻る。
+    fn clamp_to_canvas(&self, p: Point) -> Point {
+        let canvas = self.document.canvas;
+        Point::new(p.x.clamp(0.0, canvas.width), p.y.clamp(0.0, canvas.height))
     }
 }
 
@@ -3790,5 +3801,78 @@ mod command_line_tests {
         let mut editor = Editor::default();
         feed(&mut editor, ":res<Tab> 400x300<CR>");
         assert_eq!(editor.document.canvas, Size::new(400.0, 300.0));
+    }
+}
+
+#[cfg(test)]
+mod jump_landing_tests {
+    use super::tests::feed;
+    use super::*;
+
+    /// 変形で代表点を格子から外した図形を1つ置く。
+    fn editor_with_offgrid_object() -> Editor {
+        let mut editor = Editor::default();
+        let mut path = BezPath::new();
+        path.move_to(Point::new(96.0, 96.0));
+        path.line_to(Point::new(160.0, 96.0));
+        let object = editor
+            .document
+            .new_object(Shape::Path(path), Style::default());
+        let mut layer = crate::document::Layer::new("layer0");
+        layer.objects.push(object);
+        editor.document.replace_layers(vec![layer]);
+        // 中心まわりに回すと、始点が交点から外れる。
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "R30l<Esc>");
+        editor.cursor = Point::new(8.0, 8.0);
+        editor
+    }
+
+    #[test]
+    fn wは代表点そのものに着地する() {
+        let mut editor = editor_with_offgrid_object();
+        let anchor = editor.document.object_at_z(0).unwrap().anchor();
+        assert!(
+            (anchor.x % DEFAULT_GRID).abs() > 1e-6,
+            "前提: 代表点が格子から外れている ({anchor:?})"
+        );
+        feed(&mut editor, "w");
+        assert!(
+            (editor.cursor() - anchor).hypot() < 1e-9,
+            "着地 {:?} が代表点 {anchor:?} と一致しない",
+            editor.cursor()
+        );
+    }
+
+    #[test]
+    fn 着地した先で編集が空振りしない() {
+        let mut editor = editor_with_offgrid_object();
+        feed(&mut editor, "wx");
+        assert_eq!(editor.document.object_count(), 0, "x が効く");
+    }
+
+    #[test]
+    fn 次のhjklで格子へ戻る() {
+        let mut editor = editor_with_offgrid_object();
+        feed(&mut editor, "wl");
+        let c = editor.cursor();
+        assert!(
+            (c.x % DEFAULT_GRID).abs() < 1e-9 && (c.y % DEFAULT_GRID).abs() < 1e-9,
+            "hjkl のあとは交点に載る ({c:?})"
+        );
+    }
+
+    #[test]
+    fn 位置モーションは格子の交点に載る() {
+        let mut editor = Editor::default();
+        editor.cursor = Point::new(8.0, 8.0);
+        for keys in ["3l", "2j", "gg", "G", "0", "$"] {
+            feed(&mut editor, keys);
+            let c = editor.cursor();
+            assert!(
+                (c.x % DEFAULT_GRID).abs() < 1e-9 && (c.y % DEFAULT_GRID).abs() < 1e-9,
+                "{keys} のあとが交点でない ({c:?})"
+            );
+        }
     }
 }
