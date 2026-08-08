@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use vello::kurbo::{Affine, BezPath, Ellipse, Line, PathEl, Point, Rect, Size, Vec2};
+use vello::kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
 use vello::peniko::Color;
 
 use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
@@ -14,7 +14,7 @@ use crate::hint::{self, Hint, HintOutcome, HintState};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
 use crate::input::{
-    Command, Display, Motion, Operator, Outcome, Parser, PasteHandle, ShapeKind, SimpleAction,
+    Command, Display, DrawKind, Motion, Operator, Outcome, Parser, PasteHandle, SimpleAction,
     Target, TransformVerb,
 };
 use crate::mode::Mode;
@@ -170,38 +170,85 @@ impl PendingTransform {
 /// ドローモード中だけ存在する状態 (§4.2、頂点方式)。
 ///
 /// hjkl は移動だけで線を確定せず、`Space` を押した位置が頂点になる。
-/// 繋がった1本のパスが1オブジェクトなので、パスのサブパスは常に1つ
-/// (先頭の `MoveTo` 1つと、それに続く `LineTo` の列)。
+/// ドローモードの作図状態 (§4.2)。
+///
+/// 確定した点の列と、各点をどう確定したかだけを持つ。図形もプレビューもここから
+/// 導出するので、取り消しは末尾を落とすだけで済む。
 #[derive(Debug, Clone)]
 struct DrawState {
-    /// 確定済みの頂点列。確定するまでドキュメントには入らない。
-    /// 始点を `Backspace` で消した直後だけ空になる。
-    path: BezPath,
+    /// 確定した点。先頭は `i` を押した位置、または `Enter` で区切った位置。
+    points: Vec<Point>,
+    /// `steps[i]` は `points[i]` から `points[i + 1]` を確定したときの種類。
+    /// 長さは常に `points.len() - 1`。
+    steps: Vec<DrawKind>,
+    /// 次に確定するものの種類。`P` `R` `E` で変える。明示的に変えるまで続く。
+    kind: DrawKind,
 }
 
-/// 図形挿入コマンドの作図中の状態 (§4.2 の `R` `C`)。
-#[derive(Debug, Clone, Copy)]
-struct ShapeDraft {
-    kind: ShapeKind,
-    /// `R` では対角の一方、`C` では中心。押した時点のカーソル位置。
-    anchor: Point,
+/// 2点を対角とする外接矩形から図形を作る。潰れているあいだは `None`。
+fn shape_between(kind: DrawKind, from: Point, to: Point) -> Option<Shape> {
+    let bounds = Rect::from_points(from, to);
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return None;
+    }
+    match kind {
+        // パスは1本の線分としては図形にせず、続きの点と繋げて1本のパスにする。
+        DrawKind::Path => None,
+        DrawKind::Rect => Some(Shape::rect(bounds)),
+        DrawKind::Ellipse => Some(Shape::Ellipse(Ellipse::new(
+            bounds.center(),
+            Vec2::new(bounds.width() / 2.0, bounds.height() / 2.0),
+            0.0,
+        ))),
+    }
 }
 
-impl ShapeDraft {
-    /// カーソル位置と合わせて図形を組み立てる。潰れているあいだは `None`。
-    fn to_shape(self, cursor: Point) -> Option<Shape> {
-        match self.kind {
-            ShapeKind::Rect => {
-                let rect = Rect::from_points(self.anchor, cursor);
-                (rect.width() > 0.0 && rect.height() > 0.0).then_some(Shape::rect(rect))
+impl DrawState {
+    fn new(start: Point) -> Self {
+        Self {
+            points: vec![start],
+            steps: Vec::new(),
+            kind: DrawKind::Path,
+        }
+    }
+
+    /// 直前に確定した点。ここからカーソルまでが次の候補になる。
+    fn last(&self) -> Option<Point> {
+        self.points.last().copied()
+    }
+
+    /// 確定済みのぶんから図形を組み立てる。
+    ///
+    /// 続いたパスの区間は1本にまとめ、矩形や楕円はそこで区切って別の図形にする。
+    fn shapes(&self) -> Vec<Shape> {
+        let mut shapes = Vec::new();
+        let mut polyline: Vec<Point> = self.points.first().copied().into_iter().collect();
+        let flush = |polyline: &mut Vec<Point>, shapes: &mut Vec<Shape>| {
+            if polyline.len() >= 2 {
+                let mut path = BezPath::new();
+                path.move_to(polyline[0]);
+                for point in &polyline[1..] {
+                    path.line_to(*point);
+                }
+                shapes.push(Shape::Path(path));
             }
-            ShapeKind::Ellipse => {
-                let offset = cursor - self.anchor;
-                let radii = Vec2::new(offset.x.abs(), offset.y.abs());
-                (radii.x > 0.0 && radii.y > 0.0)
-                    .then(|| Shape::Ellipse(Ellipse::new(self.anchor, radii, 0.0)))
+            polyline.clear();
+        };
+        for (i, kind) in self.steps.iter().enumerate() {
+            let (from, to) = (self.points[i], self.points[i + 1]);
+            match kind {
+                DrawKind::Path => polyline.push(to),
+                _ => {
+                    flush(&mut polyline, &mut shapes);
+                    if let Some(shape) = shape_between(*kind, from, to) {
+                        shapes.push(shape);
+                    }
+                    polyline.push(to);
+                }
             }
         }
+        flush(&mut polyline, &mut shapes);
+        shapes
     }
 }
 
@@ -249,9 +296,6 @@ pub struct Editor {
     pub relative_ruler: bool,
     register: Option<Register>,
     draw: Option<DrawState>,
-    /// 図形の大きさを指定している最中だけ存在する状態 (§4.2)。
-    /// これがあるあいだ `draw` は空で、頂点方式の作図とは排他になる。
-    shape_draft: Option<ShapeDraft>,
     /// コマンドラインモードで入力中の文字列 (`:` は含まない)。
     command_line: String,
     message: Option<Message>,
@@ -283,7 +327,6 @@ impl Default for Editor {
             relative_ruler: false,
             register: None,
             draw: None,
-            shape_draft: None,
             command_line: String::new(),
             message: None,
             quit: false,
@@ -308,22 +351,29 @@ impl Editor {
         &self.command_line
     }
 
-    /// 作図中のパス。確定前なので、描画はするがドキュメントには入っていない。
-    pub fn drawing_path(&self) -> Option<&BezPath> {
-        self.draw.as_ref().map(|d| &d.path)
+    /// 確定済みの図形。まだドキュメントには入っていないので、描画だけする。
+    pub fn drawing_shapes(&self) -> Vec<Shape> {
+        self.draw
+            .as_ref()
+            .map(DrawState::shapes)
+            .unwrap_or_default()
     }
 
-    /// 作図中の図形。大きさが 0 の間は形が定まらないので何も返さない。
-    pub fn drawing_shape(&self) -> Option<Shape> {
-        let draft = self.shape_draft?;
-        draft.to_shape(self.cursor)
-    }
-
-    /// ラバーバンド (最後の頂点からカーソルへの未確定の線)。ドローモード中のみ。
-    pub fn preview_line(&self) -> Option<Line> {
+    /// うっすら出す候補 (直前の確定点からカーソルまで)。ドローモード中のみ。
+    ///
+    /// パスなら線分、矩形と楕円なら対角で決まる図形。潰れているあいだは何も返さない。
+    pub fn drawing_preview(&self) -> Option<Shape> {
         let draw = self.draw.as_ref()?;
-        let last = current_point(&draw.path)?;
-        (last != self.cursor).then(|| Line::new(last, self.cursor))
+        let last = draw.last()?;
+        match draw.kind {
+            DrawKind::Path => (last != self.cursor).then(|| {
+                let mut path = BezPath::new();
+                path.move_to(last);
+                path.line_to(self.cursor);
+                Shape::Path(path)
+            }),
+            kind => shape_between(kind, last, self.cursor),
+        }
     }
 
     /// `:q` が実行されたか。
@@ -402,7 +452,7 @@ impl Editor {
             SimpleAction::UndoVertex => self.undo_vertex(),
             SimpleAction::FinishPath => self.finish_path(),
             SimpleAction::FinishAndContinue => self.finish_and_continue(),
-            SimpleAction::InsertShape(kind) => self.start_shape(kind),
+            SimpleAction::SetDrawKind(kind) => self.set_draw_kind(kind),
             SimpleAction::Undo => self.undo(),
             SimpleAction::Redo => self.redo(),
             // ドキュメントを変える単発の編集は `.` の対象になる (§4.1)。
@@ -819,22 +869,17 @@ impl Editor {
         self.transform.as_ref().map(PendingTransform::label)
     }
 
-    /// 図形の作図中に、何を描いているかと今の大きさをステータスラインへ出す (§6)。
-    pub fn shape_label(&self) -> Option<String> {
-        let draft = self.shape_draft?;
-        let offset = self.cursor - draft.anchor;
-        Some(match draft.kind {
-            ShapeKind::Rect => format!(
-                "RECT {}x{}",
-                offset.x.abs().round() as i64,
-                offset.y.abs().round() as i64
-            ),
-            ShapeKind::Ellipse => format!(
-                "ELLIPSE r{}x{}",
-                offset.x.abs().round() as i64,
-                offset.y.abs().round() as i64
-            ),
-        })
+    /// 作図中に、次に確定するものの種類と候補の大きさをステータスラインへ出す (§6)。
+    pub fn draw_label(&self) -> Option<String> {
+        let draw = self.draw.as_ref()?;
+        let last = draw.last()?;
+        let offset = self.cursor - last;
+        Some(format!(
+            "{} {}x{}",
+            draw.kind.label(),
+            offset.x.abs().round() as i64,
+            offset.y.abs().round() as i64
+        ))
     }
 
     /// `m` `s` `r` `S` `R` — 暗黙の対象 (選択集合、空ならカーソル直下) を掴んで変形を始める。
@@ -1181,125 +1226,104 @@ impl Editor {
         }
     }
 
-    // --- ドローモード (§4.2、頂点方式) ---
+    // --- ドローモード (§4.2) ---
 
-    /// `i` — カーソル位置を始点として新規パスを開始する。
+    /// `i` — カーソル位置を最初の確定点として描き始める。
     fn start_path(&mut self) {
         self.mode = Mode::Draw;
-        let mut path = BezPath::new();
-        path.move_to(self.cursor);
-        self.draw = Some(DrawState { path });
+        self.draw = Some(DrawState::new(self.cursor));
     }
 
-    /// `R` `C` — 図形の作図を始める (§4.2)。
+    /// `P` `R` `E` — 次に確定するものの種類を変える。点は置かない。
+    fn set_draw_kind(&mut self, kind: DrawKind) {
+        if let Some(draw) = self.draw.as_mut() {
+            draw.kind = kind;
+        }
+    }
+
+    /// `Space` — いまの候補を確定する。
     ///
-    /// 描きかけのパスはここで確定させる。図形の大きさを指定するあいだカーソルが
-    /// 大きく動くので、パスのラバーバンドが一緒に伸びると何を描いているのか
-    /// 読めなくなる。線を1本も打っていなければ何も確定されない。
-    fn start_shape(&mut self, kind: ShapeKind) {
-        self.commit_path();
-        self.shape_draft = Some(ShapeDraft {
-            kind,
-            anchor: self.cursor,
-        });
-    }
-
-    /// 作図中の図形をオブジェクトにする。大きさが 0 なら何も作らない。
-    fn commit_shape(&mut self) {
-        let Some(draft) = self.shape_draft.take() else {
-            return;
-        };
-        let Some(shape) = draft.to_shape(self.cursor) else {
-            return;
-        };
-        let object = self.document.new_object(shape, self.default_style);
-        let placement = self.document.append_placement(object);
-        self.history.push(
-            EditCommand::new(CommandKind::Insert(vec![placement])),
-            &mut self.document,
-        );
-    }
-
-    /// `Space` — カーソル位置に頂点を打ち、直前の頂点と直線で結ぶ。
+    /// パスなら線が伸び、矩形や楕円ならそこで区切られて次の始点になる。潰れた候補
+    /// (カーソルが直前の確定点と重なる、あるいは矩形の幅か高さが 0) は確定しない。
     fn place_vertex(&mut self) {
+        let cursor = self.cursor;
         let Some(draw) = self.draw.as_mut() else {
             return;
         };
-        match current_point(&draw.path) {
-            // 始点を消した後の打ち直し。ここが新しい始点になる。
-            None => draw.path.move_to(self.cursor),
-            Some(last) if last != self.cursor => draw.path.line_to(self.cursor),
-            // 直前の頂点と同じ位置。長さ0の線は作らない。
-            Some(_) => {}
-        }
-    }
-
-    /// `Backspace` — 直前の頂点を取り消す。カーソルは動かさない。
-    ///
-    /// ラバーバンドが1つ前の頂点から張り直されるだけなので、打ち損じた頂点を
-    /// 消してもカーソル位置 (次に打ちたい場所) は失われない。
-    fn undo_vertex(&mut self) {
-        // 図形の作図中なら、その図形を捨てて頂点方式へ戻る。ドローモードから
-        // 出ずにやり直せる逃げ道。
-        if self.shape_draft.take().is_some() {
-            self.start_path();
+        let Some(last) = draw.last() else {
+            // 始点まで消したあとの打ち直し。ここが新しい始点になる。
+            draw.points.push(cursor);
+            return;
+        };
+        let acceptable = match draw.kind {
+            DrawKind::Path => last != cursor,
+            // 対角で決まる図形は、どちらかの辺が 0 だと形にならない。
+            _ => (last.x - cursor.x).abs() > 0.0 && (last.y - cursor.y).abs() > 0.0,
+        };
+        if !acceptable {
             return;
         }
-        if let Some(draw) = self.draw.as_mut() {
-            draw.path.pop();
-        }
+        draw.steps.push(draw.kind);
+        draw.points.push(cursor);
     }
 
-    /// 確定処理の本体。頂点を結ぶ線が1本以上あればオブジェクトにする。
+    /// `Backspace` — 直前の確定を取り消す。カーソルは動かさない。
     ///
-    /// 最後の頂点からカーソルまでの未確定区間 (ラバーバンド) は、打っていない
-    /// 以上ここで捨てられる。線を1本も打たずに終えた場合は何も作らない。
+    /// 種類によらず「直前の `Space` を無かったことにする」で揃えている。パスなら
+    /// 頂点が1つ消え、矩形や楕円なら直前に確定した図形が消えてその前の確定点へ戻る。
+    /// 種類の切り替えは対象にしない。戻したければ `P` を押す。
+    fn undo_vertex(&mut self) {
+        let Some(draw) = self.draw.as_mut() else {
+            return;
+        };
+        draw.points.pop();
+        draw.steps.pop();
+    }
+
+    /// 確定済みのぶんをドキュメントへ入れる。
+    ///
+    /// 一度の区切りで複数の図形ができるので、まとめて1つの undo 単位にする。
     fn commit_path(&mut self) {
         let Some(draw) = self.draw.take() else {
             return;
         };
-        if draw
-            .path
-            .elements()
-            .iter()
-            .any(|el| matches!(el, PathEl::LineTo(_)))
-        {
-            let object = self
-                .document
-                .new_object(Shape::Path(draw.path), self.default_style);
-            let placement = self.document.append_placement(object);
-            self.history.push(
-                EditCommand::new(CommandKind::Insert(vec![placement])),
-                &mut self.document,
-            );
+        let shapes = draw.shapes();
+        if shapes.is_empty() {
+            return;
         }
+        // `append_placement` はドキュメントを変えないので、まとめて作ると全部が同じ
+        // 位置を指してしまう。並べる順に添字を振り直す。
+        let placements: Vec<Placement> = shapes
+            .into_iter()
+            .enumerate()
+            .map(|(i, shape)| {
+                let object = self.document.new_object(shape, self.default_style);
+                let mut placement = self.document.append_placement(object);
+                placement.index += i;
+                placement
+            })
+            .collect();
+        self.history.push(
+            EditCommand::new(CommandKind::Insert(placements)),
+            &mut self.document,
+        );
     }
 
-    /// `ESC` — 描いているものを確定してノーマルモードへ戻る。
-    ///
-    /// 作図中の図形も確定する。ラバーバンドは「まだ打っていない1区間」なので破棄
-    /// するが、作図中の図形はそのオブジェクト全体であり、捨てると入力がまるごと
-    /// 消える。捨てたいときは `Backspace` で頂点方式へ戻る (§9)。
+    /// `ESC` — 確定してノーマルモードへ戻る。未確定の候補は破棄する。
     fn finish_path(&mut self) {
-        if self.shape_draft.is_some() {
-            self.commit_shape();
-        } else {
-            self.commit_path();
-        }
+        self.commit_path();
         self.mode = Mode::Normal;
     }
 
-    /// `Enter` — 描いているものを確定し、ドローモードに留まってカーソル位置から
-    /// 次のパスを始める。
+    /// `Enter` — ここで区切る。候補を捨て、カーソル位置を新しい確定点にする。
     ///
-    /// まだ線を打っていない場合は何も確定されず、始点を置き直すだけになる。
+    /// 種類は引き継ぐ。矩形を並べて描いている途中で離れた位置へ移りたい場合に、
+    /// 種類まで戻ると押し直しが要るため。
     fn finish_and_continue(&mut self) {
-        if self.shape_draft.is_some() {
-            self.commit_shape();
-        } else {
-            self.commit_path();
-        }
+        let kind = self.draw.as_ref().map_or(DrawKind::Path, |d| d.kind);
+        self.commit_path();
         self.start_path();
+        self.set_draw_kind(kind);
     }
 
     // --- コマンドラインモード (§4.4) ---
@@ -1765,18 +1789,10 @@ fn parse_pair(text: &str) -> Option<(f64, f64)> {
     }
 }
 
-/// パスの現在位置 (最後の要素の終点)。
-fn current_point(path: &BezPath) -> Option<Point> {
-    match path.elements().last()? {
-        PathEl::MoveTo(p) | PathEl::LineTo(p) => Some(*p),
-        PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => Some(*p),
-        PathEl::ClosePath => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vello::kurbo::PathEl;
     use crate::document::DEFAULT_CANVAS;
     use crate::input::key::Key;
     use vello::kurbo::Size;
@@ -1795,8 +1811,28 @@ mod tests {
         }
     }
 
+    /// 作図中の確定点。まだドキュメントには入っていない。
+    fn points_of(editor: &Editor) -> Vec<Point> {
+        editor.draw.as_ref().unwrap().points.clone()
+    }
+
+    /// うっすら出ている候補を線分として読む。パス以外や潰れているときは None。
+    fn preview_line(editor: &Editor) -> Option<Line> {
+        match editor.drawing_preview() {
+            Some(Shape::Path(path)) => match path.elements() {
+                [PathEl::MoveTo(a), PathEl::LineTo(b)] => Some(Line::new(*a, *b)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// 作図中の確定済みを、パスの要素として読む。図形が混ざると先頭の1つだけを見る。
     fn path_of(editor: &Editor) -> Vec<PathEl> {
-        editor.drawing_path().unwrap().elements().to_vec()
+        match editor.drawing_shapes().first() {
+            Some(Shape::Path(path)) => path.elements().to_vec(),
+            _ => Vec::new(),
+        }
     }
 
     /// (x, y) から右へ 2グリッドの線を1本描く。描き終わるとカーソルは終点に残る。
@@ -1993,24 +2029,23 @@ mod tests {
     #[test]
     fn rで矩形を描くと矩形のまま入る() {
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "iR3l2j<CR>");
+        feed(&mut editor, "iR3l2j<Space><Esc>");
         assert_eq!(
             editor.document.layers()[0].objects[0].shape,
             Shape::rect(Rect::new(80.0, 80.0, 104.0, 96.0))
         );
-        // 確定後もドローモードに留まる
-        assert_eq!(editor.mode, Mode::Draw);
     }
 
     #[test]
-    fn cで描く楕円はカーソルまでの差が半径になる() {
+    fn eで描く楕円は対角の外接矩形に収まる() {
+        // 矩形と同じ区間から出るので、`R` と `E` で操作が割れない (§4.2)。
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "iC2l1j<CR>");
+        feed(&mut editor, "iE2l1j<Space><Esc>");
         assert_eq!(
             editor.document.layers()[0].objects[0].shape,
             Shape::Ellipse(Ellipse::new(
-                Point::new(80.0, 80.0),
-                Vec2::new(16.0, 8.0),
+                Point::new(88.0, 84.0),
+                Vec2::new(8.0, 4.0),
                 0.0
             ))
         );
@@ -2019,17 +2054,24 @@ mod tests {
     #[test]
     fn 潰れた図形は作られない() {
         let mut editor = editor_at(80.0, 80.0);
-        // 縦に動いていないので高さ 0。
-        feed(&mut editor, "iR3l<CR>");
+        // 縦に動いていないので高さ 0。確定を受け付けない。
+        feed(&mut editor, "iR3l<Space><Esc>");
         assert_eq!(editor.document.object_count(), 0);
     }
 
     #[test]
-    fn 図形の作図中のescは図形を確定する() {
-        // 作図中の図形はオブジェクト全体なので、捨てると入力がまるごと消える。
-        // パスの確定と同じ扱いにする (§9)。
+    fn 図形の候補はescでは確定しない() {
+        // ESC が捨てるのは未確定の候補だけ。確定には Space が要る (§4.2)。
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "iR3l2j<Esc>");
+        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn spaceで確定した図形はescで残る() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iR3l2j<Space><Esc>");
         assert_eq!(
             editor.document.layers()[0].objects[0].shape,
             Shape::rect(Rect::new(80.0, 80.0, 104.0, 96.0))
@@ -2038,20 +2080,53 @@ mod tests {
     }
 
     #[test]
-    fn 図形の作図中のbsは頂点方式へ戻る() {
+    fn bsは直前に確定した図形を取り消す() {
+        // 種類によらず「直前の Space を無かったことにする」で揃えている (§4.2)。
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "iR3l2j<BS>");
-        assert!(editor.drawing_shape().is_none());
+        feed(&mut editor, "iR3l2j<Space>");
+        assert_eq!(points_of(&editor).len(), 2, "確定点が増える");
+        feed(&mut editor, "<BS>");
         assert_eq!(
-            path_of(&editor),
-            vec![PathEl::MoveTo(Point::new(104.0, 96.0))]
+            points_of(&editor),
+            vec![Point::new(80.0, 80.0)],
+            "始点だけに戻る"
         );
+        feed(&mut editor, "<Esc>");
+        assert_eq!(editor.document.object_count(), 0, "図形も消えている");
     }
 
     #[test]
-    fn 図形挿入は描きかけのパスを先に確定する() {
+    fn 種類は明示的に変えるまで続く() {
+        // 矩形を続けて描くのに R を押し直さなくてよい (§4.2)。
         let mut editor = editor_at(80.0, 80.0);
-        feed(&mut editor, "i3l<Space>R2l2j<CR>");
+        feed(&mut editor, "iR2l2j<Space>2l2j<Space><Esc>");
+        assert_eq!(editor.document.object_count(), 2);
+        for object in &editor.document.layers()[0].objects {
+            assert!(matches!(object.shape, Shape::Rect(_)), "2つとも矩形");
+        }
+    }
+
+    #[test]
+    fn pでパスへ戻せる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iR2l2j<Space>P2l2j<Space><Esc>");
+        let kinds: Vec<&str> = editor.document.layers()[0]
+            .objects
+            .iter()
+            .map(|o| match o.shape {
+                Shape::Path(_) => "path",
+                Shape::Rect(_) => "rect",
+                Shape::Ellipse(_) => "ellipse",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["rect", "path"]);
+    }
+
+    #[test]
+    fn 矩形を挟むとパスはそこで途切れる() {
+        // 図形の起点は「押した瞬間のカーソル」ではなく「直前に確定した点」(§4.2)。
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i3l<Space>R2l2j<Space><Esc>");
         assert_eq!(editor.document.object_count(), 2);
         assert_eq!(
             object_path(&editor, 0),
@@ -2071,25 +2146,19 @@ mod tests {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i");
         assert_eq!(editor.mode, Mode::Draw);
-        assert_eq!(
-            path_of(&editor),
-            vec![PathEl::MoveTo(Point::new(80.0, 80.0))]
-        );
-        // カーソルが始点に重なっている間はラバーバンドも無い
-        assert_eq!(editor.preview_line(), None);
+        assert_eq!(points_of(&editor), vec![Point::new(80.0, 80.0)]);
+        // カーソルが始点に重なっている間は候補も出ない
+        assert_eq!(preview_line(&editor), None);
     }
 
     #[test]
     fn 移動だけでは線を確定しない() {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i3l2j");
+        assert_eq!(points_of(&editor), vec![Point::new(80.0, 80.0)]);
+        // 始点からカーソルまで候補が出る
         assert_eq!(
-            path_of(&editor),
-            vec![PathEl::MoveTo(Point::new(80.0, 80.0))]
-        );
-        // 始点からカーソルまでラバーバンドが張られる
-        assert_eq!(
-            editor.preview_line(),
+            preview_line(&editor),
             Some(Line::new((80.0, 80.0), (104.0, 96.0)))
         );
     }
@@ -2106,17 +2175,14 @@ mod tests {
             ]
         );
         // 打った直後はラバーバンドが消える
-        assert_eq!(editor.preview_line(), None);
+        assert_eq!(preview_line(&editor), None);
     }
 
     #[test]
     fn 同じ位置に頂点を打っても長さ0の線を作らない() {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i<Space><Space>");
-        assert_eq!(
-            path_of(&editor),
-            vec![PathEl::MoveTo(Point::new(80.0, 80.0))]
-        );
+        assert_eq!(points_of(&editor), vec![Point::new(80.0, 80.0)]);
     }
 
     #[test]
@@ -2133,7 +2199,7 @@ mod tests {
         // カーソルは取り消した頂点の位置に残り、ラバーバンドが張り直される
         assert_eq!(editor.cursor(), Point::new(104.0, 104.0));
         assert_eq!(
-            editor.preview_line(),
+            preview_line(&editor),
             Some(Line::new((104.0, 80.0), (104.0, 104.0)))
         );
     }
@@ -2143,7 +2209,7 @@ mod tests {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "il<BS><BS>");
         assert!(path_of(&editor).is_empty());
-        assert_eq!(editor.preview_line(), None);
+        assert_eq!(preview_line(&editor), None);
         // 次の Space が新しい始点になる
         feed(&mut editor, "<Space>l<Space>");
         assert_eq!(
@@ -2160,7 +2226,7 @@ mod tests {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i5l<Space><Esc>");
         assert_eq!(editor.mode, Mode::Normal);
-        assert!(editor.drawing_path().is_none());
+        assert!(editor.draw.is_none());
         assert_eq!(editor.document.object_count(), 1);
         assert!(editor.document.is_modified());
     }
@@ -2218,10 +2284,7 @@ mod tests {
         feed(&mut editor, "i3l<CR>");
         assert_eq!(editor.mode, Mode::Draw);
         assert_eq!(editor.document.object_count(), 0);
-        assert_eq!(
-            path_of(&editor),
-            vec![PathEl::MoveTo(Point::new(104.0, 80.0))]
-        );
+        assert_eq!(points_of(&editor), vec![Point::new(104.0, 80.0)]);
     }
 
     #[test]

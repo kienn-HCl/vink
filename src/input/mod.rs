@@ -13,6 +13,6 @@ pub mod keymap;
 pub mod parser;
 
 pub use command::{
-    Command, Display, Motion, Operator, PasteHandle, ShapeKind, SimpleAction, Target, TransformVerb,
+    Command, Display, DrawKind, Motion, Operator, PasteHandle, SimpleAction, Target, TransformVerb,
 };
 pub use parser::{Outcome, Parser};

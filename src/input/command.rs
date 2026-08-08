@@ -159,8 +159,8 @@ pub enum SimpleAction {
     FinishPath,
     /// ドローモードの `Enter` — パスを確定し、その場から新しいパスを始める (§4.2)。
     FinishAndContinue,
-    /// ドローモードの `R` `C` — 図形の作図を始める (§4.2)。
-    InsertShape(ShapeKind),
+    /// ドローモードの `P` `R` `E` — 次に確定するものの種類を変える (§4.2)。
+    SetDrawKind(DrawKind),
 }
 
 /// `z` 接頭辞で切り替える表示 (§4.1)。
@@ -174,16 +174,33 @@ pub enum Display {
     Grid,
 }
 
-/// 図形挿入コマンドが作る図形 (§4.2)。
+/// ドローモードで次に確定するものの種類 (§4.2)。
 ///
-/// パスに畳まずに図形のまま持つのは、SVG へ `<rect>` `<ellipse>` として
-/// 書き出すため (§3.1)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShapeKind {
-    /// `R` — 矩形。始点とカーソルが対角の2頂点になる。
+/// 直前に確定した点からカーソルまでの区間に、この種類の候補がうっすら出る。
+/// 種類は明示的に変えるまで続く。矩形と楕円は同じ区間を対角とする外接矩形で
+/// 決まるので、`R` と `E` で操作が割れない。
+///
+/// キーは SVG の要素名の頭文字で、Inkscape の道具の割り当てとも一致する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrawKind {
+    /// `P` — パス。確定した点が線で繋がっていく。
+    #[default]
+    Path,
+    /// `R` — 矩形。
     Rect,
-    /// `C` — 円/楕円。始点が中心で、カーソルまでの差が縦横の半径になる。
+    /// `E` — 楕円。
     Ellipse,
+}
+
+impl DrawKind {
+    /// ステータスラインに出す名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Path => "PATH",
+            Self::Rect => "RECT",
+            Self::Ellipse => "ELLIPSE",
+        }
+    }
 }
 
 /// ペーストするとき、どの点をカーソルに合わせるか (§4.1)。

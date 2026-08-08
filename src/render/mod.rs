@@ -313,21 +313,12 @@ impl Painter {
                 }
             }
         }
-        // 作図中は、確定したときと同じスタイルで見せる。
-        if let Some(path) = editor.drawing_path() {
-            self.stroke_shape(scene, transform, path, &editor.default_style);
+        // 作図中の確定済みは、確定したときと同じスタイルで見せる。
+        for shape in editor.drawing_shapes() {
+            self.stroke_shape(scene, transform, &shape.to_path(), &editor.default_style);
         }
-        if let Some(line) = editor.preview_line() {
-            scene.stroke(
-                &Stroke::new(editor.default_style.stroke_width),
-                transform,
-                self.theme.draw_preview,
-                None,
-                &line,
-            );
-        }
-        // 作図中の矩形・楕円。ラバーバンドと同じく未確定なので薄い色で描く。
-        if let Some(shape) = editor.drawing_shape() {
+        // うっすら出す候補。まだ確定していないので薄い色で描く。
+        if let Some(shape) = editor.drawing_preview() {
             scene.stroke(
                 &Stroke::new(editor.default_style.stroke_width),
                 transform,
@@ -501,7 +492,7 @@ impl Painter {
             put(&format!(" {label}"), self.theme.status_mode);
         }
         // 図形の作図中は、種類と今の大きさを同じ位置に出す。
-        if let Some(label) = editor.shape_label() {
+        if let Some(label) = editor.draw_label() {
             put(&format!(" {label}"), self.theme.status_mode);
         }
 

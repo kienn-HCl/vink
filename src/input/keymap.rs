@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::command::{
-    Display, MotionKind, Operator, PasteHandle, ShapeKind, SimpleAction, TransformVerb,
+    Display, DrawKind, MotionKind, Operator, PasteHandle, SimpleAction, TransformVerb,
 };
 use super::key::{Key, KeyParseError};
 use crate::mode::Mode;
@@ -240,9 +240,9 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
 /// 線を確定するのは `Space` (頂点を打つ) だけで、移動と編集が分離している。
 /// 縦横の移動を合成してから打てば斜め線になる。
 ///
-/// `R` `C` は図形挿入で、押した時点で頂点方式から切り替わる。
+/// `P` `R` `E` は次に確定するものの種類を変えるだけで、点は置かない。
 ///
-/// 未収録: `~` ベジェ化 (§8)。
+/// 未収録: `~` または `B` でのベジェ化 (§8)。
 const DRAW_MODE: &[(&str, Bind)] = &[
     ("h", Bind::Motion(MotionKind::Left)),
     ("j", Bind::Motion(MotionKind::Down)),
@@ -252,13 +252,11 @@ const DRAW_MODE: &[(&str, Bind)] = &[
     ("<BS>", Bind::Simple(SimpleAction::UndoVertex)),
     ("<CR>", Bind::Simple(SimpleAction::FinishAndContinue)),
     ("<Esc>", Bind::Simple(SimpleAction::FinishPath)),
+    ("P", Bind::Simple(SimpleAction::SetDrawKind(DrawKind::Path))),
+    ("R", Bind::Simple(SimpleAction::SetDrawKind(DrawKind::Rect))),
     (
-        "R",
-        Bind::Simple(SimpleAction::InsertShape(ShapeKind::Rect)),
-    ),
-    (
-        "C",
-        Bind::Simple(SimpleAction::InsertShape(ShapeKind::Ellipse)),
+        "E",
+        Bind::Simple(SimpleAction::SetDrawKind(DrawKind::Ellipse)),
     ),
 ];
 
