@@ -134,6 +134,30 @@ Nix flakeで環境管理(rustupは使わない)。すべて `nix develop` 経由
 テストはGPU不要(パーサ・キーマップ・カーソル移動・フォント読み込み・シーン組み立て)
 なので、CIやヘッドレス環境でもそのまま走る。
 
+### 実機での動作確認
+
+見た目と手触りは自動テストで押さえられないので、動かして確認する。
+`tools/drive.sh` が、動いている vink にキーを送ってウィンドウを画像として取り出す。
+
+```sh
+nix develop -c cargo build
+nix develop -c ./target/debug/vink &          # 起動しておく
+nix develop -c tools/drive.sh out i 6l @space R 5l3j @space @Escape
+```
+
+- 第1引数が出力名、以降が送るキー。`@名前` は特殊キー (`@Return` `@Escape` `@space`
+  `@Tab` `@BackSpace` `@Up` `@Down`)。それ以外は文字列としてそのまま打たれる。
+- 出力は `$VINK_SHOT_DIR` (既定は `$TMPDIR/vink-shots`) に2枚。ウィンドウ全体と、
+  キャンバスとステータスラインだけを切り出したもの。後者のほうが読みやすい。
+- 撮る直前にフォーカスが vink にあるか確かめて、違えば失敗する。これが無いと
+  隣のウィンドウを撮って「動いていない」と誤診する。実際にやらかした。
+- **Wayland で niri が動いていることが前提**。ウィンドウの選択と画面の取得に
+  `niri msg` を使う。他のコンポジタならそこだけ読み替える。`wtype` と `wl-clipboard`
+  と pillow は devShell に入れてある。
+
+書き出した SVG を確かめるほうが確実な場面も多い。`:w /tmp/x.svg` して中身を読む。
+`:enew!` して `:e` で開き直し、`:w` した結果と差分を取れば往復も確かめられる。
+
 ### ホストの rustup と混ざらないようにしている
 
 devShell は `CARGO_HOME` を `$XDG_CACHE_HOME/vink/cargo` に振り替える

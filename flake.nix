@@ -33,6 +33,11 @@
               clippy
               rust-analyzer
               pkg-config
+              # 実機動作確認 (tools/drive.sh)。キー送出と画像の切り出しに使う。
+              # 画面の取得とウィンドウの操作は、動いているコンポジタ側に頼る。
+              wtype
+              wl-clipboard
+              (python3.withPackages (ps: [ ps.pillow ]))
             ];
             buildInputs = runtimeLibs;
             shellHook = ''
