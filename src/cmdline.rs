@@ -34,13 +34,25 @@ pub const COMMANDS: &[&str] = &[
 /// ファイル名を引数に取るコマンド。補完でパスを探しに行く。
 const TAKES_PATH: &[&str] = &["w", "e", "e!", "background", "source"];
 
+/// `:set` が取る設定の名前。真偽の設定は3つの形をそのまま並べる。
+const OPTIONS: &[&str] = &[
+    "grid",
+    "grid!",
+    "gridwidth=",
+    "nogrid",
+    "noruler",
+    "ruler",
+    "ruler!",
+];
+
 /// 補完の候補と、いま何番目を当てているか。
 #[derive(Debug, Clone)]
 struct Completion {
     /// 補われない部分。候補はこの後ろに繋ぐ。
     prefix: String,
     candidates: Vec<String>,
-    at: usize,
+    /// 何番目を当てているか。`None` は「一覧を出しただけで、まだ挿入していない」。
+    at: Option<usize>,
 }
 
 /// 履歴を遡っている最中の状態。
@@ -69,11 +81,15 @@ impl CommandLine {
         &self.text
     }
 
-    /// 表示する補完候補と、いま当たっている位置。候補が1つ以下なら出さない。
-    pub fn candidates(&self) -> Option<(&[String], usize)> {
+    /// 表示する補完候補と、いま当たっている位置 (まだ挿入していなければ `None`)。
+    pub fn candidates(&self) -> Option<(&[String], Option<usize>)> {
         let completion = self.completion.as_ref()?;
-        (completion.candidates.len() > 1)
-            .then_some((completion.candidates.as_slice(), completion.at))
+        Some((completion.candidates.as_slice(), completion.at))
+    }
+
+    /// 補完で置き換えない部分。候補の一覧を出す位置を決めるのに使う。
+    pub fn completion_prefix(&self) -> &str {
+        self.completion.as_ref().map_or("", |c| c.prefix.as_str())
     }
 
     /// `:` を押して入力を始める。
@@ -159,18 +175,15 @@ impl CommandLine {
         self.browsing = None;
         if let Some(completion) = self.completion.as_mut() {
             let len = completion.candidates.len();
-            if len == 0 {
-                return;
-            }
-            completion.at = if forward {
-                (completion.at + 1) % len
-            } else {
-                (completion.at + len - 1) % len
+            let at = match (completion.at, forward) {
+                // 一覧を出しただけの状態からは、両端のどちらかへ入る。
+                (None, true) => 0,
+                (None, false) => len - 1,
+                (Some(i), true) => (i + 1) % len,
+                (Some(i), false) => (i + len - 1) % len,
             };
-            self.text = format!(
-                "{}{}",
-                completion.prefix, completion.candidates[completion.at]
-            );
+            completion.at = Some(at);
+            self.text = format!("{}{}", completion.prefix, completion.candidates[at]);
             return;
         }
 
@@ -179,6 +192,7 @@ impl CommandLine {
         let candidates = match command_of(&prefix) {
             // 最初の語はコマンド名。
             None => command_candidates(&stem),
+            Some("set") => option_candidates(&stem),
             // ファイル名を取るコマンドの引数だけパスを探す。数値や色を取る
             // コマンドで、まわりのファイルが並んでも邪魔なだけなので。
             Some(name) if TAKES_PATH.contains(&name) => path_candidates(&stem, list_dir),
@@ -187,8 +201,13 @@ impl CommandLine {
         if candidates.is_empty() {
             return;
         }
-        let at = if forward { 0 } else { candidates.len() - 1 };
-        self.text = format!("{prefix}{}", candidates[at]);
+        // 1つしかなければそのまま入れる。複数あるときの1回目は一覧を出すだけにして、
+        // 2回目から送る。いきなり第一候補が入ると、望んだものでなかったときに
+        // 打ち直しになるため。
+        let at = (candidates.len() == 1).then_some(0);
+        if let Some(at) = at {
+            self.text = format!("{prefix}{}", candidates[at]);
+        }
         self.completion = Some(Completion {
             prefix,
             candidates,
@@ -215,7 +234,15 @@ fn command_of(prefix: &str) -> Option<&str> {
 }
 
 fn command_candidates(stem: &str) -> Vec<String> {
-    COMMANDS
+    matching(COMMANDS, stem)
+}
+
+fn option_candidates(stem: &str) -> Vec<String> {
+    matching(OPTIONS, stem)
+}
+
+fn matching(names: &[&str], stem: &str) -> Vec<String> {
+    names
         .iter()
         .filter(|name| name.starts_with(stem))
         .map(|name| (*name).to_owned())
@@ -353,10 +380,17 @@ mod tests {
     }
 
     #[test]
-    fn コマンド名を補完する() {
+    fn 一回目のtabは一覧を出すだけ() {
+        // いきなり第一候補が入ると、望んだものでなかったときに打ち直しになる。
         let mut line = CommandLine::default();
         line.open();
         type_text(&mut line, "en");
+        line.complete(true, &fake_dir);
+        assert_eq!(line.text(), "en", "入力はそのまま");
+        let (candidates, at) = line.candidates().expect("一覧は出る");
+        assert_eq!(candidates, ["enew", "enew!"]);
+        assert_eq!(at, None, "まだどれも当たっていない");
+
         line.complete(true, &fake_dir);
         assert_eq!(line.text(), "enew");
         line.complete(true, &fake_dir);
@@ -367,10 +401,34 @@ mod tests {
     }
 
     #[test]
+    fn setの設定名を補完する() {
+        let mut line = CommandLine::default();
+        line.open();
+        type_text(&mut line, "set g");
+        line.complete(true, &fake_dir);
+        let (candidates, _) = line.candidates().expect("一覧が出る");
+        assert_eq!(candidates, ["grid", "grid!", "gridwidth="]);
+        line.complete(true, &fake_dir);
+        assert_eq!(line.text(), "set grid");
+    }
+
+    #[test]
+    fn 設定名を打っていない状態でも一覧を出す() {
+        let mut line = CommandLine::default();
+        line.open();
+        type_text(&mut line, "set ");
+        line.complete(true, &fake_dir);
+        let (candidates, _) = line.candidates().expect("全部並ぶ");
+        assert_eq!(candidates.len(), OPTIONS.len());
+    }
+
+    #[test]
     fn 逆向きにも送れる() {
         let mut line = CommandLine::default();
         line.open();
         type_text(&mut line, "en");
+        line.complete(false, &fake_dir);
+        assert_eq!(line.text(), "en", "1回目は一覧だけ");
         line.complete(false, &fake_dir);
         assert_eq!(line.text(), "enew!", "後ろから当たる");
     }
@@ -381,8 +439,10 @@ mod tests {
         line.open();
         type_text(&mut line, "res");
         line.complete(true, &fake_dir);
-        assert_eq!(line.text(), "resize");
-        assert!(line.candidates().is_none(), "1つだけなら並べない");
+        assert_eq!(line.text(), "resize", "1つしかなければそのまま入る");
+        let (candidates, at) = line.candidates().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(at, Some(0));
     }
 
     #[test]
@@ -400,7 +460,7 @@ mod tests {
         line.open();
         type_text(&mut line, "w a");
         line.complete(true, &fake_dir);
-        assert_eq!(line.text(), "w alpha.svg");
+        assert_eq!(line.text(), "w alpha.svg", "1つしかなければそのまま入る");
     }
 
     #[test]
@@ -409,9 +469,10 @@ mod tests {
         line.open();
         type_text(&mut line, "e");
         line.complete(true, &fake_dir);
+        line.complete(true, &fake_dir);
         let (candidates, at) = line.candidates().expect("複数あるはず");
         assert!(candidates.contains(&"enew".to_owned()));
-        assert_eq!(candidates[at], line.text());
+        assert_eq!(candidates[at.expect("当たっている")], line.text());
     }
 
     #[test]
@@ -459,6 +520,6 @@ mod argument_tests {
             line.push(c);
         }
         line.complete(true, &list);
-        assert_eq!(line.text(), "e assets/", "掘り進められる形になる");
+        assert_eq!(line.text(), "e assets/", "1つしかなければそのまま入る");
     }
 }

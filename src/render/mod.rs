@@ -39,6 +39,10 @@ const RULER_STEP: u32 = 5;
 const RULER_TICK: f64 = 4.0;
 /// 目印線と数値のあいだの隙間 (論理px)。
 const RULER_GAP: f64 = 2.0;
+/// 補完候補1行ぶんの高さ (文字サイズに対する倍率)。
+const COMPLETION_LINE_HEIGHT: f64 = 1.5;
+/// 補完候補を一度に出す最大の行数。これを超えると窓をずらす。
+const COMPLETION_MAX_ROWS: usize = 10;
 /// ヒントラベルの文字サイズ (論理px)。
 const HINT_FONT_SIZE: f64 = 11.0;
 /// ヒントラベルの余白 (論理px)。
@@ -68,6 +72,11 @@ pub struct Theme {
     pub hint_foreground: Color,
     /// カーソルからの相対目盛り (§6)。
     pub ruler: Color,
+    /// 補完候補のポップアップ (§6)。
+    pub completion_background: Color,
+    pub completion_text: Color,
+    pub completion_selected: Color,
+    pub completion_selected_text: Color,
     /// 相対目盛りのガイド線。どの行・列の目盛りかを示す。
     pub ruler_guide: Color,
 }
@@ -92,6 +101,11 @@ impl Default for Theme {
             // 図形と紛れないよう、目に付く色を当てる。
             hint_background: Color::from_rgb8(0xf5, 0xd0, 0x42),
             hint_foreground: Color::from_rgb8(0x20, 0x20, 0x24),
+            // ステータスラインより一段明るくして、浮いているように見せる。
+            completion_background: Color::from_rgb8(0x3a, 0x3a, 0x42),
+            completion_text: Color::from_rgb8(0xc8, 0xc8, 0xd0),
+            completion_selected: Color::from_rgb8(0x4a, 0x5a, 0x78),
+            completion_selected_text: Color::from_rgb8(0xff, 0xff, 0xff),
             // 図形より目立たず、グリッド線よりは読める濃さ。
             ruler: Color::from_rgb8(0x70, 0x70, 0x88),
             ruler_guide: Color::from_rgb8(0xb8, 0xb8, 0xcc),
@@ -383,41 +397,77 @@ impl Painter {
         );
     }
 
-    /// コマンドラインの補完候補を、コマンドラインの上に1行で並べる (§6)。
+    /// コマンドラインの補完候補を、縦に並べたポップアップで出す (§6)。
     ///
-    /// いま当たっている候補だけ色を変える。候補が1つしかないときは出さない
-    /// (補って確定するだけなので、並べる意味がない)。
-    fn draw_completion(
-        &self,
-        scene: &mut Scene,
-        editor: &Editor,
-        status_top: f64,
-        status_height: f64,
-        scale: f64,
-    ) {
+    /// 補われる語の真上に置く。当たっている候補は背景を変えて示す。候補が多いときは
+    /// 当たっているものが見えるように窓をずらす。
+    fn draw_completion(&self, scene: &mut Scene, editor: &Editor, status_top: f64, scale: f64) {
         let Some((candidates, at)) = editor.command_candidates() else {
             return;
         };
+        if candidates.is_empty() {
+            return;
+        }
         let size = STATUS_FONT_SIZE * scale;
-        let top = status_top - status_height;
+        let row = (size * COMPLETION_LINE_HEIGHT).round();
+        let padding = STATUS_PADDING * scale;
+
+        // 当たっているものが窓に入るようにずらす。
+        let visible = candidates.len().min(COMPLETION_MAX_ROWS);
+        let first = at
+            .map_or(0, |at| at.saturating_sub(visible - 1))
+            .min(candidates.len().saturating_sub(visible));
+        let shown = &candidates[first..first + visible];
+
+        let text_width = shown
+            .iter()
+            .map(|c| self.font.width(c, size))
+            .fold(0.0, f64::max);
+        // 補われる語の真上に出す。`:` と、置き換えない部分のぶんだけ右へ寄る。
+        let left = padding
+            + self
+                .font
+                .width(&format!(":{}", editor.command_completion_prefix()), size);
+        let height = row * visible as f64;
+        let box_rect = Rect::new(
+            left,
+            status_top - height,
+            left + text_width + padding * 2.0,
+            status_top,
+        );
         scene.fill(
             Fill::NonZero,
             Affine::IDENTITY,
-            self.theme.status_background,
+            self.theme.completion_background,
             None,
-            &Rect::new(0.0, top, f64::from(u16::MAX), status_top),
+            &box_rect,
         );
-        let baseline = self.font.centered_baseline(top, status_height, size);
-        let mut x = STATUS_PADDING * scale;
-        for (i, candidate) in candidates.iter().enumerate() {
-            let color = if i == at {
-                self.theme.status_mode
+
+        for (i, candidate) in shown.iter().enumerate() {
+            let top = box_rect.y0 + row * i as f64;
+            let selected = at == Some(first + i);
+            if selected {
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    self.theme.completion_selected,
+                    None,
+                    &Rect::new(box_rect.x0, top, box_rect.x1, top + row),
+                );
+            }
+            let color = if selected {
+                self.theme.completion_selected_text
             } else {
-                self.theme.status_foreground
+                self.theme.completion_text
             };
-            self.font
-                .draw(scene, candidate, Point::new(x, baseline), size, color);
-            x += self.font.width(candidate, size) + self.font.width("  ", size);
+            let baseline = self.font.centered_baseline(top, row, size);
+            self.font.draw(
+                scene,
+                candidate,
+                Point::new(box_rect.x0 + padding, baseline),
+                size,
+                color,
+            );
         }
     }
 
@@ -517,7 +567,7 @@ impl Painter {
                 size,
                 self.theme.status_foreground,
             );
-            self.draw_completion(scene, editor, top, height, scale);
+            self.draw_completion(scene, editor, top, scale);
             return;
         }
 

@@ -353,8 +353,15 @@ impl Editor {
     }
 
     /// コマンドラインの補完候補と、いま当たっている位置 (§6)。
-    pub fn command_candidates(&self) -> Option<(&[String], usize)> {
+    ///
+    /// 位置が `None` なら、一覧を出しただけでまだ挿入していない。
+    pub fn command_candidates(&self) -> Option<(&[String], Option<usize>)> {
         self.command_line.candidates()
+    }
+
+    /// 補完で置き換えない部分。候補の一覧を出す位置を決めるのに使う (§6)。
+    pub fn command_completion_prefix(&self) -> &str {
+        self.command_line.completion_prefix()
     }
 
     /// 確定済みの図形。まだドキュメントには入っていないので、描画だけする。
@@ -3746,7 +3753,18 @@ mod command_line_tests {
     fn tabでコマンド名を補完する() {
         let mut editor = Editor::default();
         feed(&mut editor, ":res<Tab>");
-        assert_eq!(editor.command_line(), "resize");
+        assert_eq!(
+            editor.command_line(),
+            "resize",
+            "1つしかなければそのまま入る"
+        );
+    }
+
+    #[test]
+    fn setの設定名も補完する() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":set gridw<Tab>");
+        assert_eq!(editor.command_line(), "set gridwidth=");
     }
 
     #[test]
@@ -3755,12 +3773,16 @@ mod command_line_tests {
         feed(&mut editor, ":e<Tab>");
         let (candidates, at) = editor.command_candidates().expect("複数あるはず");
         assert!(candidates.len() > 1);
-        assert_eq!(candidates[at], editor.command_line());
-        // 逆送りもできる。先頭から戻ると末尾へ回る
+        assert_eq!(at, None, "1回目は一覧だけ");
         let len = candidates.len();
+
+        feed(&mut editor, "<Tab>");
+        let (candidates, at) = editor.command_candidates().unwrap();
+        assert_eq!(candidates[at.expect("当たっている")], editor.command_line());
+        // 逆送りもできる。先頭から戻ると末尾へ回る
         feed(&mut editor, "<S-Tab>");
         let (_, back) = editor.command_candidates().unwrap();
-        assert_eq!(back, len - 1);
+        assert_eq!(back, Some(len - 1));
     }
 
     #[test]
