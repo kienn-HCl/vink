@@ -23,12 +23,6 @@ use crate::svg;
 /// グリッド幅の既定値 (§3.3)。`:set grid=N` で変更する (M4)。
 pub const DEFAULT_GRID: f64 = 8.0;
 
-/// カーソル直下と判定する許容半径。グリッド1つぶん (§9)。
-///
-/// カーソルは常にグリッド交点にあるので、隣の交点まで届かない範囲に限っている。
-/// これより広くすると、隣の交点に乗っているつもりの線まで拾ってしまう。
-pub const HIT_RADIUS: f64 = DEFAULT_GRID;
-
 /// ヤンクしたオブジェクトの控え。
 ///
 /// 位置は絶対座標のまま、z順に並べて保持する。`origin` はヤンクしたときのカーソルで、
@@ -558,13 +552,32 @@ impl Editor {
 
     // --- オブジェクトを対象に取る操作 (§3.2, §4.1) ---
 
+    /// カーソル直下と判定する許容半径。現在のグリッド幅1つぶん (§9)。
+    ///
+    /// カーソルは常にグリッド交点にあるので、隣の交点まで届かない範囲に限っている。
+    /// これより広くすると、隣の交点に乗っているつもりの線まで拾ってしまう。
+    ///
+    /// 既定値の固定ではなく現在の幅に追従させるのは、`w` の着地点が代表点をグリッドへ
+    /// 丸めた位置であり、その丸めのずれが最大で交点間隔の半対角になるため。固定にすると
+    /// `:set` でグリッドを広げたとたん、着地した先で対象を掴めなくなる。
+    pub fn hit_radius(&self) -> f64 {
+        self.grid
+    }
+
     /// カーソル直下のオブジェクト。複数あればカーソルに近いほう、
     /// 同距離なら z順で上のものを採る。
     fn object_under_cursor(&self) -> Option<ZIndex> {
+        let radius = self.hit_radius();
         let mut best: Option<(ZIndex, f64)> = None;
         for (z, object) in self.document.objects_in_z_order().enumerate() {
+            // まず外接矩形で粗く判定し、通ったものだけ正確に測る。輪郭までの距離は
+            // 図形をパスへ均してから測るので、遠くのオブジェクトまで律儀に計算すると
+            // 打鍵ごとに効いてくる。
+            if !bounds_near(object.bounding_box(), point_bounds(self.cursor), radius) {
+                continue;
+            }
             let distance = object.distance_to(self.cursor);
-            if distance > HIT_RADIUS {
+            if distance > radius {
                 continue;
             }
             // `<=` にしてあるので、同距離なら後ろ (z順で上) が勝つ。
@@ -631,10 +644,15 @@ impl Editor {
     /// 線分が掠めたオブジェクト (§4.1 の通過ルール)。
     fn objects_along(&self, from: Point, to: Point) -> Vec<ZIndex> {
         let line = Line::new(from, to);
+        let radius = self.hit_radius();
+        let span = Rect::from_points(from, to);
         self.document
             .objects_in_z_order()
             .enumerate()
-            .filter(|(_, object)| object.distance_to_line(line) <= HIT_RADIUS)
+            .filter(|(_, object)| {
+                bounds_near(object.bounding_box(), span, radius)
+                    && object.distance_to_line(line) <= radius
+            })
             .map(|(z, _)| z)
             .collect()
     }
@@ -1672,6 +1690,20 @@ fn accepted_during_transform(command: Command) -> bool {
     }
 }
 
+/// 2つの外接矩形が `margin` 以内に近づいているか。輪郭までの距離を測る前の粗い判定。
+///
+/// 図形は自分の外接矩形の内側にあるので、矩形どうしが `margin` より離れていれば、
+/// 中身どうしも必ず `margin` より離れている。逆は言えないので、ここを通ったものだけ
+/// 正確に測り直す。
+fn bounds_near(a: Rect, b: Rect, margin: f64) -> bool {
+    a.x0 <= b.x1 + margin && b.x0 <= a.x1 + margin && a.y0 <= b.y1 + margin && b.y0 <= a.y1 + margin
+}
+
+/// 点を面積 0 の矩形として扱う。[`bounds_near`] に渡すため。
+fn point_bounds(point: Point) -> Rect {
+    Rect::new(point.x, point.y, point.x, point.y)
+}
+
 /// `#RRGGBB` を読む (§4.4)。
 fn parse_color(text: &str) -> Option<Color> {
     let hex = text.trim().strip_prefix('#')?;
@@ -1841,6 +1873,24 @@ mod tests {
             .to_vec()
     }
 
+    #[test]
+    fn グリッドを広げてもwの着地点で掴める() {
+        // 許容半径を既定値で固定していた頃は、`:set grid=32` のあと `w` で飛んだ先が
+        // 対象から 16px 離れ、`x` が黙って空振りしていた。
+        for width in [8.0_f64, 16.0, 32.0, 64.0] {
+            let mut editor =
+                editor_with_shapes(vec![Shape::Rect(Rect::new(80.0, 80.0, 160.0, 160.0))]);
+            editor.cursor = Point::new(8.0, 8.0);
+            feed(&mut editor, &format!(":set grid={width}<CR>w"));
+            feed(&mut editor, "x");
+            assert_eq!(
+                editor.document.object_count(),
+                0,
+                "grid={width} で w の着地点から x が効かない"
+            );
+        }
+    }
+
     // --- 図形挿入 (§4.2 の `R` `C`) ---
 
     /// レイヤーを差し替えて図形を並べる。z順は引数の順。
@@ -1894,7 +1944,7 @@ mod tests {
             let editor = editor_with_shapes(vec![shape]);
             let object = editor.document.object_at_z(0).unwrap();
             assert!(
-                object.distance_to(object.anchor()) <= HIT_RADIUS,
+                object.distance_to(object.anchor()) <= editor.hit_radius(),
                 "代表点 {:?} が輪郭から離れている",
                 object.anchor()
             );
@@ -2146,11 +2196,12 @@ mod tests {
         draw_line_at(&mut editor, 96.0, 96.0); // (96,96)-(112,96)
         assert_eq!(editor.object_under_cursor(), Some(0));
 
-        // 線から HIT_RADIUS を超えて離れると外れる
-        editor.cursor = Point::new(96.0, 96.0 + HIT_RADIUS * 2.0);
+        // 線から許容半径を超えて離れると外れる
+        let radius = editor.hit_radius();
+        editor.cursor = Point::new(96.0, 96.0 + radius * 2.0);
         assert_eq!(editor.object_under_cursor(), None);
         // 半径ぎりぎりなら拾う
-        editor.cursor = Point::new(96.0, 96.0 + HIT_RADIUS);
+        editor.cursor = Point::new(96.0, 96.0 + radius);
         assert_eq!(editor.object_under_cursor(), Some(0));
     }
 
@@ -2287,8 +2338,9 @@ mod tests {
     fn 通過ルールは掠めなければ対象にしない() {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
-        // 線から HIT_RADIUS を超えて離れた場所を横切る
-        editor.cursor = Point::new(96.0, 96.0 + HIT_RADIUS * 4.0);
+        // 線から許容半径を超えて離れた場所を横切る
+        let radius = editor.hit_radius();
+        editor.cursor = Point::new(96.0, 96.0 + radius * 4.0);
         feed(&mut editor, "d5l");
         assert_eq!(
             editor.document.object_count(),
