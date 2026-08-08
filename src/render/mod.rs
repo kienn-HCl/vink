@@ -407,7 +407,7 @@ impl Painter {
         );
 
         let spacing = editor.grid * viewport.zoom;
-        if spacing <= 0.0 {
+        if !editor.show_grid || spacing <= 0.0 {
             return;
         }
         let stroke = Stroke::new(1.0);

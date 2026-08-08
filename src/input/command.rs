@@ -137,6 +137,8 @@ pub enum SimpleAction {
     Hint,
     /// `gv` — 直前の選択を復元してビジュアルモードへ戻る (§4.3)。
     RestoreSelection,
+    /// `zr` `zg` — 表示の切り替え (§4.1)。`:set ruler!` `:set grid!` と同じ。
+    Toggle(Display),
     /// `q` — マクロの録画を開始する (次のキーがレジスタ名) / 録画中なら終了する。
     MacroRecord,
     /// `@` — マクロを再生する (次のキーがレジスタ名)。
@@ -159,6 +161,17 @@ pub enum SimpleAction {
     FinishAndContinue,
     /// ドローモードの `R` `C` — 図形の作図を始める (§4.2)。
     InsertShape(ShapeKind),
+}
+
+/// `z` 接頭辞で切り替える表示 (§4.1)。
+///
+/// `z` はビュー操作の接頭辞 (`zz` `zi` `zo`) なので、見え方の切り替えもここに属する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Display {
+    /// `zr` — カーソルからの相対目盛り。
+    Ruler,
+    /// `zg` — グリッド線。
+    Grid,
 }
 
 /// 図形挿入コマンドが作る図形 (§4.2)。

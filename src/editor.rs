@@ -14,13 +14,13 @@ use crate::hint::{self, Hint, HintOutcome, HintState};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
 use crate::input::{
-    Command, Motion, Operator, Outcome, Parser, PasteHandle, ShapeKind, SimpleAction, Target,
-    TransformVerb,
+    Command, Display, Motion, Operator, Outcome, Parser, PasteHandle, ShapeKind, SimpleAction,
+    Target, TransformVerb,
 };
 use crate::mode::Mode;
 use crate::svg;
 
-/// グリッド幅の既定値 (§3.3)。`:set grid=N` で変更する (M4)。
+/// グリッド幅の既定値 (§3.3)。`:set gridwidth=N` で変更する。
 pub const DEFAULT_GRID: f64 = 8.0;
 
 /// ヤンクしたオブジェクトの控え。
@@ -237,7 +237,12 @@ pub struct Editor {
     /// 以後に描くものへ与えるスタイル (§4.4)。`:fill` `:stroke` を対象なしで
     /// 実行すると、ここが変わる。
     pub default_style: Style,
-    /// カーソルからの相対目盛りを表示するか (§6)。`:set ruler` で切り替える。
+    /// グリッド線を描くか (§6)。`:set grid` / `zg` で切り替える。
+    ///
+    /// スナップの幅 (`grid`) とは別の設定。vim が `number` (真偽) と
+    /// `numberwidth` (値) を分けているのと同じ形。
+    pub show_grid: bool,
+    /// カーソルからの相対目盛りを表示するか (§6)。`:set ruler` / `zr` で切り替える。
     ///
     /// 格子は規則的なので、いくつ離れているか読めれば `15j` で正確に動ける。
     /// vim の `relativenumber` と同じ役目。
@@ -274,6 +279,7 @@ impl Default for Editor {
             awaiting_register: None,
             hint: None,
             default_style: Style::default(),
+            show_grid: true,
             relative_ruler: false,
             register: None,
             draw: None,
@@ -416,6 +422,10 @@ impl Editor {
                 self.leave_visual();
             }
             SimpleAction::RestoreSelection => self.restore_selection(),
+            SimpleAction::Toggle(display) => match display {
+                Display::Ruler => self.relative_ruler = !self.relative_ruler,
+                Display::Grid => self.show_grid = !self.show_grid,
+            },
             SimpleAction::ScaleUniform { grow } => {
                 self.adjust_scale_uniform(if grow { 1.0 } else { -1.0 }, count);
             }
@@ -1378,41 +1388,47 @@ impl Editor {
         }
     }
 
-    /// `:set grid=N` — エディタの設定 (§4.4)。
+    /// `:set` — エディタの設定 (§4.4)。
     ///
     /// ドキュメントの編集ではないので履歴には積まない (vim の `:set` も undo できない)。
     fn set_option(&mut self, argument: Option<&str>) {
+        const USAGE: &str = "usage: :set gridwidth=N | :set [no]grid[!] | :set [no]ruler[!]";
         let Some(argument) = argument.map(str::trim).filter(|a| !a.is_empty()) else {
-            self.report_error("usage: :set grid=N | :set ruler | :set noruler");
+            self.report_error(USAGE);
             return;
         };
-        // 値を取らない真偽の設定は `ruler` / `noruler` の形で書く (vim と同じ)。
-        match argument {
-            "ruler" => {
-                self.relative_ruler = true;
-                return;
+        // 値を取る設定。真偽の設定と名前が衝突しないよう、幅は `gridwidth` と呼ぶ。
+        if let Some((name, value)) = argument.split_once('=') {
+            match name.trim() {
+                "gridwidth" => match value.trim().parse::<f64>() {
+                    Ok(width) if width > 0.0 => {
+                        self.grid = width;
+                        // 新しい格子の交点へ吸着し直す。
+                        self.cursor = self.clamp_to_grid(self.cursor);
+                    }
+                    _ => self.report_error("gridwidth must be a positive number"),
+                },
+                other => self.report_error(format!("unknown option: {other}")),
             }
-            "noruler" => {
-                self.relative_ruler = false;
-                return;
-            }
-            _ => {}
+            return;
         }
-        let Some((name, value)) = argument.split_once('=') else {
-            self.report_error(format!("unknown option: {argument}"));
-            return;
-        };
-        match name.trim() {
-            "grid" => match value.trim().parse::<f64>() {
-                Ok(grid) if grid > 0.0 => {
-                    self.grid = grid;
-                    // 新しい格子の交点へ吸着し直す。
-                    self.cursor = self.clamp_to_grid(self.cursor);
-                }
-                _ => self.report_error("grid must be a positive number"),
+        // 真偽の設定。`opt` / `noopt` / `opt!` の3つの形を受ける (vim と同じ)。
+        let (name, action) = match argument.strip_suffix('!') {
+            Some(name) => (name, BoolOption::Toggle),
+            None => match argument.strip_prefix("no") {
+                Some(name) => (name, BoolOption::Off),
+                None => (argument, BoolOption::On),
             },
-            other => self.report_error(format!("unknown option: {other}")),
-        }
+        };
+        let flag = match name {
+            "grid" => &mut self.show_grid,
+            "ruler" => &mut self.relative_ruler,
+            _ => {
+                self.report_error(format!("unknown option: {argument}"));
+                return;
+            }
+        };
+        *flag = action.apply(*flag);
     }
 
     /// `:e file.svg` — SVG を読み込む (§4.4)。
@@ -1709,6 +1725,24 @@ fn point_bounds(point: Point) -> Rect {
     Rect::new(point.x, point.y, point.x, point.y)
 }
 
+/// 真偽の設定をどう変えるか (§4.4)。`opt` / `noopt` / `opt!` に対応する。
+#[derive(Debug, Clone, Copy)]
+enum BoolOption {
+    On,
+    Off,
+    Toggle,
+}
+
+impl BoolOption {
+    fn apply(self, current: bool) -> bool {
+        match self {
+            Self::On => true,
+            Self::Off => false,
+            Self::Toggle => !current,
+        }
+    }
+}
+
 /// `#RRGGBB` を読む (§4.4)。
 fn parse_color(text: &str) -> Option<Color> {
     let hex = text.trim().strip_prefix('#')?;
@@ -1755,7 +1789,7 @@ mod tests {
     }
 
     /// vim風記法の文字列を順に食わせる。
-    fn feed(editor: &mut Editor, keys: &str) {
+    pub(super) fn feed(editor: &mut Editor, keys: &str) {
         for key in Key::parse_seq(keys).unwrap() {
             editor.feed_key(key);
         }
@@ -1880,13 +1914,13 @@ mod tests {
 
     #[test]
     fn グリッドを広げてもwの着地点で掴める() {
-        // 許容半径を既定値で固定していた頃は、`:set grid=32` のあと `w` で飛んだ先が
+        // 許容半径を既定値で固定していた頃は、`:set gridwidth=32` のあと `w` で飛んだ先が
         // 対象から 16px 離れ、`x` が黙って空振りしていた。
         for width in [8.0_f64, 16.0, 32.0, 64.0] {
             let mut editor =
                 editor_with_shapes(vec![Shape::rect(Rect::new(80.0, 80.0, 160.0, 160.0))]);
             editor.cursor = Point::new(8.0, 8.0);
-            feed(&mut editor, &format!(":set grid={width}<CR>w"));
+            feed(&mut editor, &format!(":set gridwidth={width}<CR>w"));
             feed(&mut editor, "x");
             assert_eq!(
                 editor.document.object_count(),
@@ -3377,12 +3411,12 @@ mod tests {
     #[test]
     fn setでグリッド幅を変えられる() {
         let mut editor = Editor::default();
-        feed(&mut editor, ":set grid=16<CR>");
+        feed(&mut editor, ":set gridwidth=16<CR>");
         assert_eq!(editor.grid, 16.0);
         feed(&mut editor, "l");
         assert_eq!(editor.cursor().x % 16.0, 0.0);
 
-        feed(&mut editor, ":set grid=0<CR>");
+        feed(&mut editor, ":set gridwidth=0<CR>");
         assert!(editor.message().is_some_and(|m| m.is_error));
         assert_eq!(editor.grid, 16.0, "不正な値では変えない");
     }
@@ -3530,5 +3564,66 @@ mod tests {
         feed(&mut editor, ":wq /nonexistent-dir-for-vink/out.svg<CR>");
         assert!(!editor.should_quit());
         assert!(editor.message().is_some_and(|m| m.is_error));
+    }
+}
+
+#[cfg(test)]
+mod display_option_tests {
+    use super::tests::feed;
+    use super::*;
+
+    #[test]
+    fn gridwidthは幅だけを変え表示は変えない() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":set gridwidth=16<CR>");
+        assert_eq!(editor.grid, 16.0);
+        assert!(editor.show_grid, "幅を変えても線は出たまま");
+    }
+
+    #[test]
+    fn 真偽の設定は3つの形を受ける() {
+        // `opt` / `noopt` / `opt!` は vim と同じ形。
+        for (option, read) in [
+            ("grid", (|e: &Editor| e.show_grid) as fn(&Editor) -> bool),
+            ("ruler", |e: &Editor| e.relative_ruler),
+        ] {
+            let mut editor = Editor::default();
+            feed(&mut editor, &format!(":set {option}<CR>"));
+            assert!(read(&editor), "{option} を on にできない");
+            feed(&mut editor, &format!(":set no{option}<CR>"));
+            assert!(!read(&editor), "no{option} で off にできない");
+            feed(&mut editor, &format!(":set {option}!<CR>"));
+            assert!(read(&editor), "{option}! で戻せない");
+            feed(&mut editor, &format!(":set {option}!<CR>"));
+            assert!(!read(&editor), "{option}! でもう一度切り替わらない");
+        }
+    }
+
+    #[test]
+    fn zrとzgで表示を切り替える() {
+        let mut editor = Editor::default();
+        assert!(editor.show_grid && !editor.relative_ruler, "既定の状態");
+
+        feed(&mut editor, "zr");
+        assert!(editor.relative_ruler, "zr で相対目盛りが出る");
+        feed(&mut editor, "zr");
+        assert!(!editor.relative_ruler, "zr でもう一度消える");
+
+        feed(&mut editor, "zg");
+        assert!(!editor.show_grid, "zg でグリッド線が消える");
+        feed(&mut editor, "zg");
+        assert!(editor.show_grid, "zg でもう一度出る");
+    }
+
+    #[test]
+    fn 知らない設定はエラーにする() {
+        for line in [":set nosuch<CR>", ":set nosuch!<CR>", ":set nosuch=1<CR>"] {
+            let mut editor = Editor::default();
+            feed(&mut editor, line);
+            assert!(
+                editor.message().is_some_and(|m| m.is_error),
+                "{line} がエラーにならない"
+            );
+        }
     }
 }

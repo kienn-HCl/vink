@@ -6,7 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::command::{MotionKind, Operator, PasteHandle, ShapeKind, SimpleAction, TransformVerb};
+use super::command::{
+    Display, MotionKind, Operator, PasteHandle, ShapeKind, SimpleAction, TransformVerb,
+};
 use super::key::{Key, KeyParseError};
 use crate::mode::Mode;
 
@@ -177,6 +179,9 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("v", Bind::Simple(SimpleAction::VisualTouch)),
     ("<C-v>", Bind::Simple(SimpleAction::VisualBlock)),
     ("gv", Bind::Simple(SimpleAction::RestoreSelection)),
+    // 表示の切り替え。`z` はビュー操作の接頭辞 (§4.1)。
+    ("zr", Bind::Simple(SimpleAction::Toggle(Display::Ruler))),
+    ("zg", Bind::Simple(SimpleAction::Toggle(Display::Grid))),
     // 変形中だけ意味を持つ。変形していないときは何も起きない。
     ("+", Bind::Simple(SimpleAction::ScaleUniform { grow: true })),
     (
