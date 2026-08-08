@@ -22,6 +22,12 @@ pub enum KeyCode {
     Enter,
     Backspace,
     Tab,
+    /// Shift-Tab。`Key` が Shift を持たないので、別のキーとして扱う。
+    /// 文字キーの Shift は `Char` に畳み込まれている (`G` と `g` が別) ため、
+    /// 名前つきキーにだけこの扱いが要る。
+    BackTab,
+    Up,
+    Down,
 }
 
 impl Key {
@@ -107,6 +113,9 @@ impl Key {
             "CR" | "Enter" => KeyCode::Enter,
             "BS" => KeyCode::Backspace,
             "Tab" => KeyCode::Tab,
+            "S-Tab" => KeyCode::BackTab,
+            "Up" => KeyCode::Up,
+            "Down" => KeyCode::Down,
             "Space" => KeyCode::Char(' '),
             "lt" => KeyCode::Char('<'),
             _ => return None,
@@ -131,6 +140,9 @@ impl fmt::Display for Key {
             KeyCode::Enter => f.write_str("<CR>"),
             KeyCode::Backspace => f.write_str("<BS>"),
             KeyCode::Tab => f.write_str("<Tab>"),
+            KeyCode::BackTab => f.write_str("<S-Tab>"),
+            KeyCode::Up => f.write_str("<Up>"),
+            KeyCode::Down => f.write_str("<Down>"),
         }
     }
 }

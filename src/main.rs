@@ -3,6 +3,7 @@
 //! 仕様は `vink-spec.md` を参照。現在の実装範囲は M5 (vimの果実) まで。
 
 mod app;
+mod cmdline;
 mod document;
 mod editor;
 mod hint;

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use vello::kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
 use vello::peniko::Color;
 
+use crate::cmdline::{self, CommandLine};
 use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
 use crate::hint::{self, Hint, HintOutcome, HintState};
 use crate::history::{Command as EditCommand, CommandKind, History};
@@ -296,8 +297,8 @@ pub struct Editor {
     pub relative_ruler: bool,
     register: Option<Register>,
     draw: Option<DrawState>,
-    /// コマンドラインモードで入力中の文字列 (`:` は含まない)。
-    command_line: String,
+    /// コマンドラインの入力状態 — 文字列・履歴・補完 (§4.4)。
+    command_line: CommandLine,
     message: Option<Message>,
     quit: bool,
 }
@@ -327,7 +328,7 @@ impl Default for Editor {
             relative_ruler: false,
             register: None,
             draw: None,
-            command_line: String::new(),
+            command_line: CommandLine::default(),
             message: None,
             quit: false,
         };
@@ -348,7 +349,12 @@ impl Editor {
 
     /// コマンドラインモードで入力中の文字列。
     pub fn command_line(&self) -> &str {
-        &self.command_line
+        self.command_line.text()
+    }
+
+    /// コマンドラインの補完候補と、いま当たっている位置 (§6)。
+    pub fn command_candidates(&self) -> Option<(&[String], usize)> {
+        self.command_line.candidates()
     }
 
     /// 確定済みの図形。まだドキュメントには入っていないので、描画だけする。
@@ -445,7 +451,7 @@ impl Editor {
             SimpleAction::EnterMode(Mode::Draw) => self.start_path(),
             SimpleAction::EnterMode(Mode::Command) => {
                 self.mode = Mode::Command;
-                self.command_line.clear();
+                self.command_line.open();
             }
             SimpleAction::EnterMode(_) => {}
             SimpleAction::PlaceVertex => self.place_vertex(),
@@ -1329,23 +1335,29 @@ impl Editor {
     // --- コマンドラインモード (§4.4) ---
 
     fn feed_command_line(&mut self, key: Key) {
-        match key.code {
-            KeyCode::Esc => {
+        match (key.code, key.ctrl) {
+            (KeyCode::Esc, _) => {
                 self.mode = Mode::Normal;
                 self.command_line.clear();
             }
-            KeyCode::Enter => {
-                let line = std::mem::take(&mut self.command_line);
+            (KeyCode::Enter, _) => {
+                let line = self.command_line.take();
                 self.mode = Mode::Normal;
                 self.execute(&line);
             }
-            KeyCode::Backspace => {
+            (KeyCode::Backspace, _) => {
                 // 空の状態でさらに消すと、コマンドライン自体を抜ける (vim と同じ)。
-                if self.command_line.pop().is_none() {
+                if !self.command_line.backspace() {
                     self.mode = Mode::Normal;
                 }
             }
-            KeyCode::Char(c) if !key.ctrl => self.command_line.push(c),
+            // 履歴。打ちかけの文字列を接頭辞として絞り込む (§4.4)。
+            (KeyCode::Up, _) | (KeyCode::Char('p'), true) => self.command_line.browse(true),
+            (KeyCode::Down, _) | (KeyCode::Char('n'), true) => self.command_line.browse(false),
+            // 補完。同じキーを続けて押すと候補を順に送る。
+            (KeyCode::Tab, _) => self.command_line.complete(true, &cmdline::read_dir),
+            (KeyCode::BackTab, _) => self.command_line.complete(false, &cmdline::read_dir),
+            (KeyCode::Char(c), false) => self.command_line.push(c),
             _ => {}
         }
     }
@@ -3688,5 +3700,73 @@ mod display_option_tests {
                 "{line} がエラーにならない"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use super::tests::feed;
+    use super::*;
+
+    #[test]
+    fn 実行した行を遡れる() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":set ruler<CR>");
+        feed(&mut editor, ":set noruler<CR>");
+        feed(&mut editor, ":<Up>");
+        assert_eq!(editor.command_line(), "set noruler");
+        feed(&mut editor, "<Up>");
+        assert_eq!(editor.command_line(), "set ruler");
+        feed(&mut editor, "<Down>");
+        assert_eq!(editor.command_line(), "set noruler");
+    }
+
+    #[test]
+    fn ctrlpとctrlnでも遡れる() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":set ruler<CR>");
+        feed(&mut editor, ":<C-p>");
+        assert_eq!(editor.command_line(), "set ruler");
+        feed(&mut editor, "<C-n>");
+        assert_eq!(editor.command_line(), "", "打ちかけの行へ戻る");
+    }
+
+    #[test]
+    fn 遡った行をそのまま実行できる() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":set ruler<CR>");
+        assert!(editor.relative_ruler);
+        feed(&mut editor, ":set noruler<CR>");
+        assert!(!editor.relative_ruler);
+        feed(&mut editor, ":<Up><Up><CR>");
+        assert!(editor.relative_ruler, "遡った `:set ruler` が効く");
+    }
+
+    #[test]
+    fn tabでコマンド名を補完する() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":res<Tab>");
+        assert_eq!(editor.command_line(), "resize");
+    }
+
+    #[test]
+    fn 補完候補が複数なら並べて出す() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":e<Tab>");
+        let (candidates, at) = editor.command_candidates().expect("複数あるはず");
+        assert!(candidates.len() > 1);
+        assert_eq!(candidates[at], editor.command_line());
+        // 逆送りもできる。先頭から戻ると末尾へ回る
+        let len = candidates.len();
+        feed(&mut editor, "<S-Tab>");
+        let (_, back) = editor.command_candidates().unwrap();
+        assert_eq!(back, len - 1);
+    }
+
+    #[test]
+    fn 補完してから実行できる() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":res<Tab> 400x300<CR>");
+        assert_eq!(editor.document.canvas, Size::new(400.0, 300.0));
     }
 }

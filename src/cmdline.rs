@@ -1,0 +1,464 @@
+//! コマンドラインの入力状態 — 履歴と補完 (仕様書 §4.4)。
+//!
+//! 入力中の文字列そのものと、履歴を遡っている最中の位置、補完の候補を持つ。
+//! 実行そのものは [`crate::editor`] が引き受ける。
+
+use std::path::Path;
+
+/// `:` で実行できるコマンドの名前。補完の候補になる。
+///
+/// キーマップと違い表から構築できないので、ここに並べる。`Editor::execute` に
+/// 腕を足したらここにも書き足す。
+pub const COMMANDS: &[&str] = &[
+    "background",
+    "e",
+    "e!",
+    "enew",
+    "enew!",
+    "fill",
+    "move",
+    "nobackground",
+    "q",
+    "q!",
+    "resize",
+    "rotate",
+    "scale",
+    "set",
+    "source",
+    "stroke",
+    "w",
+    "wq",
+    "x",
+];
+
+/// ファイル名を引数に取るコマンド。補完でパスを探しに行く。
+const TAKES_PATH: &[&str] = &["w", "e", "e!", "background", "source"];
+
+/// 補完の候補と、いま何番目を当てているか。
+#[derive(Debug, Clone)]
+struct Completion {
+    /// 補われない部分。候補はこの後ろに繋ぐ。
+    prefix: String,
+    candidates: Vec<String>,
+    at: usize,
+}
+
+/// 履歴を遡っている最中の状態。
+#[derive(Debug, Clone)]
+struct Browsing {
+    /// 遡り始めたときの入力。絞り込みの接頭辞であり、最新側へ戻ったときに復帰する。
+    typed: String,
+    /// `matches` の何番目にいるか。
+    at: usize,
+    /// `typed` を接頭辞に持つ履歴の位置を、新しい順に並べたもの。
+    matches: Vec<usize>,
+}
+
+#[derive(Debug, Default)]
+pub struct CommandLine {
+    /// 入力中の文字列 (`:` は含まない)。
+    text: String,
+    /// 実行した行を古い順に。セッション内だけで保持し、ファイルには残さない (§9)。
+    history: Vec<String>,
+    browsing: Option<Browsing>,
+    completion: Option<Completion>,
+}
+
+impl CommandLine {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// 表示する補完候補と、いま当たっている位置。候補が1つ以下なら出さない。
+    pub fn candidates(&self) -> Option<(&[String], usize)> {
+        let completion = self.completion.as_ref()?;
+        (completion.candidates.len() > 1)
+            .then_some((completion.candidates.as_slice(), completion.at))
+    }
+
+    /// `:` を押して入力を始める。
+    pub fn open(&mut self) {
+        self.text.clear();
+        self.browsing = None;
+        self.completion = None;
+    }
+
+    /// 文字を打つ。履歴を遡っている最中なら、そこから編集を続ける。
+    pub fn push(&mut self, c: char) {
+        self.browsing = None;
+        self.completion = None;
+        self.text.push(c);
+    }
+
+    /// 1文字消す。空だったら `false` を返す (呼び出し側がモードを抜ける)。
+    pub fn backspace(&mut self) -> bool {
+        self.browsing = None;
+        self.completion = None;
+        self.text.pop().is_some()
+    }
+
+    /// 実行する行を取り出す。空でなければ履歴へ積む。
+    pub fn take(&mut self) -> String {
+        self.browsing = None;
+        self.completion = None;
+        let line = std::mem::take(&mut self.text);
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            // 同じ行が連続で並ばないようにする (vim と同じ)。
+            if self.history.last().map(String::as_str) != Some(trimmed) {
+                self.history.push(trimmed.to_owned());
+            }
+        }
+        line
+    }
+
+    /// 入力を捨てる。
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.browsing = None;
+        self.completion = None;
+    }
+
+    /// 履歴を1つ遡る / 戻る。打ちかけの文字列を接頭辞として絞り込む (§4.4)。
+    pub fn browse(&mut self, older: bool) {
+        self.completion = None;
+        let browsing = self.browsing.get_or_insert_with(|| {
+            let typed = self.text.clone();
+            let matches = (0..self.history.len())
+                .rev()
+                .filter(|&i| self.history[i].starts_with(&typed))
+                .collect();
+            Browsing {
+                typed,
+                at: usize::MAX,
+                matches,
+            }
+        });
+        if browsing.matches.is_empty() {
+            return;
+        }
+        // `usize::MAX` は「まだ履歴に入っていない (打ちかけの行)」を表す。
+        browsing.at = match (older, browsing.at) {
+            (true, usize::MAX) => 0,
+            (true, at) => (at + 1).min(browsing.matches.len() - 1),
+            (false, usize::MAX) => return,
+            (false, 0) => usize::MAX,
+            (false, at) => at - 1,
+        };
+        self.text = match browsing.at {
+            usize::MAX => browsing.typed.clone(),
+            at => self.history[browsing.matches[at]].clone(),
+        };
+    }
+
+    /// 補完する。同じキーを続けて押すと候補を順に送る (§4.4)。
+    ///
+    /// `list_dir` はディレクトリの中身を返す関数。テストから差し替えられるように
+    /// 引数で受ける。
+    pub fn complete(&mut self, forward: bool, list_dir: &dyn Fn(&Path) -> Vec<Entry>) {
+        self.browsing = None;
+        if let Some(completion) = self.completion.as_mut() {
+            let len = completion.candidates.len();
+            if len == 0 {
+                return;
+            }
+            completion.at = if forward {
+                (completion.at + 1) % len
+            } else {
+                (completion.at + len - 1) % len
+            };
+            self.text = format!(
+                "{}{}",
+                completion.prefix, completion.candidates[completion.at]
+            );
+            return;
+        }
+
+        let (prefix, stem) = split_for_completion(&self.text);
+        let (prefix, stem) = (prefix.to_owned(), stem.to_owned());
+        let candidates = match command_of(&prefix) {
+            // 最初の語はコマンド名。
+            None => command_candidates(&stem),
+            // ファイル名を取るコマンドの引数だけパスを探す。数値や色を取る
+            // コマンドで、まわりのファイルが並んでも邪魔なだけなので。
+            Some(name) if TAKES_PATH.contains(&name) => path_candidates(&stem, list_dir),
+            Some(_) => Vec::new(),
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let at = if forward { 0 } else { candidates.len() - 1 };
+        self.text = format!("{prefix}{}", candidates[at]);
+        self.completion = Some(Completion {
+            prefix,
+            candidates,
+            at,
+        });
+    }
+}
+
+/// 入力を「補わない部分」と「補う部分」に分ける。
+///
+/// 最初の語はコマンド名なので、空白より前だけなら全体が補う対象。空白があれば
+/// 以降が引数で、そこを補う。
+fn split_for_completion(text: &str) -> (&str, &str) {
+    match text.rfind(char::is_whitespace) {
+        Some(i) => text.split_at(i + 1),
+        None => ("", text),
+    }
+}
+
+/// 補わない部分からコマンド名を取り出す。まだコマンド名を打っている途中なら `None`。
+fn command_of(prefix: &str) -> Option<&str> {
+    let name = prefix.split_whitespace().next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+fn command_candidates(stem: &str) -> Vec<String> {
+    COMMANDS
+        .iter()
+        .filter(|name| name.starts_with(stem))
+        .map(|name| (*name).to_owned())
+        .collect()
+}
+
+/// ディレクトリの中身1つ。
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// ファイルパスの候補。打ちかけのパスを含むディレクトリを見る。
+fn path_candidates(stem: &str, list_dir: &dyn Fn(&Path) -> Vec<Entry>) -> Vec<String> {
+    let (dir, file) = match stem.rfind('/') {
+        Some(i) => (&stem[..=i], &stem[i + 1..]),
+        None => ("", stem),
+    };
+    let base = if dir.is_empty() { "." } else { dir };
+    let mut candidates: Vec<String> = list_dir(Path::new(base))
+        .into_iter()
+        .filter(|entry| entry.name.starts_with(file))
+        .map(|entry| {
+            // ディレクトリは末尾に `/` を付けて、そのまま掘り進められるようにする。
+            let suffix = if entry.is_dir { "/" } else { "" };
+            format!("{dir}{}{suffix}", entry.name)
+        })
+        .collect();
+    candidates.sort();
+    candidates
+}
+
+/// 実際のディレクトリを読む。`complete` の既定の引数。
+///
+/// ファイルシステムに触るのはここだけ。補完の組み立ては引数で受けた一覧だけを見る。
+pub fn read_dir(dir: &Path) -> Vec<Entry> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            Some(Entry {
+                name: entry.file_name().to_str()?.to_owned(),
+                is_dir: entry.file_type().ok()?.is_dir(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line_with_history(history: &[&str]) -> CommandLine {
+        let mut line = CommandLine::default();
+        for entry in history {
+            line.open();
+            for c in entry.chars() {
+                line.push(c);
+            }
+            line.take();
+        }
+        line
+    }
+
+    fn type_text(line: &mut CommandLine, text: &str) {
+        for c in text.chars() {
+            line.push(c);
+        }
+    }
+
+    /// テスト用のディレクトリ。実際のファイルシステムを見に行かない。
+    pub(super) fn fake_dir(_: &Path) -> Vec<Entry> {
+        ["alpha.svg", "beta.svg", "note.txt"]
+            .into_iter()
+            .map(|name| Entry {
+                name: name.to_owned(),
+                is_dir: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn 実行した行が履歴に積まれる() {
+        let line = line_with_history(&["w a.svg", "q"]);
+        assert_eq!(line.history, vec!["w a.svg", "q"]);
+    }
+
+    #[test]
+    fn 空行と連続する同じ行は積まない() {
+        let mut line = line_with_history(&["q"]);
+        line.open();
+        line.take();
+        line.open();
+        type_text(&mut line, "q");
+        line.take();
+        assert_eq!(line.history, vec!["q"]);
+    }
+
+    #[test]
+    fn 履歴を新しい順に遡る() {
+        let mut line = line_with_history(&["w a.svg", "q", "set ruler"]);
+        line.open();
+        line.browse(true);
+        assert_eq!(line.text(), "set ruler");
+        line.browse(true);
+        assert_eq!(line.text(), "q");
+        line.browse(true);
+        assert_eq!(line.text(), "w a.svg");
+        // これ以上は遡らない
+        line.browse(true);
+        assert_eq!(line.text(), "w a.svg");
+    }
+
+    #[test]
+    fn 遡ってから戻ると打ちかけの行に返る() {
+        let mut line = line_with_history(&["q", "w a.svg"]);
+        line.open();
+        type_text(&mut line, "se");
+        line.browse(true);
+        line.browse(false);
+        assert_eq!(line.text(), "se", "打ちかけの行へ戻る");
+    }
+
+    #[test]
+    fn 打ちかけの文字列で絞り込む() {
+        let mut line = line_with_history(&["w a.svg", "q", "w b.svg"]);
+        line.open();
+        type_text(&mut line, "w ");
+        line.browse(true);
+        assert_eq!(line.text(), "w b.svg");
+        line.browse(true);
+        assert_eq!(line.text(), "w a.svg", "q は接頭辞が違うので飛ばす");
+    }
+
+    #[test]
+    fn コマンド名を補完する() {
+        let mut line = CommandLine::default();
+        line.open();
+        type_text(&mut line, "en");
+        line.complete(true, &fake_dir);
+        assert_eq!(line.text(), "enew");
+        line.complete(true, &fake_dir);
+        assert_eq!(line.text(), "enew!");
+        // 一周する
+        line.complete(true, &fake_dir);
+        assert_eq!(line.text(), "enew");
+    }
+
+    #[test]
+    fn 逆向きにも送れる() {
+        let mut line = CommandLine::default();
+        line.open();
+        type_text(&mut line, "en");
+        line.complete(false, &fake_dir);
+        assert_eq!(line.text(), "enew!", "後ろから当たる");
+    }
+
+    #[test]
+    fn 候補が1つなら確定する() {
+        let mut line = CommandLine::default();
+        line.open();
+        type_text(&mut line, "res");
+        line.complete(true, &fake_dir);
+        assert_eq!(line.text(), "resize");
+        assert!(line.candidates().is_none(), "1つだけなら並べない");
+    }
+
+    #[test]
+    fn 該当しなければ何もしない() {
+        let mut line = CommandLine::default();
+        line.open();
+        type_text(&mut line, "zzz");
+        line.complete(true, &fake_dir);
+        assert_eq!(line.text(), "zzz");
+    }
+
+    #[test]
+    fn 引数の位置ではファイル名を補完する() {
+        let mut line = CommandLine::default();
+        line.open();
+        type_text(&mut line, "w a");
+        line.complete(true, &fake_dir);
+        assert_eq!(line.text(), "w alpha.svg");
+    }
+
+    #[test]
+    fn 補完候補は複数のとき並べて出す() {
+        let mut line = CommandLine::default();
+        line.open();
+        type_text(&mut line, "e");
+        line.complete(true, &fake_dir);
+        let (candidates, at) = line.candidates().expect("複数あるはず");
+        assert!(candidates.contains(&"enew".to_owned()));
+        assert_eq!(candidates[at], line.text());
+    }
+
+    #[test]
+    fn 文字を打つと補完も履歴も打ち切る() {
+        let mut line = line_with_history(&["q"]);
+        line.open();
+        line.browse(true);
+        assert_eq!(line.text(), "q");
+        line.push('!');
+        assert_eq!(line.text(), "q!");
+        // 続けて遡ると、いまの入力を接頭辞に取り直す
+        line.browse(true);
+        assert_eq!(line.text(), "q!", "q! で始まる履歴は無い");
+    }
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::tests::*;
+    use super::*;
+
+    #[test]
+    fn ファイル名を取らないコマンドの引数は補完しない() {
+        // `:set gr<Tab>` でまわりのファイルが並んでも邪魔なだけ。
+        let mut line = CommandLine::default();
+        line.open();
+        for c in "set a".chars() {
+            line.push(c);
+        }
+        line.complete(true, &fake_dir);
+        assert_eq!(line.text(), "set a");
+    }
+
+    #[test]
+    fn ディレクトリは末尾にスラッシュが付く() {
+        let list = |_: &Path| {
+            vec![Entry {
+                name: "assets".to_owned(),
+                is_dir: true,
+            }]
+        };
+        let mut line = CommandLine::default();
+        line.open();
+        for c in "e ".chars() {
+            line.push(c);
+        }
+        line.complete(true, &list);
+        assert_eq!(line.text(), "e assets/", "掘り進められる形になる");
+    }
+}

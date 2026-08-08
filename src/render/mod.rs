@@ -383,6 +383,44 @@ impl Painter {
         );
     }
 
+    /// コマンドラインの補完候補を、コマンドラインの上に1行で並べる (§6)。
+    ///
+    /// いま当たっている候補だけ色を変える。候補が1つしかないときは出さない
+    /// (補って確定するだけなので、並べる意味がない)。
+    fn draw_completion(
+        &self,
+        scene: &mut Scene,
+        editor: &Editor,
+        status_top: f64,
+        status_height: f64,
+        scale: f64,
+    ) {
+        let Some((candidates, at)) = editor.command_candidates() else {
+            return;
+        };
+        let size = STATUS_FONT_SIZE * scale;
+        let top = status_top - status_height;
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            self.theme.status_background,
+            None,
+            &Rect::new(0.0, top, f64::from(u16::MAX), status_top),
+        );
+        let baseline = self.font.centered_baseline(top, status_height, size);
+        let mut x = STATUS_PADDING * scale;
+        for (i, candidate) in candidates.iter().enumerate() {
+            let color = if i == at {
+                self.theme.status_mode
+            } else {
+                self.theme.status_foreground
+            };
+            self.font
+                .draw(scene, candidate, Point::new(x, baseline), size, color);
+            x += self.font.width(candidate, size) + self.font.width("  ", size);
+        }
+    }
+
     /// キャンバス面とグリッド (§3.3, §6)。
     fn draw_canvas(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport) {
         let top_left = viewport.to_screen(Point::ZERO);
@@ -470,21 +508,25 @@ impl Painter {
 
         let size = STATUS_FONT_SIZE * scale;
         let baseline = self.font.centered_baseline(top, height, size);
+        if editor.mode == Mode::Command {
+            // 末尾の `_` は入力位置。カーソル点滅は持っていない。
+            self.font.draw(
+                scene,
+                &format!(":{}_", editor.command_line()),
+                Point::new(STATUS_PADDING * scale, baseline),
+                size,
+                self.theme.status_foreground,
+            );
+            self.draw_completion(scene, editor, top, height, scale);
+            return;
+        }
+
         let mut x = STATUS_PADDING * scale;
         let mut put = |text: &str, color: Color| {
             self.font
                 .draw(scene, text, Point::new(x, baseline), size, color);
             x += self.font.width(text, size);
         };
-
-        if editor.mode == Mode::Command {
-            // 末尾の `_` は入力位置。カーソル点滅は持っていない。
-            put(
-                &format!(":{}_", editor.command_line()),
-                self.theme.status_foreground,
-            );
-            return;
-        }
 
         put(editor.mode.label(), self.theme.status_mode);
         // 変形中は、いまの量をモードの隣に出す。

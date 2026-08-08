@@ -17,7 +17,10 @@ pub fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Option<Key> {
         WinitKey::Named(NamedKey::Escape) => KeyCode::Esc,
         WinitKey::Named(NamedKey::Enter) => KeyCode::Enter,
         WinitKey::Named(NamedKey::Backspace) => KeyCode::Backspace,
+        WinitKey::Named(NamedKey::Tab) if modifiers.shift_key() => KeyCode::BackTab,
         WinitKey::Named(NamedKey::Tab) => KeyCode::Tab,
+        WinitKey::Named(NamedKey::ArrowUp) => KeyCode::Up,
+        WinitKey::Named(NamedKey::ArrowDown) => KeyCode::Down,
         WinitKey::Named(NamedKey::Space) => KeyCode::Char(' '),
         WinitKey::Character(s) => {
             let mut chars = s.chars();
