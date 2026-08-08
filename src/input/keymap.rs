@@ -184,7 +184,7 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
         Bind::Simple(SimpleAction::ScaleUniform { grow: false }),
     ),
     ("<CR>", Bind::Simple(SimpleAction::ConfirmTransform)),
-    ("<Esc>", Bind::Simple(SimpleAction::CancelTransform)),
+    ("<Esc>", Bind::Simple(SimpleAction::ConfirmTransform)),
 ];
 
 /// ビジュアルモードの割り当て (§4.3)。

@@ -143,10 +143,12 @@ pub enum SimpleAction {
     MacroPlay,
     /// 変形中の `+` / `-` — 縦横まとめて拡大・縮小する (§4.1)。
     ScaleUniform { grow: bool },
-    /// 変形中の `Enter` — 変形を確定する。
+    /// 変形中の `ESC` / `Enter` — 変形を確定する。
+    ///
+    /// 取り消しは `u` に任せる。量を調整したあとはほぼ必ず残したいので、確定に
+    /// 余分な1打鍵を要求しない。ドローモードの `ESC` が「確定してノーマルへ」で
+    /// あるのとも揃う (§9)。
     ConfirmTransform,
-    /// 変形中の `ESC` — 変形を取り消す。
-    CancelTransform,
     /// ドローモードの `Space` — カーソル位置に頂点を打つ (§4.2)。
     PlaceVertex,
     /// ドローモードの `Backspace` — 直前の頂点を取り消す (§4.2)。

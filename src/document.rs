@@ -44,6 +44,89 @@ impl Default for Style {
     }
 }
 
+/// 回転を持つ矩形 (§3.1)。
+///
+/// 軸平行な `rect` を、その中心まわりに `rotation` ラジアン回した形。SVG では
+/// `<rect>` に `transform="rotate(...)"` を添えて表す。楕円が回転を持てるのと
+/// 揃えてあり、回転させても他のツールで矩形として編集できる。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RotatedRect {
+    pub rect: Rect,
+    pub rotation: f64,
+}
+
+impl RotatedRect {
+    pub fn new(rect: Rect, rotation: f64) -> Self {
+        Self { rect, rotation }
+    }
+
+    pub fn center(self) -> Point {
+        self.rect.center()
+    }
+
+    /// 軸平行な `rect` を実際の位置へ運ぶ変換。
+    pub fn affine(self) -> Affine {
+        Affine::rotate_about(self.rotation, self.center())
+    }
+
+    /// 4つの角。回転を適用した実際の位置で返す。
+    pub fn corners(self) -> [Point; 4] {
+        let affine = self.affine();
+        let r = self.rect;
+        [
+            affine * Point::new(r.x0, r.y0),
+            affine * Point::new(r.x1, r.y0),
+            affine * Point::new(r.x1, r.y1),
+            affine * Point::new(r.x0, r.y1),
+        ]
+    }
+
+    pub fn bounding_box(self) -> Rect {
+        let corners = self.corners();
+        corners
+            .iter()
+            .skip(1)
+            .fold(Rect::from_points(corners[0], corners[0]), |acc, p| {
+                acc.union_pt(*p)
+            })
+    }
+
+    pub fn to_path(self) -> BezPath {
+        let mut path = self.rect.to_path(PATH_TOLERANCE);
+        path.apply_affine(self.affine());
+        path
+    }
+
+    /// 変換を適用する。矩形でいられなくなったら `None`。
+    ///
+    /// 一般のアフィン変換をかけると矩形は平行四辺形になる。「回転 + 軸ごとの拡大」に
+    /// 分解できるあいだだけ矩形のまま保てる。分解できるのは、自分の回転と変換の
+    /// 線形部を合成した行列の2つの列が直交しているとき。せん断が入ると直交しなくなる。
+    pub fn transformed(self, affine: Affine) -> Option<Self> {
+        let [a, b, c, d, _, _] = affine.as_coeffs();
+        let (sin, cos) = self.rotation.sin_cos();
+        // 線形部 [[a, c], [b, d]] に自分の回転を合成した行列の列。
+        let col0 = Vec2::new(a * cos + c * sin, b * cos + d * sin);
+        let col1 = Vec2::new(-a * sin + c * cos, -b * sin + d * cos);
+        let (len0, len1) = (col0.hypot(), col1.hypot());
+        if len0 < 1e-12 || len1 < 1e-12 {
+            return None;
+        }
+        if (col0.dot(col1) / (len0 * len1)).abs() > 1e-9 {
+            return None;
+        }
+        // 鏡映は幅と高さを正のままでは表せない。
+        if col0.cross(col1) <= 0.0 {
+            return None;
+        }
+        let size = Size::new(self.rect.width() * len0, self.rect.height() * len1);
+        Some(Self {
+            rect: Rect::from_center_size(affine * self.center(), size),
+            rotation: col0.y.atan2(col0.x),
+        })
+    }
+}
+
 /// 描画されるもの (§3.1)。グループは §8 の課題として残っている。
 ///
 /// 矩形と楕円をパスに畳まずに持つのは、SVG に `<rect>` `<ellipse>` として
@@ -51,24 +134,29 @@ impl Default for Style {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
     Path(BezPath),
-    Rect(Rect),
+    Rect(RotatedRect),
     Ellipse(Ellipse),
 }
 
 impl Shape {
+    /// 回転を持たない矩形。作図と読み込みはここから始まる。
+    pub fn rect(rect: Rect) -> Self {
+        Shape::Rect(RotatedRect::new(rect, 0.0))
+    }
+
     /// 輪郭をパスとして得る。当たり判定や描画で形を問わず扱うために使う。
     pub fn to_path(&self) -> BezPath {
         match self {
             Shape::Path(path) => path.clone(),
-            Shape::Rect(rect) => rect.to_path(PATH_TOLERANCE),
+            Shape::Rect(rect) => rect.to_path(),
             Shape::Ellipse(ellipse) => ellipse.to_path(PATH_TOLERANCE),
         }
     }
 
     /// 変換を適用する。
     ///
-    /// 楕円はどんなアフィン変換でも楕円のままだが、矩形は回転やせん断で
-    /// 矩形でなくなる。そのときだけパスへ落とす。
+    /// 楕円はどんなアフィン変換でも楕円のままだが、矩形はせん断が入ると
+    /// 平行四辺形になる。そのときだけパスへ落とす。
     fn transformed(&self, affine: Affine) -> Shape {
         match self {
             Shape::Path(path) => {
@@ -76,15 +164,14 @@ impl Shape {
                 path.apply_affine(affine);
                 Shape::Path(path)
             }
-            Shape::Rect(rect) if is_axis_aligned(affine) => Shape::Rect(Rect::from_points(
-                affine * rect.origin(),
-                affine * Point::new(rect.x1, rect.y1),
-            )),
-            Shape::Rect(rect) => {
-                let mut path = rect.to_path(PATH_TOLERANCE);
-                path.apply_affine(affine);
-                Shape::Path(path)
-            }
+            Shape::Rect(rect) => match rect.transformed(affine) {
+                Some(rotated) => Shape::Rect(rotated),
+                None => {
+                    let mut path = rect.to_path();
+                    path.apply_affine(affine);
+                    Shape::Path(path)
+                }
+            },
             Shape::Ellipse(ellipse) => Shape::Ellipse(affine * *ellipse),
         }
     }
@@ -92,14 +179,6 @@ impl Shape {
 
 /// 曲線をパスへ近似するときの許容誤差。
 const PATH_TOLERANCE: f64 = 0.1;
-
-/// 軸に平行なまま (平行移動と拡大縮小だけ) の変換か。
-///
-/// 回転やせん断が入ると矩形は矩形でいられない。
-fn is_axis_aligned(affine: Affine) -> bool {
-    let [_, b, c, _, _, _] = affine.as_coeffs();
-    b.abs() < 1e-9 && c.abs() < 1e-9
-}
 
 #[derive(Debug, Clone)]
 pub struct Object {
@@ -113,7 +192,7 @@ impl Object {
     pub fn bounding_box(&self) -> Rect {
         match &self.shape {
             Shape::Path(path) => path.bounding_box(),
-            Shape::Rect(rect) => *rect,
+            Shape::Rect(rect) => rect.bounding_box(),
             Shape::Ellipse(ellipse) => ellipse.bounding_box(),
         }
     }
@@ -124,16 +203,23 @@ impl Object {
     /// `dd` や変形が「カーソル直下に何もない」で空振りする。輪郭の始点なら必ず図形の
     /// 上にある。矩形では `R` を押した角と一致し、楕円は右端 (中心 + 横半径) になる。
     pub fn anchor(&self) -> Point {
-        let start = match &self.shape {
-            Shape::Path(path) => path.elements().first().copied(),
-            shape => shape.to_path().elements().first().copied(),
-        };
-        match start {
-            Some(PathEl::MoveTo(point)) => point,
-            // パスが空、または MoveTo で始まっていない場合の保険。
-            _ => {
-                let b = self.bounding_box();
-                Point::new(b.x0, b.y0)
+        match &self.shape {
+            Shape::Path(path) => match path.elements().first() {
+                Some(PathEl::MoveTo(point)) => *point,
+                // パスが空、または MoveTo で始まっていない場合の保険。
+                _ => {
+                    let b = self.bounding_box();
+                    Point::new(b.x0, b.y0)
+                }
+            },
+            // 矩形と楕円は式で出す。輪郭のパスを組み立てて先頭の1点だけ読むと、
+            // ヒントジャンプのように全オブジェクト分計算する場面で効いてくる (§9)。
+            // 値が輪郭パスの始点と一致することはテストで押さえてある。
+            Shape::Rect(rect) => rect.affine() * rect.rect.origin(),
+            Shape::Ellipse(ellipse) => {
+                let (radii, rotation) = ellipse.radii_and_rotation();
+                let (sin, cos) = rotation.sin_cos();
+                ellipse.center() + Vec2::new(radii.x * cos, radii.x * sin)
             }
         }
     }
@@ -543,5 +629,141 @@ mod tests {
         object.translate(Vec2::new(10.0, 20.0));
         assert_eq!(object.bounding_box().x0, 10.0);
         assert_eq!(object.bounding_box().y0, 20.0);
+    }
+}
+
+#[cfg(test)]
+mod rotated_rect_tests {
+    use super::*;
+
+    fn rect() -> RotatedRect {
+        RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), 0.0)
+    }
+
+    #[test]
+    fn 回転しても矩形のまま保つ() {
+        let r = rect();
+        let turned = r
+            .transformed(Affine::rotate_about(0.5, r.center()))
+            .expect("回転では降格しない");
+        assert!((turned.rotation - 0.5).abs() < 1e-9);
+        assert!((turned.rect.width() - 80.0).abs() < 1e-9);
+        assert!((turned.rect.height() - 40.0).abs() < 1e-9);
+        assert!((turned.center() - r.center()).hypot() < 1e-9);
+    }
+
+    #[test]
+    fn 回転を重ねると角度が積み上がる() {
+        let mut r = rect();
+        for _ in 0..3 {
+            r = r
+                .transformed(Affine::rotate_about(0.2, r.center()))
+                .expect("回転では降格しない");
+        }
+        assert!((r.rotation - 0.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 回転したあとの拡大も矩形のまま保つ() {
+        // 傾いた軸に沿った拡大なので、幅と高さで吸収できる。
+        let r = rect().transformed(Affine::rotate(0.4)).unwrap();
+        let scaled = r
+            .transformed(Affine::scale(2.0))
+            .expect("均等な拡大では降格しない");
+        assert!((scaled.rect.width() - 160.0).abs() < 1e-9);
+        assert!((scaled.rect.height() - 80.0).abs() < 1e-9);
+        assert!((scaled.rotation - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn せん断が入ると降格する() {
+        let sheared = Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
+        assert!(rect().transformed(sheared).is_none());
+    }
+
+    #[test]
+    fn 回転した矩形の外接矩形は角から求める() {
+        let r = RotatedRect::new(
+            Rect::new(-10.0, -5.0, 10.0, 5.0),
+            std::f64::consts::FRAC_PI_2,
+        );
+        // 90度回すと縦横が入れ替わる。
+        let b = r.bounding_box();
+        assert!((b.width() - 10.0).abs() < 1e-9, "幅 {}", b.width());
+        assert!((b.height() - 20.0).abs() < 1e-9, "高さ {}", b.height());
+    }
+
+    #[test]
+    fn 輪郭パスは外接矩形と一致する() {
+        for rotation in [0.0_f64, 0.3, 1.2, -0.8] {
+            let r = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), rotation);
+            let from_path = r.to_path().bounding_box();
+            let direct = r.bounding_box();
+            assert!(
+                (from_path.x0 - direct.x0).abs() < 1e-9
+                    && (from_path.y0 - direct.y0).abs() < 1e-9
+                    && (from_path.x1 - direct.x1).abs() < 1e-9
+                    && (from_path.y1 - direct.y1).abs() < 1e-9,
+                "rot={rotation}: パス経由 {from_path:?} / 直接 {direct:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    /// 式で出した代表点が、輪郭パスの始点と一致すること。
+    ///
+    /// 図形の種類や回転を足したときに式が合わなくなっても、ここで気付ける。
+    fn assert_matches_path_start(shape: Shape) {
+        let object = Object {
+            id: ObjectId(0),
+            shape: shape.clone(),
+            style: Style::default(),
+        };
+        let Some(PathEl::MoveTo(start)) = shape.to_path().elements().first().copied() else {
+            panic!("輪郭パスが MoveTo で始まっていない: {shape:?}");
+        };
+        let anchor = object.anchor();
+        assert!(
+            (anchor - start).hypot() < 1e-9,
+            "{shape:?}: 式 {anchor:?} / パスの始点 {start:?}"
+        );
+        // 代表点は必ず輪郭の上にある。ここが崩れると `w` の着地先で編集が空振りする。
+        assert!(
+            object.distance_to(anchor) < 1e-6,
+            "{shape:?}: 輪郭から離れている"
+        );
+    }
+
+    #[test]
+    fn 矩形の代表点は輪郭パスの始点と一致する() {
+        for rotation in [0.0_f64, 0.3, 1.2, -0.8, std::f64::consts::PI] {
+            assert_matches_path_start(Shape::Rect(RotatedRect::new(
+                Rect::new(80.0, 80.0, 160.0, 120.0),
+                rotation,
+            )));
+        }
+    }
+
+    #[test]
+    fn 楕円の代表点は輪郭パスの始点と一致する() {
+        for rotation in [0.0_f64, 0.3, 1.2, -0.8, std::f64::consts::PI] {
+            assert_matches_path_start(Shape::Ellipse(Ellipse::new(
+                Point::new(544.0, 344.0),
+                Vec2::new(48.0, 32.0),
+                rotation,
+            )));
+        }
+    }
+
+    #[test]
+    fn パスの代表点は最初の頂点() {
+        let mut path = BezPath::new();
+        path.move_to(Point::new(8.0, 16.0));
+        path.line_to(Point::new(24.0, 16.0));
+        assert_matches_path_start(Shape::Path(path));
     }
 }

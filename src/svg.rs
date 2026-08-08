@@ -14,7 +14,7 @@ use std::path::Path;
 use vello::kurbo::{BezPath, Ellipse, Point, Rect, Size, Vec2};
 use vello::peniko::Color;
 
-use crate::document::{Document, Layer, Shape, Style};
+use crate::document::{Document, Layer, RotatedRect, Shape, Style};
 
 /// SVG 文書として直列化する。
 pub fn to_svg(document: &Document) -> String {
@@ -40,34 +40,24 @@ pub fn to_svg(document: &Document) -> String {
                 }
                 Shape::Rect(rect) => writeln!(
                     out,
-                    "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" {style}/>",
-                    number(rect.x0),
-                    number(rect.y0),
-                    number(rect.width()),
-                    number(rect.height())
+                    "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{} {style}/>",
+                    number(rect.rect.x0),
+                    number(rect.rect.y0),
+                    number(rect.rect.width()),
+                    number(rect.rect.height()),
+                    rotate_attr(rect.rotation, rect.center())
                 ),
                 Shape::Ellipse(ellipse) => {
                     let center = ellipse.center();
                     let (radii, rotation) = ellipse.radii_and_rotation();
-                    let transform = if rotation.abs() < 1e-9 {
-                        String::new()
-                    } else {
-                        // 回転した楕円は transform で表す。SVG の ellipse 自体は
-                        // 軸平行しか表せないため。
-                        format!(
-                            " transform=\"rotate({} {} {})\"",
-                            number(rotation.to_degrees()),
-                            number(center.x),
-                            number(center.y)
-                        )
-                    };
                     writeln!(
                         out,
-                        "    <ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"{transform} {style}/>",
+                        "    <ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"{} {style}/>",
                         number(center.x),
                         number(center.y),
                         number(radii.x),
-                        number(radii.y)
+                        number(radii.y),
+                        rotate_attr(rotation, center)
                     )
                 }
             };
@@ -173,7 +163,10 @@ fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
         "rect" => {
             let (width, height) = (attr("width")?, attr("height")?);
             let (x, y) = (attr("x").unwrap_or(0.0), attr("y").unwrap_or(0.0));
-            Some(Shape::Rect(Rect::new(x, y, x + width, y + height)))
+            Some(Shape::Rect(RotatedRect::new(
+                Rect::new(x, y, x + width, y + height),
+                rotation_of(node),
+            )))
         }
         "ellipse" => {
             let center = Point::new(attr("cx").unwrap_or(0.0), attr("cy").unwrap_or(0.0));
@@ -215,7 +208,7 @@ fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
 
 /// `transform="rotate(deg cx cy)"` から回転角 (ラジアン) を読む。
 ///
-/// 書き出した楕円を読み直すために要る。それ以外の変換には対応しない。
+/// 書き出した矩形と楕円を読み直すために要る。それ以外の変換には対応しない。
 fn rotation_of(node: roxmltree::Node) -> f64 {
     let Some(transform) = node.attribute("transform") else {
         return 0.0;
@@ -327,6 +320,22 @@ fn hex(color: Color) -> String {
 }
 
 /// 属性値に入ると困る文字を実体参照に置き換える。
+/// 回転を `transform="rotate(deg cx cy)"` として書く。回転が無ければ空文字列。
+///
+/// `<rect>` も `<ellipse>` も自身の属性では傾きを表せないので、回転だけをここに出す。
+/// 拡大縮小は width / height や rx / ry が吸収するため、線の太さは変わらない。
+fn rotate_attr(rotation: f64, center: Point) -> String {
+    if rotation.abs() < 1e-9 {
+        return String::new();
+    }
+    format!(
+        " transform=\"rotate({} {} {})\"",
+        number(rotation.to_degrees()),
+        number(center.x),
+        number(center.y)
+    )
+}
+
 /// 属性に出す数値。
 ///
 /// 回転や拡大の結果をそのまま出すと `30.000000000000004` のような浮動小数の誤差が
@@ -466,7 +475,7 @@ mod tests {
         assert_eq!(document.object_count(), 1);
         assert_eq!(
             document.object_at_z(0).unwrap().shape,
-            Shape::Rect(Rect::new(10.0, 20.0, 40.0, 60.0))
+            Shape::rect(Rect::new(10.0, 20.0, 40.0, 60.0))
         );
     }
 
@@ -484,7 +493,7 @@ mod tests {
     fn 矩形と楕円は往復しても種別が保たれる() {
         let mut source = Document::default();
         let style = Style::default();
-        let rect = source.new_object(Shape::Rect(Rect::new(8.0, 16.0, 40.0, 32.0)), style);
+        let rect = source.new_object(Shape::rect(Rect::new(8.0, 16.0, 40.0, 32.0)), style);
         let ellipse = source.new_object(
             Shape::Ellipse(Ellipse::new(
                 Point::new(60.0, 60.0),
@@ -502,7 +511,7 @@ mod tests {
         assert_eq!(document.object_count(), 2);
         assert_eq!(
             document.object_at_z(0).unwrap().shape,
-            Shape::Rect(Rect::new(8.0, 16.0, 40.0, 32.0))
+            Shape::rect(Rect::new(8.0, 16.0, 40.0, 32.0))
         );
         assert!(matches!(
             document.object_at_z(1).unwrap().shape,
@@ -512,6 +521,36 @@ mod tests {
             document.object_at_z(1).unwrap().bounding_box(),
             Rect::new(40.0, 50.0, 80.0, 70.0)
         );
+    }
+
+    #[test]
+    fn 回転した矩形も往復する() {
+        let mut source = Document::default();
+        let object = source.new_object(
+            Shape::Rect(RotatedRect::new(
+                Rect::new(80.0, 80.0, 160.0, 120.0),
+                std::f64::consts::FRAC_PI_6,
+            )),
+            Style::default(),
+        );
+        let mut layer = Layer::new("layer0");
+        layer.objects.push(object);
+        source.replace_layers(vec![layer]);
+
+        let text = to_svg(&source);
+        assert!(text.contains("<rect"), "矩形のまま出るはず: {text}");
+        assert!(
+            text.contains("transform=\"rotate(30"),
+            "回転が出るはず: {text}"
+        );
+
+        let document = from_svg(&text).expect("読み込めるはず");
+        let Shape::Rect(rect) = document.object_at_z(0).unwrap().shape else {
+            panic!("矩形のまま戻るはず");
+        };
+        assert!((rect.rotation - std::f64::consts::FRAC_PI_6).abs() < 1e-9);
+        assert!((rect.rect.width() - 80.0).abs() < 1e-9);
+        assert!((rect.rect.height() - 40.0).abs() < 1e-9);
     }
 
     #[test]

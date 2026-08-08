@@ -301,7 +301,12 @@ impl Painter {
                 // 矩形と楕円はパスへ均さずそのまま渡す。vello が直接扱える。
                 match &object.shape {
                     Shape::Path(path) => self.stroke_shape(scene, transform, path, &object.style),
-                    Shape::Rect(rect) => self.stroke_shape(scene, transform, rect, &object.style),
+                    Shape::Rect(rect) => self.stroke_shape(
+                        scene,
+                        transform * rect.affine(),
+                        &rect.rect,
+                        &object.style,
+                    ),
                     Shape::Ellipse(ellipse) => {
                         self.stroke_shape(scene, transform, ellipse, &object.style);
                     }

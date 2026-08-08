@@ -346,12 +346,12 @@ mod tests {
     #[test]
     fn 何も溜まっていないescは表を引く() {
         // パーサは ESC を握り潰さないので、モードごとに別の意味を割り当てられる。
-        // ノーマルモードでは変形の取り消し (変形中でなければ何も起きない)。
+        // ノーマルモードでは変形の確定 (変形中でなければ何も起きない)。
         let mut parser = Parser::default();
         assert_eq!(
             feed_into(&mut parser, "<Esc>"),
             Outcome::Command(Command::Simple {
-                action: SimpleAction::CancelTransform,
+                action: SimpleAction::ConfirmTransform,
                 count: 1,
             })
         );

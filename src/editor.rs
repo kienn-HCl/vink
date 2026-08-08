@@ -193,7 +193,7 @@ impl ShapeDraft {
         match self.kind {
             ShapeKind::Rect => {
                 let rect = Rect::from_points(self.anchor, cursor);
-                (rect.width() > 0.0 && rect.height() > 0.0).then_some(Shape::Rect(rect))
+                (rect.width() > 0.0 && rect.height() > 0.0).then_some(Shape::rect(rect))
             }
             ShapeKind::Ellipse => {
                 let offset = cursor - self.anchor;
@@ -427,7 +427,6 @@ impl Editor {
                 self.awaiting_register = Some(AwaitingRegister::Play { count });
             }
             SimpleAction::ConfirmTransform => self.confirm_transform(),
-            SimpleAction::CancelTransform => self.cancel_transform(),
         }
     }
 
@@ -970,8 +969,11 @@ impl Editor {
         }
     }
 
-    /// `ESC` — 変形を取り消す。カーソルも開始位置へ戻す。
-    fn cancel_transform(&mut self) {
+    /// 始めた変形を無かったことにする。カーソルも開始位置へ戻す。
+    ///
+    /// キーには割り当てない。対話中の取り消しは `u` に任せる (§9)。これを使うのは
+    /// `:rotate abc` のように引数が読めず、掴んだ対象を放さないといけない場合だけ。
+    fn abort_transform(&mut self) {
         let Some(pending) = self.transform.take() else {
             return;
         };
@@ -1263,12 +1265,17 @@ impl Editor {
         }
     }
 
-    /// `ESC` — パスを確定してノーマルモードへ戻る。
+    /// `ESC` — 描いているものを確定してノーマルモードへ戻る。
     ///
-    /// 図形の作図中は、未確定区間を破棄するのと同じ扱いでその図形を捨てる。
+    /// 作図中の図形も確定する。ラバーバンドは「まだ打っていない1区間」なので破棄
+    /// するが、作図中の図形はそのオブジェクト全体であり、捨てると入力がまるごと
+    /// 消える。捨てたいときは `Backspace` で頂点方式へ戻る (§9)。
     fn finish_path(&mut self) {
-        self.shape_draft = None;
-        self.commit_path();
+        if self.shape_draft.is_some() {
+            self.commit_shape();
+        } else {
+            self.commit_path();
+        }
         self.mode = Mode::Normal;
     }
 
@@ -1609,7 +1616,7 @@ impl Editor {
         if ok {
             self.confirm_transform();
         } else {
-            self.cancel_transform();
+            self.abort_transform();
             self.report_error(format!("bad argument: {argument}"));
         }
     }
@@ -1682,9 +1689,7 @@ fn accepted_during_transform(command: Command) -> bool {
         Command::Move(_) => true,
         Command::Simple { action, .. } => matches!(
             action,
-            SimpleAction::ScaleUniform { .. }
-                | SimpleAction::ConfirmTransform
-                | SimpleAction::CancelTransform
+            SimpleAction::ScaleUniform { .. } | SimpleAction::ConfirmTransform
         ),
         Command::Apply { .. } => false,
     }
@@ -1879,7 +1884,7 @@ mod tests {
         // 対象から 16px 離れ、`x` が黙って空振りしていた。
         for width in [8.0_f64, 16.0, 32.0, 64.0] {
             let mut editor =
-                editor_with_shapes(vec![Shape::Rect(Rect::new(80.0, 80.0, 160.0, 160.0))]);
+                editor_with_shapes(vec![Shape::rect(Rect::new(80.0, 80.0, 160.0, 160.0))]);
             editor.cursor = Point::new(8.0, 8.0);
             feed(&mut editor, &format!(":set grid={width}<CR>w"));
             feed(&mut editor, "x");
@@ -1910,7 +1915,7 @@ mod tests {
         // 代表点が輪郭から離れていると、着地した先で `x` が空振りする。
         // 楕円の中心を代表点にしていた頃に実際に起きた (§9)。
         let shapes = vec![
-            Shape::Rect(Rect::new(400.0, 304.0, 464.0, 344.0)),
+            Shape::rect(Rect::new(400.0, 304.0, 464.0, 344.0)),
             Shape::Ellipse(Ellipse::new(
                 Point::new(544.0, 344.0),
                 Vec2::new(48.0, 32.0),
@@ -1934,7 +1939,7 @@ mod tests {
     #[test]
     fn 図形の代表点は輪郭の上にある() {
         for shape in [
-            Shape::Rect(Rect::new(400.0, 304.0, 464.0, 344.0)),
+            Shape::rect(Rect::new(400.0, 304.0, 464.0, 344.0)),
             Shape::Ellipse(Ellipse::new(
                 Point::new(544.0, 344.0),
                 Vec2::new(48.0, 32.0),
@@ -1957,7 +1962,7 @@ mod tests {
         feed(&mut editor, "iR3l2j<CR>");
         assert_eq!(
             editor.document.layers()[0].objects[0].shape,
-            Shape::Rect(Rect::new(80.0, 80.0, 104.0, 96.0))
+            Shape::rect(Rect::new(80.0, 80.0, 104.0, 96.0))
         );
         // 確定後もドローモードに留まる
         assert_eq!(editor.mode, Mode::Draw);
@@ -1986,10 +1991,15 @@ mod tests {
     }
 
     #[test]
-    fn 図形の作図中のescは図形を捨てる() {
+    fn 図形の作図中のescは図形を確定する() {
+        // 作図中の図形はオブジェクト全体なので、捨てると入力がまるごと消える。
+        // パスの確定と同じ扱いにする (§9)。
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "iR3l2j<Esc>");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(
+            editor.document.layers()[0].objects[0].shape,
+            Shape::rect(Rect::new(80.0, 80.0, 104.0, 96.0))
+        );
         assert_eq!(editor.mode, Mode::Normal);
     }
 
@@ -2018,7 +2028,7 @@ mod tests {
         );
         assert_eq!(
             editor.document.layers()[0].objects[1].shape,
-            Shape::Rect(Rect::new(104.0, 80.0, 120.0, 96.0))
+            Shape::rect(Rect::new(104.0, 80.0, 120.0, 96.0))
         );
     }
 
@@ -2753,14 +2763,33 @@ mod tests {
     }
 
     #[test]
-    fn 変形はescで取り消せカーソルも戻る() {
+    fn 変形はescで確定する() {
+        // 量を調整したあとはほぼ必ず残したいので、確定に余分な打鍵を要求しない。
+        // ドローモードの ESC が「確定してノーマルへ」であるのとも揃う (§9)。
+        for confirm in ["<Esc>", "<CR>"] {
+            let mut editor = Editor::default();
+            draw_line_at(&mut editor, 96.0, 96.0);
+            editor.cursor = Point::new(96.0, 96.0);
+
+            feed(&mut editor, &format!("m5l2j{confirm}"));
+            assert_eq!(
+                anchors(&editor),
+                vec![anchor_of(136.0, 112.0)],
+                "{confirm} で確定するはず"
+            );
+            assert_eq!(editor.cursor(), Point::new(136.0, 112.0), "カーソルも動く");
+        }
+    }
+
+    #[test]
+    fn 確定した変形はuで戻せる() {
+        // ESC が確定になったぶん、取り消しは undo が引き受ける。
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(96.0, 96.0);
 
-        feed(&mut editor, "m5l2j<Esc>");
+        feed(&mut editor, "m5l2j<Esc>u");
         assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)], "形は元通り");
-        assert_eq!(editor.cursor(), Point::new(96.0, 96.0), "カーソルも戻る");
     }
 
     #[test]
