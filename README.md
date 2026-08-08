@@ -113,7 +113,7 @@ Linux と Windows の両対応を要件としている。
 
 `:e` で読み込める SVG は素直なものに限られる。
 CSS による指定、`<use>` の展開、`transform` の連鎖、`<text>` や `<image>` には対応せず、読み取れない要素は飛ばす。
-これは vink が図形を `<rect>` `<ellipse>` のまま往復させるために読み込みを自前で書いているためで、理由は [vink-spec.md](vink-spec.md) の §9 にある。
+これは vink が図形を `<rect>` `<ellipse>` のまま往復させるために読み込みを自前で書いているためで、理由は [vink-spec.md](vink-spec.md) の §9「SVG 入出力」にある。
 
 ## ビルドと実行
 
