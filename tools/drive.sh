@@ -89,11 +89,20 @@ box = (
     else (0, 0, w, h // 2)
 )
 canvas = im.crop(box)
-# 補完のポップアップも入るよう、下から少し広めに取る。
-status = im.crop((0, max(0, h - 340), w, h))
-out = Image.new("RGB", (max(canvas.width, status.width), canvas.height + status.height + 6), (0, 0, 0))
-out.paste(canvas, (0, 0))
-out.paste(status, (0, canvas.height + 6))
-out.save(dst)
+# 拡大して紙が画面を覆っていると、切り出しが既に最下部まで届いている。
+# そこへステータス帯を貼ると同じ場所が二度写るので、そのまま出す。
+if box[3] >= h - 8:
+    canvas.save(dst)
+else:
+    # 補完のポップアップも入るよう、下から少し広めに取る。
+    status = im.crop((0, max(0, h - 340), w, h))
+    out = Image.new(
+        "RGB",
+        (max(canvas.width, status.width), canvas.height + status.height + 6),
+        (0, 0, 0),
+    )
+    out.paste(canvas, (0, 0))
+    out.paste(status, (0, canvas.height + 6))
+    out.save(dst)
 print(dst)
 PY

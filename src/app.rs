@@ -19,7 +19,7 @@ use winit::window::{Window, WindowId};
 
 use crate::editor::Editor;
 use crate::input::from_winit;
-use crate::render::Painter;
+use crate::render::{self, Painter};
 
 /// ウィンドウの初期サイズ (論理px)。既定のキャンバス 800x600 とステータスラインが収まる大きさ。
 const INITIAL_WINDOW: LogicalSize<u32> = LogicalSize::new(900, 700);
@@ -88,13 +88,16 @@ impl App {
 
         let width = surface.config.width;
         let height = surface.config.height;
+        let window_size = Size::new(f64::from(width), f64::from(height));
+        let scale = window.scale_factor();
+        // 表示領域が変われば可視範囲も変わる。ウィンドウの大きさを知っているのはここだけ
+        // なので、描く前に毎回伝える。
+        self.editor
+            .set_view_area(render::canvas_area(window_size, scale), scale);
+
         self.scene.reset();
-        self.painter.draw(
-            &mut self.scene,
-            &self.editor,
-            Size::new(f64::from(width), f64::from(height)),
-            window.scale_factor(),
-        );
+        self.painter
+            .draw(&mut self.scene, &self.editor, window_size, scale);
 
         let device_handle = &self.context.devices[surface.dev_id];
         // vello はサーフェスに直接描けないので、テクスチャに描いてから blit する。

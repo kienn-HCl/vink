@@ -16,10 +16,11 @@ use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
 use crate::input::{
     Command, Display, DrawKind, Motion, Operator, Outcome, Parser, PasteHandle, SimpleAction,
-    Target, TransformVerb,
+    Target, TransformVerb, ViewAction,
 };
 use crate::mode::Mode;
 use crate::svg;
+use crate::view::View;
 
 /// グリッド幅の既定値 (§3.3)。`:set gridwidth=N` で変更する。
 pub const DEFAULT_GRID: f64 = 8.0;
@@ -260,6 +261,8 @@ pub struct Editor {
     pub grid: f64,
     /// カーソル位置。キャンバス座標で、常にグリッド交点上にある (§3.2)。
     cursor: Point,
+    /// 表示領域の倍率と位置 (§4.1 の `zz` `zi` `zo`)。
+    pub view: View,
     /// 入力の状態機械 (§5)。
     pub parser: Parser,
     /// undoツリー (§3.1)。ドキュメントへの編集はすべてここを通す。
@@ -312,6 +315,7 @@ impl Default for Editor {
             document,
             grid: DEFAULT_GRID,
             cursor,
+            view: View::default(),
             parser: Parser::default(),
             history: History::default(),
             selection: Vec::new(),
@@ -334,6 +338,7 @@ impl Default for Editor {
         };
         // キャンバス中央から始める。仕様に定めがないので暫定 (§9)。
         editor.cursor = editor.clamp_to_grid(cursor);
+        editor.view.center_on(editor.cursor, editor.document.canvas);
         editor
     }
 }
@@ -406,6 +411,9 @@ impl Editor {
         }
 
         self.dispatch_key(key);
+        // ヒントジャンプも `:move` も undo もカーソルを飛ばす。移動の経路ごとではなく
+        // 打鍵の出口で一度だけ見る。
+        self.follow_cursor();
     }
 
     /// 打鍵をモードに応じて処理する。マクロの再生もここへ流し込む。
@@ -489,6 +497,7 @@ impl Editor {
                 Display::Ruler => self.relative_ruler = !self.relative_ruler,
                 Display::Grid => self.show_grid = !self.show_grid,
             },
+            SimpleAction::View(action) => self.apply_view(action, count),
             SimpleAction::ScaleUniform { grow } => {
                 self.adjust_scale_uniform(if grow { 1.0 } else { -1.0 }, count);
             }
@@ -694,6 +703,11 @@ impl Editor {
             Motion::ColumnEnd => single(Point::new(from.x, canvas.height)),
             Motion::LineStart => single(Point::new(0.0, from.y)),
             Motion::LineEnd => single(Point::new(canvas.width, from.y)),
+            // 画面に対する移動 (§4.1)。キャンバスではなく見えている範囲で決まるので、
+            // ズームしていなければ `gg` / `G` と同じ所に着く。
+            Motion::ScreenTop => single(Point::new(from.x, self.view.visible().y0)),
+            Motion::ScreenMiddle => single(Point::new(from.x, self.view.visible().center().y)),
+            Motion::ScreenBottom => single(Point::new(from.x, self.view.visible().y1)),
             Motion::NextObject(count) | Motion::PrevObject(count) => {
                 let forward = matches!(motion, Motion::NextObject(_));
                 let mut points = Vec::new();
@@ -1722,6 +1736,32 @@ impl Editor {
         }
     }
 
+    // --- ビュー (§4.1 の `zz` `zi` `zo`) ---
+
+    /// 表示領域の大きさと DPI を伝える。ウィンドウ側から毎フレーム呼ぶ。
+    pub fn set_view_area(&mut self, area: Size, dpi: f64) {
+        self.view.set_area(area, dpi, self.document.canvas);
+    }
+
+    fn apply_view(&mut self, action: ViewAction, count: u32) {
+        let canvas = self.document.canvas;
+        let steps = i32::try_from(count.max(1)).unwrap_or(i32::MAX);
+        match action {
+            ViewAction::Center => self.view.center_on(self.cursor, canvas),
+            ViewAction::ZoomIn => self.view.zoom_by(steps, self.cursor, canvas),
+            ViewAction::ZoomOut => self.view.zoom_by(-steps, self.cursor, canvas),
+        }
+    }
+
+    /// カーソルが画面から出ないようにビューを追従させる。
+    ///
+    /// カーソルを動かす経路は `:move` や undo やヒントジャンプなど数が多いので、
+    /// 個々の移動ではなく打鍵の出口でまとめて見る。
+    fn follow_cursor(&mut self) {
+        self.view
+            .follow(self.cursor, self.grid, self.document.canvas);
+    }
+
     /// キャンバス内に収めたうえでグリッド交点に載せる。位置モーションの着地に使う。
     ///
     /// キャンバス幅がグリッド幅の倍数でない場合、端に寄せると交点から外れてしまうので、
@@ -1827,7 +1867,7 @@ mod tests {
     use vello::kurbo::PathEl;
     use vello::kurbo::Size;
 
-    fn editor_at(x: f64, y: f64) -> Editor {
+    pub(super) fn editor_at(x: f64, y: f64) -> Editor {
         Editor {
             cursor: Point::new(x, y),
             ..Editor::default()
@@ -3806,7 +3846,7 @@ mod command_line_tests {
 
 #[cfg(test)]
 mod jump_landing_tests {
-    use super::tests::feed;
+    use super::tests::{editor_at, feed};
     use super::*;
 
     /// 変形で代表点を格子から外した図形を1つ置く。
@@ -3864,9 +3904,8 @@ mod jump_landing_tests {
 
     #[test]
     fn 位置モーションは格子の交点に載る() {
-        let mut editor = Editor::default();
-        editor.cursor = Point::new(8.0, 8.0);
-        for keys in ["3l", "2j", "gg", "G", "0", "$"] {
+        let mut editor = editor_at(8.0, 8.0);
+        for keys in ["3l", "2j", "gg", "G", "0", "$", "H", "M", "L"] {
             feed(&mut editor, keys);
             let c = editor.cursor();
             assert!(
@@ -3874,5 +3913,125 @@ mod jump_landing_tests {
                 "{keys} のあとが交点でない ({c:?})"
             );
         }
+    }
+}
+
+/// ビュー (§4.1 の `zz` `zi` `zo`、`H` `M` `L`)。
+#[cfg(test)]
+mod view_tests {
+    use super::tests::feed;
+    use super::*;
+    use crate::document::DEFAULT_CANVAS;
+
+    /// キャンバス全体がちょうど見えている状態から始める。
+    fn editor_with_view() -> Editor {
+        let mut editor = Editor::default();
+        editor.set_view_area(DEFAULT_CANVAS, 1.0);
+        editor
+    }
+
+    /// その点が見えているか。可視範囲は閉区間として見る (端はまだ見えている)。
+    fn shows(editor: &Editor, p: Point) -> bool {
+        let visible = editor.view.visible();
+        (visible.x0..=visible.x1).contains(&p.x) && (visible.y0..=visible.y1).contains(&p.y)
+    }
+
+    #[test]
+    fn 等倍ではhmlがキャンバスの上端中央下端へ行く() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "H");
+        assert_eq!(editor.cursor().y, 0.0);
+        feed(&mut editor, "L");
+        assert_eq!(editor.cursor().y, DEFAULT_CANVAS.height);
+        // 中央は交点に載るまで丸められる。
+        feed(&mut editor, "M");
+        assert!((editor.cursor().y - DEFAULT_CANVAS.height / 2.0).abs() <= DEFAULT_GRID / 2.0);
+    }
+
+    #[test]
+    fn hmlはx座標を保つ() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "0 8l");
+        let x = editor.cursor().x;
+        for keys in ["H", "M", "L"] {
+            feed(&mut editor, keys);
+            assert_eq!(editor.cursor().x, x, "{keys} が x を動かした");
+        }
+    }
+
+    #[test]
+    fn 拡大するとhとlは見えている範囲の端へ行く() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "zz8zi");
+        let visible = editor.view.visible();
+        assert!(
+            visible.height() < DEFAULT_CANVAS.height,
+            "拡大できていない ({visible:?})"
+        );
+        feed(&mut editor, "H");
+        let top = editor.cursor().y;
+        assert!(top > 0.0, "キャンバスの上端まで行ってしまった");
+        assert!(
+            (top - visible.y0).abs() <= DEFAULT_GRID,
+            "見えている上端から離れている ({top} vs {visible:?})"
+        );
+    }
+
+    #[test]
+    fn ziとzoは倍率を1段ずつ変えカウントで段数を取る() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "zi");
+        assert!((editor.view.zoom() - 1.25).abs() < 1e-9);
+        feed(&mut editor, "zo");
+        assert!((editor.view.zoom() - 1.0).abs() < 1e-9);
+        feed(&mut editor, "3zi");
+        assert!((editor.view.zoom() - 1.25_f64.powi(3)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zzはカーソルを表示の中央へ持ってくる() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "8zi");
+        feed(&mut editor, "0gg20l20j");
+        feed(&mut editor, "zz");
+        let center = editor.view.visible().center();
+        let cursor = editor.cursor();
+        assert!(
+            (center - cursor).hypot() < 1e-6,
+            "中央に来ていない ({center:?} vs {cursor:?})"
+        );
+    }
+
+    #[test]
+    fn 拡大中に動くと表示がカーソルを追う() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "0gg8zi");
+        // 右へ抜けていく。ビューが追わなければ画面外に出る。
+        for _ in 0..40 {
+            feed(&mut editor, "5l");
+            assert!(
+                shows(&editor, editor.cursor()),
+                "カーソルが画面外に出た ({:?} vs {:?})",
+                editor.cursor(),
+                editor.view.visible()
+            );
+        }
+    }
+
+    #[test]
+    fn 縮小しきってもキャンバス全体が見えたままになる() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "20zo");
+        let visible = editor.view.visible();
+        assert!(
+            visible.contains(Point::ZERO)
+                && visible.contains(Point::new(DEFAULT_CANVAS.width, DEFAULT_CANVAS.height)),
+            "キャンバスが収まっていない ({visible:?})"
+        );
+        // 縮小しても中央はキャンバスの中央のまま。外の余白へは寄らない。
+        assert_eq!(
+            visible.center(),
+            Point::new(DEFAULT_CANVAS.width / 2.0, DEFAULT_CANVAS.height / 2.0)
+        );
     }
 }

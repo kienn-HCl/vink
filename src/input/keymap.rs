@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::command::{
-    Display, DrawKind, MotionKind, Operator, PasteHandle, SimpleAction, TransformVerb,
+    Display, DrawKind, MotionKind, Operator, PasteHandle, SimpleAction, TransformVerb, ViewAction,
 };
 use super::key::{Key, KeyParseError};
 use crate::mode::Mode;
@@ -122,7 +122,7 @@ impl Default for Keymap {
 
 /// ノーマルモードの割り当て (§4.1)。
 ///
-/// 未収録: `a` `o` `c` (ドローモードの他の入り方)、`zz` `zi` `zo` (ビュー操作)。
+/// 未収録: `a` `o` `c` (ドローモードの他の入り方)。
 /// 意味が確定していない段階で仮の束縛を置くと誤った意味を固定するため、あえて空けている。
 const NORMAL_MODE: &[(&str, Bind)] = &[
     // モーション
@@ -136,6 +136,10 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("G", Bind::Motion(MotionKind::ColumnEnd)),
     ("0", Bind::Motion(MotionKind::LineStart)),
     ("$", Bind::Motion(MotionKind::LineEnd)),
+    // 画面に対する移動。キャンバスではなく見えている範囲で決まる (§4.1)。
+    ("H", Bind::Motion(MotionKind::ScreenTop)),
+    ("M", Bind::Motion(MotionKind::ScreenMiddle)),
+    ("L", Bind::Motion(MotionKind::ScreenBottom)),
     // オペレータ
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
@@ -179,7 +183,10 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("v", Bind::Simple(SimpleAction::VisualTouch)),
     ("<C-v>", Bind::Simple(SimpleAction::VisualBlock)),
     ("gv", Bind::Simple(SimpleAction::RestoreSelection)),
-    // 表示の切り替え。`z` はビュー操作の接頭辞 (§4.1)。
+    // ビュー操作と表示の切り替え。どちらも `z` 接頭辞 (§4.1)。
+    ("zz", Bind::Simple(SimpleAction::View(ViewAction::Center))),
+    ("zi", Bind::Simple(SimpleAction::View(ViewAction::ZoomIn))),
+    ("zo", Bind::Simple(SimpleAction::View(ViewAction::ZoomOut))),
     ("zr", Bind::Simple(SimpleAction::Toggle(Display::Ruler))),
     ("zg", Bind::Simple(SimpleAction::Toggle(Display::Grid))),
     // 変形中だけ意味を持つ。変形していないときは何も起きない。
@@ -208,6 +215,9 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
     ("G", Bind::Motion(MotionKind::ColumnEnd)),
     ("0", Bind::Motion(MotionKind::LineStart)),
     ("$", Bind::Motion(MotionKind::LineEnd)),
+    ("H", Bind::Motion(MotionKind::ScreenTop)),
+    ("M", Bind::Motion(MotionKind::ScreenMiddle)),
+    ("L", Bind::Motion(MotionKind::ScreenBottom)),
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
     (

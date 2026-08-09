@@ -14,6 +14,7 @@ use vello::peniko::{Color, Fill};
 use crate::document::{Shape, Style};
 use crate::editor::Editor;
 use crate::mode::Mode;
+use crate::view::View;
 use text::Font;
 
 /// 埋め込みフォント。詳細と選定理由は [`text`] を参照。
@@ -113,30 +114,13 @@ impl Default for Theme {
     }
 }
 
-/// キャンバス座標と画面座標の対応。
+/// キャンバスの描画に使える領域 (物理px)。ステータスラインを除いた分。
 ///
-/// いまはズーム・パンを持たないので、DPI 倍率のぶんだけ拡大してウィンドウ中央に置く。
-/// `zz` `zi` `zo` (§4.1) を実装するときは、ここに zoom と offset を持たせる。
-#[derive(Debug, Clone, Copy)]
-struct Viewport {
-    /// キャンバス原点の画面位置。
-    origin: Point,
-    zoom: f64,
-}
-
-impl Viewport {
-    fn to_screen(self, p: Point) -> Point {
-        Point::new(
-            self.origin.x + p.x * self.zoom,
-            self.origin.y + p.y * self.zoom,
-        )
-    }
-
-    /// キャンバス座標で組んだ図形をそのまま渡すための変換。
-    /// 線幅もこの倍率で拡大されるので、ズームすると線も太くなる。
-    fn affine(self) -> Affine {
-        Affine::translate((self.origin.x, self.origin.y)) * Affine::scale(self.zoom)
-    }
+/// ビューの倍率と位置を決めるのに [`crate::editor::Editor`] 側も要るので、
+/// ここから渡せるようにしてある。
+pub fn canvas_area(window: Size, scale: f64) -> Size {
+    let status = (STATUS_HEIGHT * scale).round();
+    Size::new(window.width, (window.height - status).max(0.0))
 }
 
 pub struct Painter {
@@ -165,22 +149,14 @@ impl Painter {
         );
 
         let status_height = (STATUS_HEIGHT * scale).round();
-        let canvas_area = Size::new(window.width, (window.height - status_height).max(0.0));
-        // 原点を整数に丸めておくと、グリッド線が半端な位置に来てぼやけない。
-        let canvas = editor.document.canvas;
-        let viewport = Viewport {
-            origin: Point::new(
-                ((canvas_area.width - canvas.width * scale) / 2.0).round(),
-                ((canvas_area.height - canvas.height * scale) / 2.0).round(),
-            ),
-            zoom: scale,
-        };
+        // 倍率と位置はエディタ側が持つ (§4.1 の `zz` `zi` `zo`)。
+        let view = editor.view;
 
-        self.draw_canvas(scene, editor, viewport);
-        self.draw_objects(scene, editor, viewport);
-        self.draw_cursor(scene, editor, viewport, scale);
-        self.draw_relative_ruler(scene, editor, viewport, scale);
-        self.draw_hints(scene, editor, viewport, scale);
+        self.draw_canvas(scene, editor, view);
+        self.draw_objects(scene, editor, view);
+        self.draw_cursor(scene, editor, view, scale);
+        self.draw_relative_ruler(scene, editor, view, scale);
+        self.draw_hints(scene, editor, view, scale);
         self.draw_status_line(scene, editor, window, status_height, scale);
     }
 
@@ -192,13 +168,7 @@ impl Painter {
     ///
     /// 数値だけではどの線を指すのか分からないので、カーソルから伸びるガイド線と、
     /// 各目盛りに直交する目印線を添えて繋ぐ。
-    fn draw_relative_ruler(
-        &self,
-        scene: &mut Scene,
-        editor: &Editor,
-        viewport: Viewport,
-        scale: f64,
-    ) {
+    fn draw_relative_ruler(&self, scene: &mut Scene, editor: &Editor, view: View, scale: f64) {
         if !editor.relative_ruler {
             return;
         }
@@ -212,9 +182,9 @@ impl Painter {
         let crisp = |v: f64| v.round() + 0.5;
 
         // カーソルから伸びる十字のガイド線。どの行・列の目盛りかを示す。
-        let origin = viewport.to_screen(cursor);
-        let near = viewport.to_screen(Point::ZERO);
-        let far = viewport.to_screen(Point::new(canvas.width, canvas.height));
+        let origin = view.to_screen(cursor);
+        let near = view.to_screen(Point::ZERO);
+        let far = view.to_screen(Point::new(canvas.width, canvas.height));
         for line in [
             Line::new((near.x, crisp(origin.y)), (far.x, crisp(origin.y))),
             Line::new((crisp(origin.x), near.y), (crisp(origin.x), far.y)),
@@ -243,7 +213,7 @@ impl Painter {
                 if !(0.0..=canvas.width).contains(&at.x) || !(0.0..=canvas.height).contains(&at.y) {
                     continue;
                 }
-                let p = viewport.to_screen(at);
+                let p = view.to_screen(at);
                 // ガイド線に直交する目印。数値と位置をここで繋ぐ。
                 let mark = if horizontal {
                     Line::new((crisp(p.x), p.y - tick), (crisp(p.x), p.y + tick))
@@ -266,7 +236,7 @@ impl Painter {
     }
 
     /// ヒントのラベル (§6)。図形の上に重ねて描く。
-    fn draw_hints(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport, scale: f64) {
+    fn draw_hints(&self, scene: &mut Scene, editor: &Editor, view: View, scale: f64) {
         let Some(hints) = editor.hints() else {
             return;
         };
@@ -274,7 +244,7 @@ impl Painter {
         let padding = HINT_PADDING * scale;
         let height = self.font.line_height(size) + padding * 2.0;
         for hint in hints.visible() {
-            let at = viewport.to_screen(hint.at);
+            let at = view.to_screen(hint.at);
             let width = self.font.width(&hint.label, size);
             // ラベルは対象の右上に置く。対象そのものを隠さないため。
             let box_rect = Rect::new(
@@ -308,8 +278,8 @@ impl Painter {
     /// 確定済みの頂点列は確定後と同じ見た目で、最後の頂点からカーソルまでの
     /// 未確定区間 (ラバーバンド) は薄い色で描く。打つ前の線との区別がつかないと、
     /// どこまでが確定したのか画面から読めない。
-    fn draw_objects(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport) {
-        let transform = viewport.affine();
+    fn draw_objects(&self, scene: &mut Scene, editor: &Editor, view: View) {
+        let transform = view.affine();
         for layer in editor.document.layers() {
             for object in &layer.objects {
                 // 矩形と楕円はパスへ均さずそのまま渡す。vello が直接扱える。
@@ -341,13 +311,13 @@ impl Painter {
                 &shape.to_path(),
             );
         }
-        self.draw_selection(scene, editor, viewport);
+        self.draw_selection(scene, editor, view);
     }
 
     /// 選択オブジェクトのハイライト枠、`v` の軌跡、`<C-v>` の選択矩形 (§6, §4.3)。
-    fn draw_selection(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport) {
-        let transform = viewport.affine();
-        let stroke = Stroke::new(1.0 / viewport.zoom.max(f64::EPSILON));
+    fn draw_selection(&self, scene: &mut Scene, editor: &Editor, view: View) {
+        let transform = view.affine();
+        let stroke = Stroke::new(1.0 / view.scale().max(f64::EPSILON));
 
         // `v` で通ってきた線。通過ルールの「見えない線」を見えるようにするもの。
         let trail = editor.visual_trail();
@@ -472,10 +442,10 @@ impl Painter {
     }
 
     /// キャンバス面とグリッド (§3.3, §6)。
-    fn draw_canvas(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport) {
-        let top_left = viewport.to_screen(Point::ZERO);
+    fn draw_canvas(&self, scene: &mut Scene, editor: &Editor, view: View) {
+        let top_left = view.to_screen(Point::ZERO);
         let canvas = editor.document.canvas;
-        let bottom_right = viewport.to_screen(Point::new(canvas.width, canvas.height));
+        let bottom_right = view.to_screen(Point::new(canvas.width, canvas.height));
         let paper = Rect::from_points(top_left, bottom_right);
         scene.fill(
             Fill::NonZero,
@@ -485,7 +455,7 @@ impl Painter {
             &paper,
         );
 
-        let spacing = editor.grid * viewport.zoom;
+        let spacing = editor.grid * view.scale();
         if !editor.show_grid || spacing <= 0.0 {
             return;
         }
@@ -521,8 +491,8 @@ impl Painter {
     }
 
     /// カーソルの十字マーカー (§6)。
-    fn draw_cursor(&self, scene: &mut Scene, editor: &Editor, viewport: Viewport, scale: f64) {
-        let center = viewport.to_screen(editor.cursor());
+    fn draw_cursor(&self, scene: &mut Scene, editor: &Editor, view: View, scale: f64) {
+        let center = view.to_screen(editor.cursor());
         let arm = CURSOR_ARM * scale;
         let stroke = Stroke::new(2.0 * scale);
         for line in [
@@ -597,6 +567,10 @@ impl Painter {
             ),
             self.theme.status_foreground,
         );
+        // 倍率は等倍でないときだけ出す (§6)。
+        if let Some(zoom) = zoom_label(editor.view.zoom()) {
+            put(&format!(" | {zoom}"), self.theme.status_info);
+        }
         // 選択数は選んでいるときだけ出す (§6)。
         let selected = editor.selection().len();
         if selected > 0 {
@@ -623,21 +597,43 @@ impl Painter {
     }
 }
 
+/// ステータスラインに出す倍率 (§6)。等倍のときは出さない。
+///
+/// 1押し 1.25 倍なので、整数%では 1 段ぶんの差が潰れる領域がある (0.1 倍付近)。
+/// 小さいうちだけ小数を1桁足す。
+fn zoom_label(zoom: f64) -> Option<String> {
+    if (zoom - 1.0).abs() < 1e-9 {
+        return None;
+    }
+    let percent = zoom * 100.0;
+    Some(if percent < 100.0 {
+        format!("{percent:.1}%")
+    } else {
+        format!("{}%", percent.round() as i64)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn ビューポートはキャンバス座標を画面座標に写す() {
-        let viewport = Viewport {
-            origin: Point::new(50.0, 20.0),
-            zoom: 2.0,
-        };
-        assert_eq!(viewport.to_screen(Point::ZERO), Point::new(50.0, 20.0));
-        assert_eq!(
-            viewport.to_screen(Point::new(8.0, 8.0)),
-            Point::new(66.0, 36.0)
-        );
+    fn ズーム中でも描画できる() {
+        let painter = Painter::new().expect("フォント読み込み");
+        let mut editor = Editor::default();
+        let window = Size::new(900.0, 700.0);
+        editor.set_view_area(canvas_area(window, 1.0), 1.0);
+        for keys in [":set ruler<CR>", "8zi", "16zo"] {
+            for key in crate::input::key::Key::parse_seq(keys).unwrap() {
+                editor.feed_key(key);
+            }
+            let mut scene = Scene::new();
+            painter.draw(&mut scene, &editor, window, 1.0);
+            assert!(
+                scene.encoding().n_paths > 0,
+                "{keys} でパスが積まれていない"
+            );
+        }
     }
 
     #[test]

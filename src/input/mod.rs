@@ -14,5 +14,6 @@ pub mod parser;
 
 pub use command::{
     Command, Display, DrawKind, Motion, Operator, PasteHandle, SimpleAction, Target, TransformVerb,
+    ViewAction,
 };
 pub use parser::{Outcome, Parser};

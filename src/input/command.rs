@@ -29,17 +29,29 @@ pub enum MotionKind {
     LineStart,
     /// `$` — 現在行(現在のy座標)の右端。
     LineEnd,
+    /// `H` — 表示領域の上端。
+    ScreenTop,
+    /// `M` — 表示領域の中央。
+    ScreenMiddle,
+    /// `L` — 表示領域の下端。
+    ScreenBottom,
 }
 
 impl MotionKind {
-    /// カウントを取らないモーション (`gg` `G` `0` `$`) かどうか。
+    /// カウントを取らないモーション (`gg` `G` `0` `$` `H` `M` `L`) かどうか。
     ///
-    /// これらに前置されたカウントは捨てる。vim の `10gg` 相当を
+    /// これらに前置されたカウントは捨てる。vim の `10gg` や `3H` 相当を
     /// 導入するかは未定 (§9)。
     pub fn ignores_count(self) -> bool {
         matches!(
             self,
-            Self::ColumnStart | Self::ColumnEnd | Self::LineStart | Self::LineEnd
+            Self::ColumnStart
+                | Self::ColumnEnd
+                | Self::LineStart
+                | Self::LineEnd
+                | Self::ScreenTop
+                | Self::ScreenMiddle
+                | Self::ScreenBottom
         )
     }
 
@@ -56,6 +68,9 @@ impl MotionKind {
             Self::ColumnEnd => Motion::ColumnEnd,
             Self::LineStart => Motion::LineStart,
             Self::LineEnd => Motion::LineEnd,
+            Self::ScreenTop => Motion::ScreenTop,
+            Self::ScreenMiddle => Motion::ScreenMiddle,
+            Self::ScreenBottom => Motion::ScreenBottom,
         }
     }
 }
@@ -73,6 +88,9 @@ pub enum Motion {
     ColumnEnd,
     LineStart,
     LineEnd,
+    ScreenTop,
+    ScreenMiddle,
+    ScreenBottom,
 }
 
 /// 目的語としてモーション or 選択集合を取る操作 (§4.1)。
@@ -139,6 +157,8 @@ pub enum SimpleAction {
     RestoreSelection,
     /// `zr` `zg` — 表示の切り替え (§4.1)。`:set ruler!` `:set grid!` と同じ。
     Toggle(Display),
+    /// `zz` `zi` `zo` — ビューの操作 (§4.1)。
+    View(ViewAction),
     /// `q` — マクロの録画を開始する (次のキーがレジスタ名) / 録画中なら終了する。
     MacroRecord,
     /// `@` — マクロを再生する (次のキーがレジスタ名)。
@@ -172,6 +192,19 @@ pub enum Display {
     Ruler,
     /// `zg` — グリッド線。
     Grid,
+}
+
+/// `z` 接頭辞で行うビューの操作 (§4.1)。
+///
+/// カーソルを動かさないので、オペレータの目的語にはならない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewAction {
+    /// `zz` — カーソルを表示領域の中央へ持ってくる。
+    Center,
+    /// `zi` — 拡大。固定点はカーソル。
+    ZoomIn,
+    /// `zo` — 縮小。固定点はカーソル。
+    ZoomOut,
 }
 
 /// ドローモードで次に確定するものの種類 (§4.2)。
