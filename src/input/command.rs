@@ -31,12 +31,14 @@ pub enum MotionKind {
     LineEnd,
     /// `H` — 表示領域の上端。
     ScreenTop,
-    /// `M` — 表示領域の中央。
-    ScreenMiddle,
+    /// `M` — 表示領域の中央の行。
+    ScreenMiddleRow,
     /// `L` — 表示領域の下端。
     ScreenBottom,
     /// `g0` — 表示領域の左端。
     ScreenLeft,
+    /// `gm` — 表示領域の中央の列。
+    ScreenMiddleColumn,
     /// `g$` — 表示領域の右端。
     ScreenRight,
 }
@@ -67,9 +69,10 @@ impl MotionKind {
             Self::LineStart => Motion::LineStart,
             Self::LineEnd => Motion::LineEnd,
             Self::ScreenTop => Motion::ScreenTop,
-            Self::ScreenMiddle => Motion::ScreenMiddle,
+            Self::ScreenMiddleRow => Motion::ScreenMiddleRow,
             Self::ScreenBottom => Motion::ScreenBottom,
             Self::ScreenLeft => Motion::ScreenLeft,
+            Self::ScreenMiddleColumn => Motion::ScreenMiddleColumn,
             Self::ScreenRight => Motion::ScreenRight,
         }
     }
@@ -89,9 +92,10 @@ pub enum Motion {
     LineStart,
     LineEnd,
     ScreenTop,
-    ScreenMiddle,
+    ScreenMiddleRow,
     ScreenBottom,
     ScreenLeft,
+    ScreenMiddleColumn,
     ScreenRight,
 }
 

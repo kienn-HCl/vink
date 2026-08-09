@@ -139,9 +139,10 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("$", Bind::Motion(MotionKind::LineEnd)),
     // 画面に対する移動。キャンバスではなく見えている範囲で決まる (§4.1)。
     ("H", Bind::Motion(MotionKind::ScreenTop)),
-    ("M", Bind::Motion(MotionKind::ScreenMiddle)),
+    ("M", Bind::Motion(MotionKind::ScreenMiddleRow)),
     ("L", Bind::Motion(MotionKind::ScreenBottom)),
     ("g0", Bind::Motion(MotionKind::ScreenLeft)),
+    ("gm", Bind::Motion(MotionKind::ScreenMiddleColumn)),
     ("g$", Bind::Motion(MotionKind::ScreenRight)),
     // オペレータ
     ("d", Bind::Operator(Operator::Delete)),
@@ -228,9 +229,10 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
     ("0", Bind::Motion(MotionKind::LineStart)),
     ("$", Bind::Motion(MotionKind::LineEnd)),
     ("H", Bind::Motion(MotionKind::ScreenTop)),
-    ("M", Bind::Motion(MotionKind::ScreenMiddle)),
+    ("M", Bind::Motion(MotionKind::ScreenMiddleRow)),
     ("L", Bind::Motion(MotionKind::ScreenBottom)),
     ("g0", Bind::Motion(MotionKind::ScreenLeft)),
+    ("gm", Bind::Motion(MotionKind::ScreenMiddleColumn)),
     ("g$", Bind::Motion(MotionKind::ScreenRight)),
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),

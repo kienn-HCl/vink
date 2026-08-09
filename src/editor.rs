@@ -760,9 +760,12 @@ impl Editor {
             // 画面に対する移動 (§4.1)。キャンバスではなく見えている範囲で決まるので、
             // ズームしていなければ `gg` / `G` と同じ所に着く。
             Motion::ScreenTop => single(Point::new(from.x, self.view.visible().y0)),
-            Motion::ScreenMiddle => single(Point::new(from.x, self.view.visible().center().y)),
+            Motion::ScreenMiddleRow => single(Point::new(from.x, self.view.visible().center().y)),
             Motion::ScreenBottom => single(Point::new(from.x, self.view.visible().y1)),
             Motion::ScreenLeft => single(Point::new(self.view.visible().x0, from.y)),
+            Motion::ScreenMiddleColumn => {
+                single(Point::new(self.view.visible().center().x, from.y))
+            }
             Motion::ScreenRight => single(Point::new(self.view.visible().x1, from.y)),
             Motion::NextObject(count) | Motion::PrevObject(count) => {
                 let forward = matches!(motion, Motion::NextObject(_));
@@ -3986,7 +3989,9 @@ mod jump_landing_tests {
     #[test]
     fn 位置モーションは格子の交点に載る() {
         let mut editor = editor_at(8.0, 8.0);
-        for keys in ["3l", "2j", "gg", "G", "0", "$", "H", "M", "L"] {
+        for keys in [
+            "3l", "2j", "gg", "G", "0", "$", "H", "M", "L", "g0", "gm", "g$",
+        ] {
             feed(&mut editor, keys);
             let c = editor.cursor();
             assert!(
@@ -4106,6 +4111,9 @@ mod view_tests {
         assert_eq!(editor.cursor().x, 0.0);
         feed(&mut editor, "g$");
         assert_eq!(editor.cursor().x, DEFAULT_CANVAS.width);
+        // 中央は交点に載るまで丸められる。
+        feed(&mut editor, "gm");
+        assert!((editor.cursor().x - DEFAULT_CANVAS.width / 2.0).abs() <= DEFAULT_GRID / 2.0);
     }
 
     #[test]
@@ -4113,14 +4121,14 @@ mod view_tests {
         let mut editor = editor_with_view();
         feed(&mut editor, "gg8j");
         let y = editor.cursor().y;
-        for keys in ["g0", "g$"] {
+        for keys in ["g0", "gm", "g$"] {
             feed(&mut editor, keys);
             assert_eq!(editor.cursor().y, y, "{keys} が y を動かした");
         }
     }
 
     #[test]
-    fn 拡大するとg0は見えている左端へ行く() {
+    fn 拡大するとg0とgmは見えている範囲で決まる() {
         let mut editor = editor_with_view();
         feed(&mut editor, "zz8zi");
         let visible = editor.view.visible();
@@ -4131,6 +4139,12 @@ mod view_tests {
         assert!(
             (left - visible.x0).abs() <= DEFAULT_GRID,
             "見えている左端から離れている ({left} vs {visible:?})"
+        );
+        feed(&mut editor, "gm");
+        let middle = editor.cursor().x;
+        assert!(
+            (middle - visible.center().x).abs() <= DEFAULT_GRID,
+            "見えている中央から離れている ({middle} vs {visible:?})"
         );
     }
 
