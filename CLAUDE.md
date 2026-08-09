@@ -103,6 +103,7 @@
 | `src/editor.rs` | エディタ状態 (カーソル・作図中の点列・選択) とコマンド適用 |
 | `src/render/` | vello シーンの組み立て (§6)。`text.rs` は埋め込みフォント描画 |
 | `src/app.rs` | winit イベントループと vello レンダラの結線 |
+| `src/panic_log.rs` | 落ちたときの内容を `vink-panic.log` に残す (§9 の配布) |
 
 拡張の勘所:
 

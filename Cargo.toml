@@ -1,6 +1,6 @@
 [package]
 name = "vink"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "vim的なモーダル操作で描くキーボード主体のベクターお絵かきツール"
 license = "MIT"

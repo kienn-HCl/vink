@@ -1,6 +1,12 @@
+// Windows でコンソール窓を連れてこない。GUI アプリなので、ダブルクリックで
+// 黒い窓が付いてくるのはおかしい。debug ビルドでは付けたままにして、開発中は
+// ログをそのまま読めるようにする。release で落ちたときの手がかりは
+// [`panic_log`] がファイルに残す。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! vink — vim的なモーダル操作で描くキーボード主体のベクターお絵かきツール。
 //!
-//! 仕様は `vink-spec.md` を参照。現在の実装範囲は M8 (ビュー) まで。
+//! 仕様は `vink-spec.md` を参照。現在の実装範囲は M9 (配布) まで。
 
 mod app;
 mod cmdline;
@@ -10,6 +16,7 @@ mod hint;
 mod history;
 mod input;
 mod mode;
+mod panic_log;
 mod render;
 mod svg;
 mod view;
@@ -20,6 +27,7 @@ use app::App;
 use render::Painter;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    panic_log::install();
     let painter = Painter::new()?;
     App::new(painter).run()?;
     Ok(())

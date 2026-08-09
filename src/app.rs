@@ -118,9 +118,13 @@ impl App {
             )
             .expect("テクスチャへの描画に失敗");
 
-        let surface_texture = match surface.surface.get_current_texture() {
-            CurrentSurfaceTexture::Success(texture) => texture,
-            CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Suboptimal(_) => {
+        // `Suboptimal` は「表示はできるが構成が合っていない」で、テクスチャを伴う。
+        // ここで先にサーフェスを組み直すと、そのテクスチャを掴んだままサーフェスを
+        // 作り直すことになり wgpu の検証に落ちる。描いて present してから組み直す。
+        let (surface_texture, reconfigure) = match surface.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(texture) => (texture, false),
+            CurrentSurfaceTexture::Suboptimal(texture) => (texture, true),
+            CurrentSurfaceTexture::Outdated => {
                 self.context.configure_surface(surface);
                 window.request_redraw();
                 return;
@@ -149,6 +153,12 @@ impl App {
         );
         device_handle.queue.submit([encoder.finish()]);
         surface_texture.present();
+        // テクスチャを手放したので、ここなら安全に組み直せる。
+        if reconfigure {
+            self.context.configure_surface(surface);
+            window.request_redraw();
+        }
+        let device_handle = &self.context.devices[surface.dev_id];
         device_handle
             .device
             .poll(wgpu::PollType::Poll)
