@@ -1,0 +1,43 @@
+name: CI
+
+# 開発は Nix flake で行うが、CI は rustup を使う。Windows で nix が使えないため、
+# 両OSを同じ土俵に乗せている。ローカルとの差は「同じ stable を別の経路で入れる」だけ。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    strategy:
+      # 片方が落ちても、もう片方の結果は知りたい。
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ツールチェーンを揃える
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # 書式はOSに依らないので Linux でだけ見る。
+      - name: 書式
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+
+      - name: lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      # テストは GPU もウィンドウも要らない (パーサ・キーマップ・カーソル移動・
+      # フォント読み込み・シーン組み立て) ので、ヘッドレスのランナーでそのまま走る。
+      - name: テスト
+        run: cargo test

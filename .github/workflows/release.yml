@@ -1,0 +1,81 @@
+name: Release
+
+# `v` で始まるタグを push すると、Linux と Windows のバイナリを作って
+# GitHub Release に添付する。
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ツールチェーンを揃える
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Cargo.lock を固定したまま作る。手元で通したものと同じ依存で出す。
+      - name: ビルド
+        run: cargo build --release --locked
+
+      # フォントをバイナリに埋め込んでいるので、そのライセンスも一緒に配る。
+      - name: 固める (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          dir="vink-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir "$dir"
+          cp target/release/vink README.md LICENSE assets/DejaVuSansMono.LICENSE "$dir"/
+          tar czf "$dir.tar.gz" "$dir"
+
+      - name: 固める (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "vink-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item target/release/vink.exe, README.md, LICENSE, assets/DejaVuSansMono.LICENSE $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vink-${{ matrix.target }}
+          path: |
+            *.tar.gz
+            *.zip
+          if-no-files-found: error
+
+  # 添付は1つのジョブにまとめる。ビルドごとに release を作ろうとすると、
+  # 同じタグに対して同時に作りにいって競合する。
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: リリースを作る
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag
