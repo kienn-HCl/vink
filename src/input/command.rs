@@ -35,23 +35,21 @@ pub enum MotionKind {
     ScreenMiddle,
     /// `L` — 表示領域の下端。
     ScreenBottom,
+    /// `g0` — 表示領域の左端。
+    ScreenLeft,
+    /// `g$` — 表示領域の右端。
+    ScreenRight,
 }
 
 impl MotionKind {
-    /// カウントを取らないモーション (`gg` `G` `0` `$` `H` `M` `L`) かどうか。
+    /// カウントを取らないモーション (端へ飛ぶもの全部) かどうか。
     ///
     /// これらに前置されたカウントは捨てる。vim の `10gg` や `3H` 相当を
     /// 導入するかは未定 (§9)。
     pub fn ignores_count(self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Self::ColumnStart
-                | Self::ColumnEnd
-                | Self::LineStart
-                | Self::LineEnd
-                | Self::ScreenTop
-                | Self::ScreenMiddle
-                | Self::ScreenBottom
+            Self::Left | Self::Right | Self::Up | Self::Down | Self::NextObject | Self::PrevObject
         )
     }
 
@@ -71,6 +69,8 @@ impl MotionKind {
             Self::ScreenTop => Motion::ScreenTop,
             Self::ScreenMiddle => Motion::ScreenMiddle,
             Self::ScreenBottom => Motion::ScreenBottom,
+            Self::ScreenLeft => Motion::ScreenLeft,
+            Self::ScreenRight => Motion::ScreenRight,
         }
     }
 }
@@ -91,6 +91,21 @@ pub enum Motion {
     ScreenTop,
     ScreenMiddle,
     ScreenBottom,
+    ScreenLeft,
+    ScreenRight,
+}
+
+impl Motion {
+    /// ジャンプリストに積む移動か (§4.1 の `<C-o>` / `<C-i>`)。
+    ///
+    /// vim と同じく、hjkl のような1歩ずつの移動は積まない。積むと1つ戻るのに
+    /// 何度も打つことになり、履歴として役に立たなくなる。
+    pub fn is_jump(self) -> bool {
+        !matches!(
+            self,
+            Self::Left(_) | Self::Right(_) | Self::Up(_) | Self::Down(_)
+        )
+    }
 }
 
 /// 目的語としてモーション or 選択集合を取る操作 (§4.1)。
@@ -159,6 +174,8 @@ pub enum SimpleAction {
     Toggle(Display),
     /// `zz` `zi` `zo` — ビューの操作 (§4.1)。
     View(ViewAction),
+    /// `<C-o>` `<C-i>` — ジャンプリストを遡る / 戻る (§4.1)。
+    Jump(JumpDirection),
     /// `q` — マクロの録画を開始する (次のキーがレジスタ名) / 録画中なら終了する。
     MacroRecord,
     /// `@` — マクロを再生する (次のキーがレジスタ名)。
@@ -192,6 +209,15 @@ pub enum Display {
     Ruler,
     /// `zg` — グリッド線。
     Grid,
+}
+
+/// ジャンプリストのどちら向きか (§4.1)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpDirection {
+    /// `<C-o>` — 古いほうへ。
+    Back,
+    /// `<C-i>` — 新しいほうへ。
+    Forward,
 }
 
 /// `z` 接頭辞で行うビューの操作 (§4.1)。

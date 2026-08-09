@@ -7,7 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::command::{
-    Display, DrawKind, MotionKind, Operator, PasteHandle, SimpleAction, TransformVerb, ViewAction,
+    Display, DrawKind, JumpDirection, MotionKind, Operator, PasteHandle, SimpleAction,
+    TransformVerb, ViewAction,
 };
 use super::key::{Key, KeyParseError};
 use crate::mode::Mode;
@@ -140,6 +141,8 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("H", Bind::Motion(MotionKind::ScreenTop)),
     ("M", Bind::Motion(MotionKind::ScreenMiddle)),
     ("L", Bind::Motion(MotionKind::ScreenBottom)),
+    ("g0", Bind::Motion(MotionKind::ScreenLeft)),
+    ("g$", Bind::Motion(MotionKind::ScreenRight)),
     // オペレータ
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
@@ -175,6 +178,15 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("<C-r>", Bind::Simple(SimpleAction::Redo)),
     (".", Bind::Simple(SimpleAction::Repeat)),
     ("f", Bind::Simple(SimpleAction::Hint)),
+    // ジャンプリスト (§4.1)。
+    (
+        "<C-o>",
+        Bind::Simple(SimpleAction::Jump(JumpDirection::Back)),
+    ),
+    (
+        "<C-i>",
+        Bind::Simple(SimpleAction::Jump(JumpDirection::Forward)),
+    ),
     ("q", Bind::Simple(SimpleAction::MacroRecord)),
     ("@", Bind::Simple(SimpleAction::MacroPlay)),
     // モード遷移
@@ -218,6 +230,8 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
     ("H", Bind::Motion(MotionKind::ScreenTop)),
     ("M", Bind::Motion(MotionKind::ScreenMiddle)),
     ("L", Bind::Motion(MotionKind::ScreenBottom)),
+    ("g0", Bind::Motion(MotionKind::ScreenLeft)),
+    ("g$", Bind::Motion(MotionKind::ScreenRight)),
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
     (

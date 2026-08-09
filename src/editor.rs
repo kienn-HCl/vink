@@ -15,8 +15,8 @@ use crate::hint::{self, Hint, HintOutcome, HintState};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
 use crate::input::{
-    Command, Display, DrawKind, Motion, Operator, Outcome, Parser, PasteHandle, SimpleAction,
-    Target, TransformVerb, ViewAction,
+    Command, Display, DrawKind, JumpDirection, Motion, Operator, Outcome, Parser, PasteHandle,
+    SimpleAction, Target, TransformVerb, ViewAction,
 };
 use crate::mode::Mode;
 use crate::svg;
@@ -24,6 +24,56 @@ use crate::view::View;
 
 /// グリッド幅の既定値 (§3.3)。`:set gridwidth=N` で変更する。
 pub const DEFAULT_GRID: f64 = 8.0;
+
+/// ジャンプリストに残す位置の数 (§4.1)。vim の `'jumplist'` と同じ 100。
+const JUMP_LIST_LIMIT: usize = 100;
+
+/// 大きく飛んだ位置の履歴 (§4.1 の `<C-o>` / `<C-i>`)。
+///
+/// vim のジャンプリストと同じ形。`index` は次に `<C-o>` で戻る位置の1つ後ろを指し、
+/// `entries.len()` に等しいとき「履歴の末尾にいる」を表す。
+#[derive(Debug, Default)]
+struct JumpList {
+    entries: Vec<Point>,
+    index: usize,
+}
+
+impl JumpList {
+    /// 飛ぶ直前の位置を積む。以降の「戻る先」は捨てる。
+    fn record(&mut self, from: Point) {
+        self.entries.truncate(self.index);
+        // 同じ場所を続けて積んでも `<C-o>` が空振りするだけなので省く。
+        if self.entries.last() != Some(&from) {
+            self.entries.push(from);
+            if self.entries.len() > JUMP_LIST_LIMIT {
+                self.entries.remove(0);
+            }
+        }
+        self.index = self.entries.len();
+    }
+
+    /// `<C-o>` — 1つ古い位置。`current` は今のカーソル。
+    fn back(&mut self, current: Point) -> Option<Point> {
+        if self.index == 0 {
+            return None;
+        }
+        // 末尾から戻るときは今の位置も積んでおく。これがないと `<C-i>` で帰れない。
+        if self.index == self.entries.len() {
+            self.entries.push(current);
+        }
+        self.index -= 1;
+        self.entries.get(self.index).copied()
+    }
+
+    /// `<C-i>` — 1つ新しい位置。
+    fn forward(&mut self) -> Option<Point> {
+        if self.index + 1 >= self.entries.len() {
+            return None;
+        }
+        self.index += 1;
+        self.entries.get(self.index).copied()
+    }
+}
 
 /// ヤンクしたオブジェクトの控え。
 ///
@@ -263,6 +313,8 @@ pub struct Editor {
     cursor: Point,
     /// 表示領域の倍率と位置 (§4.1 の `zz` `zi` `zo`)。
     pub view: View,
+    /// 大きく飛んだ位置の履歴 (§4.1 の `<C-o>` / `<C-i>`)。
+    jumps: JumpList,
     /// 入力の状態機械 (§5)。
     pub parser: Parser,
     /// undoツリー (§3.1)。ドキュメントへの編集はすべてここを通す。
@@ -316,6 +368,7 @@ impl Default for Editor {
             grid: DEFAULT_GRID,
             cursor,
             view: View::default(),
+            jumps: JumpList::default(),
             parser: Parser::default(),
             history: History::default(),
             selection: Vec::new(),
@@ -498,6 +551,7 @@ impl Editor {
                 Display::Grid => self.show_grid = !self.show_grid,
             },
             SimpleAction::View(action) => self.apply_view(action, count),
+            SimpleAction::Jump(direction) => self.jump_history(direction, count),
             SimpleAction::ScaleUniform { grow } => {
                 self.adjust_scale_uniform(if grow { 1.0 } else { -1.0 }, count);
             }
@@ -708,6 +762,8 @@ impl Editor {
             Motion::ScreenTop => single(Point::new(from.x, self.view.visible().y0)),
             Motion::ScreenMiddle => single(Point::new(from.x, self.view.visible().center().y)),
             Motion::ScreenBottom => single(Point::new(from.x, self.view.visible().y1)),
+            Motion::ScreenLeft => single(Point::new(self.view.visible().x0, from.y)),
+            Motion::ScreenRight => single(Point::new(self.view.visible().x1, from.y)),
             Motion::NextObject(count) | Motion::PrevObject(count) => {
                 let forward = matches!(motion, Motion::NextObject(_));
                 let mut points = Vec::new();
@@ -1136,6 +1192,8 @@ impl Editor {
             return;
         }
         if let Some(anchor) = self.document.object_by_id(id).map(Object::anchor) {
+            // ヒントは画面の端から端まで飛ぶので、モーション以上に戻りたくなる (§4.1)。
+            self.jumps.record(self.cursor);
             self.cursor = self.clamp_to_canvas(anchor);
         }
     }
@@ -1732,7 +1790,30 @@ impl Editor {
             self.extend_selection_along(&path);
         }
         if let Some(&last) = path.last() {
+            if motion.is_jump() && last != self.cursor {
+                self.jumps.record(self.cursor);
+            }
             self.cursor = last;
+        }
+    }
+
+    /// `<C-o>` / `<C-i>` — ジャンプリストを辿る (§4.1)。
+    fn jump_history(&mut self, direction: JumpDirection, count: u32) {
+        let mut moved = false;
+        for _ in 0..count.max(1) {
+            let next = match direction {
+                JumpDirection::Back => self.jumps.back(self.cursor),
+                JumpDirection::Forward => self.jumps.forward(),
+            };
+            let Some(to) = next else { break };
+            self.cursor = self.clamp_to_canvas(to);
+            moved = true;
+        }
+        if !moved {
+            self.report_error(match direction {
+                JumpDirection::Back => "at the oldest jump",
+                JumpDirection::Forward => "at the newest jump",
+            });
         }
     }
 
@@ -4019,6 +4100,41 @@ mod view_tests {
     }
 
     #[test]
+    fn 等倍ではg0とgダラーがキャンバスの左端右端へ行く() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "g0");
+        assert_eq!(editor.cursor().x, 0.0);
+        feed(&mut editor, "g$");
+        assert_eq!(editor.cursor().x, DEFAULT_CANVAS.width);
+    }
+
+    #[test]
+    fn g0とgダラーはy座標を保つ() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "gg8j");
+        let y = editor.cursor().y;
+        for keys in ["g0", "g$"] {
+            feed(&mut editor, keys);
+            assert_eq!(editor.cursor().y, y, "{keys} が y を動かした");
+        }
+    }
+
+    #[test]
+    fn 拡大するとg0は見えている左端へ行く() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "zz8zi");
+        let visible = editor.view.visible();
+        assert!(visible.width() < DEFAULT_CANVAS.width, "拡大できていない");
+        feed(&mut editor, "g0");
+        let left = editor.cursor().x;
+        assert!(left > 0.0, "キャンバスの左端まで行ってしまった");
+        assert!(
+            (left - visible.x0).abs() <= DEFAULT_GRID,
+            "見えている左端から離れている ({left} vs {visible:?})"
+        );
+    }
+
+    #[test]
     fn 縮小しきってもキャンバス全体が見えたままになる() {
         let mut editor = editor_with_view();
         feed(&mut editor, "20zo");
@@ -4033,5 +4149,101 @@ mod view_tests {
             visible.center(),
             Point::new(DEFAULT_CANVAS.width / 2.0, DEFAULT_CANVAS.height / 2.0)
         );
+    }
+}
+
+/// ジャンプリスト (§4.1 の `<C-o>` / `<C-i>`)。
+#[cfg(test)]
+mod jump_list_tests {
+    use super::tests::feed;
+    use super::*;
+
+    /// 端へ飛ぶモーションを1つ打つたびに、飛ぶ前の位置が積まれる。
+    #[test]
+    fn 大きく飛んだ位置へ戻れる() {
+        let mut editor = Editor::default();
+        feed(&mut editor, "gg");
+        let top = editor.cursor();
+        feed(&mut editor, "G");
+        assert_ne!(editor.cursor(), top);
+        feed(&mut editor, "<C-o>");
+        assert_eq!(editor.cursor(), top, "<C-o> で飛ぶ前へ戻らない");
+    }
+
+    #[test]
+    fn 戻ったあと進める() {
+        let mut editor = Editor::default();
+        feed(&mut editor, "gg");
+        feed(&mut editor, "G");
+        let bottom = editor.cursor();
+        feed(&mut editor, "<C-o>");
+        feed(&mut editor, "<C-i>");
+        assert_eq!(editor.cursor(), bottom, "<C-i> で戻れない");
+    }
+
+    #[test]
+    fn hjklは積まない() {
+        let mut editor = Editor::default();
+        feed(&mut editor, "gg");
+        let top = editor.cursor();
+        feed(&mut editor, "G");
+        feed(&mut editor, "5l3k");
+        feed(&mut editor, "<C-o>");
+        assert_eq!(editor.cursor(), top, "hjkl が履歴に混ざっている");
+    }
+
+    #[test]
+    fn カウントでまとめて戻れる() {
+        let mut editor = Editor::default();
+        feed(&mut editor, "gg");
+        let top = editor.cursor();
+        feed(&mut editor, "G0$");
+        feed(&mut editor, "3<C-o>");
+        assert_eq!(editor.cursor(), top);
+    }
+
+    #[test]
+    fn 履歴の端では動かず知らせる() {
+        let mut editor = Editor::default();
+        let start = editor.cursor();
+        feed(&mut editor, "<C-o>");
+        assert_eq!(editor.cursor(), start);
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        feed(&mut editor, "G");
+        feed(&mut editor, "<C-i>");
+        assert!(
+            editor.message().is_some_and(|m| m.is_error),
+            "先頭で <C-i> は空振りする"
+        );
+    }
+
+    #[test]
+    fn 戻ってから飛ぶと先の履歴は捨てられる() {
+        let mut editor = Editor::default();
+        feed(&mut editor, "gg");
+        let top = editor.cursor();
+        feed(&mut editor, "G");
+        feed(&mut editor, "<C-o>");
+        // ここから別の場所へ飛ぶと、`G` の位置は履歴から外れる。
+        feed(&mut editor, "$");
+        let branched = editor.cursor();
+        feed(&mut editor, "<C-i>");
+        assert_eq!(editor.cursor(), branched, "捨てたはずの先へ進んでしまった");
+        feed(&mut editor, "<C-o>");
+        assert_eq!(editor.cursor(), top);
+    }
+
+    #[test]
+    fn 履歴は上限で打ち切られる() {
+        let mut editor = Editor::default();
+        // 上限を超えて往復する。古いものから落ちるだけで、破綻はしない。
+        for _ in 0..JUMP_LIST_LIMIT + 20 {
+            feed(&mut editor, "gg");
+            feed(&mut editor, "G");
+        }
+        assert!(editor.jumps.entries.len() <= JUMP_LIST_LIMIT);
+        for _ in 0..JUMP_LIST_LIMIT + 20 {
+            feed(&mut editor, "<C-o>");
+        }
     }
 }

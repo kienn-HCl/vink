@@ -10,6 +10,7 @@
 #
 # 第1引数が出力名、以降が送るキー。`@名前` は特殊キー (wtype -k に渡す名前)。
 #   @Return @Escape @space @Tab @BackSpace @Up @Down
+# `^文字` は Ctrl 修飾 (`^o` で Ctrl-O)。
 # それ以外の引数は文字列としてそのまま打たれる。
 #
 # 出力: $VINK_SHOT_DIR/<名前>.png       ウィンドウ全体
@@ -42,6 +43,7 @@ sleep 0.6
 for arg in "$@"; do
   case "$arg" in
     @*) wtype -k "${arg#@}" ;;
+    ^?) wtype -M ctrl -k "${arg#^}" -m ctrl ;;
     *)  wtype -- "$arg" ;;
   esac
   sleep 0.35
