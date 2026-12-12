@@ -152,10 +152,14 @@ Nix 本体は、RHEL 系なら EPEL の `nix` `nix-daemon` `nix-system` で入�
 
 CI (`.github/workflows/ci.yml`) は nix ではなく rustup を使う。Windows で nix が
 使えないので両OSを同じ土俵に乗せている。手元で `cargo clippy --all-targets -- -D warnings`
-まで通しておく。ただし CI は rustup の最新 stable なので、flake.lock の nixpkgs より
-rustc が新しいことがあり、手元に無い新しい clippy リントで落ちることがある
-(`chunks_exact_to_as_chunks` で実際に落ちた)。その場合はリントに従って直す。
-MSRV は 1.88 なので、提案された API がそれより新しくないかだけ確かめる。
+まで通しておけば CI で落ちない。
+
+Rust の版は `rust-toolchain.toml` で固定している。CI は rustup がこのファイルを読み、
+devShell は flake.nix の rust-overlay が同じファイルを読む。以前は CI だけ最新 stable で、
+手元に無い新しい clippy リントで落ちた (`chunks_exact_to_as_chunks`)。上げるときは
+`rust-toolchain.toml` の1行を変え、clippy の新しい指摘をまとめて直す PR にする。
+flake は git に載っているファイルしか見ないので、新しいファイルは `git add` してから
+`nix develop` する。
 
 ### 実機での動作確認
 

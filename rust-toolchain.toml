@@ -1,0 +1,6 @@
+# Rust の版をここで固定する。CI (rustup) も devShell (flake.nix の rust-overlay) も
+# このファイルを読むので、手元と CI で版がずれない。上げるときはこの1行を変える。
+[toolchain]
+channel = "1.97.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

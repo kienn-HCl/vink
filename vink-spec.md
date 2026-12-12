@@ -342,7 +342,8 @@ M7 から M9 を先に置いたのは、1つずつが小さく、毎日の手触
 
 ### 配布 (M9)
 
-- **開発は Nix flake、CI は rustup。** Windows で nix が使えないので、両OSを同じ土俵に乗せた。ローカルとの差は「同じ stable を別の経路で入れる」だけ。
+- **開発は Nix flake、CI は rustup。** Windows で nix が使えないので、両OSを同じ土俵に乗せた。
+- **Rust の版は `rust-toolchain.toml` で固定し、両方がこのファイルを読む。** CI だけ最新 stable を追っていた頃、手元に無い新しい clippy リントで CI が落ちた。版を上げるのは、新しい指摘をまとめて直すときに意図して行う。
 - **Linux のランナーに追加のシステムライブラリは要らない。** winit も wgpu も X11 / Wayland / Vulkan を dlopen するので、素の ubuntu-latest でビルドもテストも通る (実測)。
 - **改行は `.gitattributes` で LF に固定する。** Windows の checkout は既定で CRLF へ変換するが、ソースには生の改行を含む文字列リテラル (SVG のヘッダ) があり、変換されると書き出しに `\r` が混ざる。
 - **Release への添付は1つのジョブにまとめる。** OSごとのビルドがそれぞれ release を作りにいくと、同じタグに対して競合する。ビルドは成果物を上げるだけにして、添付は後段の1ジョブが引き受ける。

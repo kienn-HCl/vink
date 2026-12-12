@@ -168,7 +168,7 @@ nix develop -c cargo test    # テスト (GPU不要)
 nix develop -c cargo build   # ビルド
 ```
 
-Nix を使わない場合は、Rust 1.88 以降(edition 2024、vello の MSRV)と、winit / wgpu が要求するシステムライブラリを各自で揃える。
+Nix を使わない場合は、rustup があれば `rust-toolchain.toml` に書いた版の Rust が自動で入る。winit / wgpu が要求するシステムライブラリは各自で揃える。
 
 > 非NixOSホストでは、GPUドライバ(Vulkan ICD の実体)を nixpkgs 側で供給できない。
 > そのため devShell は、ホストに Vulkan ドライバが登録されていれば、ホストのライブラリパスを `LD_LIBRARY_PATH` に足す。
