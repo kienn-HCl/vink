@@ -1,7 +1,7 @@
 name: CI
 
 # 開発は Nix flake で行うが、CI は rustup を使う。Windows で nix が使えないため、
-# 両OSを同じ土俵に乗せている。ローカルとの差は「同じ stable を別の経路で入れる」だけ。
+# 両OSを同じ土俵に乗せている。版は rust-toolchain.toml で固定し、devShell も同じファイルを読む。
 
 on:
   push:
@@ -24,8 +24,7 @@ jobs:
 
       - name: ツールチェーンを揃える
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
+          rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
 

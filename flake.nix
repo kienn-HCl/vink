@@ -2,12 +2,20 @@
   description = "vink - vim-like keyboard-driven vector drawing tool";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  # Rust は rust-toolchain.toml の版を使う。CI (rustup) と同じファイルを読むため。
+  inputs.rust-overlay = {
+    url = "github:oxalica/rust-overlay";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, rust-overlay }:
     let
       forAllSystems = f:
         nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ]
-          (system: f nixpkgs.legacyPackages.${system});
+          (system: f (import nixpkgs {
+            inherit system;
+            overlays = [ rust-overlay.overlays.default ];
+          }));
     in
     {
       devShells = forAllSystems (pkgs:
@@ -27,11 +35,12 @@
         {
           default = pkgs.mkShell {
             packages = with pkgs; [
-              cargo
-              rustc
-              rustfmt
-              clippy
-              rust-analyzer
+              # rustc / cargo / rustfmt / clippy。版は rust-toolchain.toml で固定する。
+              # override の extensions は toml の components を置き換えるので、
+              # rustfmt と clippy もここに並べる。
+              ((rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
+                extensions = [ "rustfmt" "clippy" "rust-src" "rust-analyzer" ];
+              })
               pkg-config
               # 実機動作確認 (tools/drive.sh)。キー送出と画像の切り出しに使う。
               # 画面の取得とウィンドウの操作は、動いているコンポジタ側に頼る。
