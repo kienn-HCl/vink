@@ -301,13 +301,19 @@ impl std::fmt::Display for ReadError {
     }
 }
 
+/// 線と塗りの属性。
+///
+/// 線の端と角は丸を明示する。vink の描画 (kurbo の `Stroke::new`) は丸で描くが、
+/// SVG の既定は端が平ら (`butt`)・角が尖り (`miter`) なので、書かないと
+/// 他のツールで開いたときに見た目が変わる。
 fn style_attrs(style: &Style) -> String {
     let fill = match style.fill {
         Some(color) => hex(color),
         None => "none".to_owned(),
     };
     format!(
-        "fill=\"{fill}\" stroke=\"{}\" stroke-width=\"{}\"",
+        "fill=\"{fill}\" stroke=\"{}\" stroke-width=\"{}\" \
+         stroke-linecap=\"round\" stroke-linejoin=\"round\"",
         hex(style.stroke),
         style.stroke_width
     )
@@ -419,6 +425,8 @@ mod tests {
         assert!(svg.contains("fill=\"none\""));
         assert!(svg.contains("stroke=\"#000000\""));
         assert!(svg.contains("stroke-width=\"2\""));
+        // 描画と同じく、線の端と角は丸 (SVG の既定は平らと尖り)。
+        assert!(svg.contains("stroke-linecap=\"round\" stroke-linejoin=\"round\""));
     }
 
     #[test]
