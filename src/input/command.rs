@@ -1,8 +1,11 @@
-//! パーサが組み立てる語彙 — モーション・オペレータ・確定コマンド (仕様書 §4.1, §5)。
+//! 操作の語彙 — モーション・オペレータ・単発の動作と、それらをまとめた [`Action`]
+//! (仕様書 §4.1, §5)。
 //!
 //! 「オペレータ + モーション」という文法 (§1) をそのまま型にしている。
 //! 語を増やすときは、ここに variant を足して
 //! [`crate::input::keymap`] の表に1行加えるだけで済むようにしてある。
+
+use vello::kurbo::Vec2;
 
 use crate::mode::Mode;
 
@@ -204,15 +207,28 @@ pub enum SimpleAction {
     SetDrawKind(DrawKind),
 }
 
-/// `z` 接頭辞で切り替える表示 (§4.1)。
+/// 表示の真偽の設定 (§6)。`zr` `zg` と `:set ruler` `:set grid` の両方が指す。
 ///
 /// `z` はビュー操作の接頭辞 (`zz` `zi` `zo`) なので、見え方の切り替えもここに属する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
-    /// `zr` — カーソルからの相対目盛り。
+    /// `zr` / `:set ruler` — カーソルからの相対目盛り。
     Ruler,
-    /// `zg` — グリッド線。
+    /// `zg` / `:set grid` — グリッド線。
     Grid,
+}
+
+impl Display {
+    /// すべての表示の設定。`:set` が名前を引き、補完が候補を作るのに使う。
+    pub const ALL: [Display; 2] = [Display::Grid, Display::Ruler];
+
+    /// `:set` での名前。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ruler => "ruler",
+            Self::Grid => "grid",
+        }
+    }
 }
 
 /// ジャンプリストのどちら向きか (§4.1)。
@@ -287,14 +303,49 @@ pub enum Target {
     Implicit,
 }
 
-/// パーサが1つの入力として確定させた結果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Command {
-    /// 単独のモーション。カーソルを動かす。
+/// 変形の量 (§4.1)。動詞ごとに使うものだけが意味を持つ。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformAmount {
+    /// `m` の移動量 (キャンバス座標)。
+    pub delta: Vec2,
+    /// `s` `S` の倍率。軸ごと。
+    pub scale: Vec2,
+    /// `r` `R` の回転角 (度)。
+    pub angle: f64,
+}
+
+impl Default for TransformAmount {
+    fn default() -> Self {
+        Self {
+            delta: Vec2::ZERO,
+            scale: Vec2::new(1.0, 1.0),
+            angle: 0.0,
+        }
+    }
+}
+
+/// エディタに頼める操作 (§5)。[`crate::editor::Editor::run`] が受ける。
+///
+/// キー割り当て・`:` コマンド・`.`・マクロの再生は、どれもこの形を通ってエディタに届く。
+/// 引数を持てるので、キーに `:fill #ff0000` のような操作も割り当てられる
+/// ([`crate::input::keymap::Bind::Action`]。設定ファイルからの割り当ては M10)。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// モーション。カーソルを動かす。変形中は量の指定になる (§4.1)。
     Move(Motion),
     /// オペレータ + 目的語。
-    Apply { operator: Operator, target: Target },
-    /// 単発動作。カウントは前置された数(無指定なら1)。
-    /// `25+` の 25 や、将来の `<count>@<reg>` (§4.1) の回数がここに入る。
+    Operate { operator: Operator, target: Target },
+    /// 引数を取らない単発の動作。`count` は前置されたカウント (無指定なら 1)。
+    /// `25+` の 25 や `3zi` の 3 がここに入る。
     Simple { action: SimpleAction, count: u32 },
+    /// 暗黙の対象 (§3.2) を量どおりに変形して、その場で確定する。
+    /// `.` による変形の繰り返しと `:move` `:scale` `:rotate` がこれになる。
+    TransformBy {
+        verb: TransformVerb,
+        amount: TransformAmount,
+    },
+    /// `:` コマンドを1行実行する。先頭の `:` は含めない (`"fill #ff0000"`)。
+    Ex(String),
+    /// マクロの再生 (§4.1 の `@<reg>`)。`count` 回繰り返す。
+    PlayMacro { register: char, count: u32 },
 }

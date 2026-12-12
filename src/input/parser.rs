@@ -3,18 +3,18 @@
 //! `[count] [operator] [count] [motion|textobject]` を解釈する小さなステートマシン。
 //! 未確定シーケンスはタイムアウトせず、ESC で明示的に破棄する。
 
-use super::command::{Command, Operator, Target};
+use super::command::{Action, Operator, Target};
 use super::key::{Key, KeyCode};
 use super::keymap::{Bind, Keymap, Lookup};
 use crate::mode::Mode;
 
 /// 1打鍵を食わせた結果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     /// まだ確定していない。続きの入力を待つ。
     Pending,
     /// 入力が確定した。
-    Command(Command),
+    Action(Action),
     /// ESC により未確定の入力を破棄した。
     Cancelled,
     /// どの割り当てにも一致しなかった。溜めていた入力は破棄済み。
@@ -125,22 +125,22 @@ impl Parser {
                     self.effective_count()
                 };
                 let motion = kind.with_count(count);
-                let command = match self.operator {
-                    Some(operator) => Command::Apply {
+                let action = match self.operator {
+                    Some(operator) => Action::Operate {
                         operator,
                         target: Target::Motion(motion),
                     },
-                    None => Command::Move(motion),
+                    None => Action::Move(motion),
                 };
                 self.reset();
-                Outcome::Command(command)
+                Outcome::Action(action)
             }
             Bind::Operator(operator) => {
                 // ビジュアルモードでは選択が既にできているので、オペレータは
                 // 目的語を待たずにその場で実行される (§4.3)。
                 if mode == Mode::Visual {
                     self.reset();
-                    return Outcome::Command(Command::Apply {
+                    return Outcome::Action(Action::Operate {
                         operator,
                         target: Target::Implicit,
                     });
@@ -150,7 +150,7 @@ impl Parser {
                     // (ノーマルモードではカーソル直下) を採る。vim の `dd` と同型 (§3.2)。
                     Some(pending) if pending == operator => {
                         self.reset();
-                        return Outcome::Command(Command::Apply {
+                        return Outcome::Action(Action::Operate {
                             operator,
                             target: Target::Implicit,
                         });
@@ -174,7 +174,16 @@ impl Parser {
                 }
                 let count = self.effective_count();
                 self.reset();
-                Outcome::Command(Command::Simple { action, count })
+                Outcome::Action(Action::Simple { action, count })
+            }
+            // 引数まで決まった操作。カウントは取らない。
+            Bind::Action(action) => {
+                if self.operator.is_some() {
+                    self.reset();
+                    return Outcome::Unbound;
+                }
+                self.reset();
+                Outcome::Action(action)
             }
         }
     }
@@ -209,7 +218,7 @@ mod tests {
 
     fn motion(s: &str) -> Motion {
         match feed(s) {
-            Outcome::Command(Command::Move(m)) => m,
+            Outcome::Action(Action::Move(m)) => m,
             other => panic!("モーションが確定しなかった: {other:?}"),
         }
     }
@@ -255,7 +264,7 @@ mod tests {
         assert_eq!(parser.pending_display(), "10");
         assert_eq!(
             feed_into(&mut parser, "j"),
-            Outcome::Command(Command::Move(Motion::Down(10)))
+            Outcome::Action(Action::Move(Motion::Down(10)))
         );
         // 確定したら状態は空になる
         assert!(!parser.has_pending());
@@ -272,7 +281,7 @@ mod tests {
     fn オペレータはモーションを目的語に取る() {
         assert_eq!(
             feed("dw"),
-            Outcome::Command(Command::Apply {
+            Outcome::Action(Action::Operate {
                 operator: Operator::Delete,
                 target: Target::Motion(Motion::NextObject(1)),
             })
@@ -283,14 +292,14 @@ mod tests {
     fn オペレータ前後のカウントは掛け合わされる() {
         assert_eq!(
             feed("2d3w"),
-            Outcome::Command(Command::Apply {
+            Outcome::Action(Action::Operate {
                 operator: Operator::Delete,
                 target: Target::Motion(Motion::NextObject(6)),
             })
         );
         assert_eq!(
             feed("y3j"),
-            Outcome::Command(Command::Apply {
+            Outcome::Action(Action::Operate {
                 operator: Operator::Yank,
                 target: Target::Motion(Motion::Down(3)),
             })
@@ -309,21 +318,21 @@ mod tests {
     fn 単発動作を確定できる() {
         assert_eq!(
             feed("u"),
-            Outcome::Command(Command::Simple {
+            Outcome::Action(Action::Simple {
                 action: SimpleAction::Undo,
                 count: 1,
             })
         );
         assert_eq!(
             feed("<C-r>"),
-            Outcome::Command(Command::Simple {
+            Outcome::Action(Action::Simple {
                 action: SimpleAction::Redo,
                 count: 1,
             })
         );
         assert_eq!(
             feed("x"),
-            Outcome::Command(Command::Simple {
+            Outcome::Action(Action::Simple {
                 action: SimpleAction::DeleteUnderCursor,
                 count: 1,
             })
@@ -339,7 +348,7 @@ mod tests {
         // 破棄後は次の入力が素の状態から始まる
         assert_eq!(
             feed_into(&mut parser, "j"),
-            Outcome::Command(Command::Move(Motion::Down(1)))
+            Outcome::Action(Action::Move(Motion::Down(1)))
         );
     }
 
@@ -350,7 +359,7 @@ mod tests {
         let mut parser = Parser::default();
         assert_eq!(
             parser.feed(Key::parse_seq("<Esc>").unwrap()[0], Mode::Transform),
-            Outcome::Command(Command::Simple {
+            Outcome::Action(Action::Simple {
                 action: SimpleAction::ConfirmTransform,
                 count: 1,
             })
@@ -386,14 +395,14 @@ mod tests {
         // vim の `dd` `yy` と同型。目的語を省略した形 (§3.2)。
         assert_eq!(
             feed("dd"),
-            Outcome::Command(Command::Apply {
+            Outcome::Action(Action::Operate {
                 operator: Operator::Delete,
                 target: Target::Implicit,
             })
         );
         assert_eq!(
             feed("yy"),
-            Outcome::Command(Command::Apply {
+            Outcome::Action(Action::Operate {
                 operator: Operator::Yank,
                 target: Target::Implicit,
             })

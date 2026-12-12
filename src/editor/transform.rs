@@ -1,0 +1,251 @@
+//! 変形 (§4.1 の `m` `s` `r` `S` `R`)。掴んで、量を指定して、確定する。
+//!
+//! 確定するまでドキュメントには触らず、プレビューは [`Editor::visible_objects`] が
+//! 重ねて見せる。確定すると前後のスナップショットを差し替えとして履歴に積む (§9)。
+
+use super::*;
+
+/// 変形の倍率の下限 (§4.1)。1押しぶんの 1%。
+///
+/// 0 を跨がせない。倍率 0 では図形が点や線に潰れ、矩形はパスへ降格し、
+/// そこから先の拡大でも元の形に戻らない (§9)。
+pub(super) const MIN_SCALE: f64 = 0.01;
+
+/// 変形の実行中だけ存在する状態 (§4.1 の `m` `s` `r` `S` `R`)。
+///
+/// 確定するまでドキュメントには触らない。変形後の姿は `previews` に持ち、描画は
+/// ドキュメントの同じ ID のオブジェクトの代わりにそれを見せる (オーバーレイ)。
+/// 確定すると、変形前と変形後のスナップショットを1つの差し替えとして履歴に積む。
+#[derive(Debug, Clone)]
+pub(super) struct PendingTransform {
+    pub(super) verb: TransformVerb,
+    /// 変形の基準点。小文字はカーソル、大文字は対象自身の中心 (§4.1)。
+    pub(super) pivot: Point,
+    /// 変形前の姿。プレビューの作り直しと、履歴の「変える前」に使う。
+    pub(super) originals: Vec<Object>,
+    /// いまの量を掛けた姿。描画と、履歴の「変えた後」に使う。
+    pub(super) previews: Vec<Object>,
+    /// 開始時のカーソル。`m` はここから量だけ動いた位置へカーソルを運ぶ。
+    pub(super) origin_cursor: Point,
+    /// いまの量。
+    pub(super) amount: TransformAmount,
+}
+
+impl PendingTransform {
+    /// いま指定されている変形。
+    fn affine(&self) -> Affine {
+        let around = |inner: Affine| {
+            Affine::translate(self.pivot.to_vec2())
+                * inner
+                * Affine::translate(-self.pivot.to_vec2())
+        };
+        let amount = self.amount;
+        match self.verb {
+            TransformVerb::Move => Affine::translate(amount.delta),
+            TransformVerb::Scale | TransformVerb::ScaleAtCenter => {
+                around(Affine::scale_non_uniform(amount.scale.x, amount.scale.y))
+            }
+            TransformVerb::Rotate | TransformVerb::RotateAtCenter => {
+                around(Affine::rotate(amount.angle.to_radians()))
+            }
+        }
+    }
+
+    /// 変形前の姿に、いまの変形を掛けたもの。
+    fn transformed(&self) -> Vec<Object> {
+        let affine = self.affine();
+        self.originals
+            .iter()
+            .map(|source| {
+                let mut object = source.clone();
+                object.apply_affine(affine);
+                object
+            })
+            .collect()
+    }
+
+    /// ステータスラインに出す、いまの変形量。
+    fn label(&self) -> String {
+        let amount = self.amount;
+        match self.verb {
+            TransformVerb::Move => format!("MOVE {:+}, {:+}", amount.delta.x, amount.delta.y),
+            TransformVerb::Scale | TransformVerb::ScaleAtCenter => format!(
+                "SCALE {}%, {}%",
+                (amount.scale.x * 100.0).round(),
+                (amount.scale.y * 100.0).round()
+            ),
+            TransformVerb::Rotate | TransformVerb::RotateAtCenter => {
+                format!("ROTATE {:+}deg", amount.angle)
+            }
+        }
+    }
+}
+
+impl Editor {
+    /// 変形中なら、いまの量を示すラベル。ステータスラインに出す。
+    pub fn transform_label(&self) -> Option<String> {
+        self.transform().map(PendingTransform::label)
+    }
+
+    /// `m` `s` `r` `S` `R` — 暗黙の対象 (§3.2) を掴んで変形を始める。
+    ///
+    /// オペレータと違って目的語を待たないので、`s10+` のように押した直後から
+    /// 量を指定できる (§4.1)。対象が無ければエラーにし、モードも選択もそのまま残す。
+    pub(super) fn start_transform(&mut self, verb: TransformVerb) -> Result<(), Error> {
+        let targets = self.resolve(TargetPolicy::Implicit)?;
+        let originals: Vec<Object> = targets
+            .iter()
+            .filter_map(|&z| self.document.object_at_z(z).cloned())
+            .collect();
+        self.consume_selection();
+        // 大文字は対象自身の中心、小文字はカーソルを基準点にする (§4.1)。
+        let pivot = if verb.pivots_at_center() {
+            let bounds = originals
+                .iter()
+                .map(Object::bounding_box)
+                .reduce(|a, b| a.union(b))
+                .unwrap_or_default();
+            Point::new((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0)
+        } else {
+            self.cursor
+        };
+        self.state = ModeState::Transform(PendingTransform {
+            verb,
+            pivot,
+            previews: originals.clone(),
+            originals,
+            origin_cursor: self.cursor,
+            amount: TransformAmount::default(),
+        });
+        Ok(())
+    }
+
+    /// 暗黙の対象を量どおりに変形して、その場で確定する ([`Action::TransformBy`])。
+    ///
+    /// `.` による変形の繰り返しと `:move` `:scale` `:rotate` がここを通る。対話版と同じ
+    /// 掴み方・基準点で始め、量を書き込んで確定する。
+    pub(super) fn transform_by(
+        &mut self,
+        verb: TransformVerb,
+        amount: TransformAmount,
+    ) -> RunResult {
+        self.start_transform(verb)?;
+        if let Some(pending) = self.transform_mut() {
+            pending.amount = amount;
+        }
+        // 対話版と同じく、`m` ならカーソルも一緒に運ぶ。
+        self.refresh_transform_preview();
+        self.confirm_transform();
+        DONE
+    }
+
+    /// 変形中のモーション入力。量の指定になり、カーソルは (`m` を除いて) 動かない。
+    pub(super) fn adjust_transform(&mut self, motion: Motion) {
+        let grid = self.grid;
+        let Some(pending) = self.transform_mut() else {
+            return;
+        };
+        // 変形量は「1押し=1単位、カウントで倍数」。移動のカウントと同じ文法 (§5)。
+        let (dx, dy, count) = match motion {
+            Motion::Left(n) => (-1.0, 0.0, n),
+            Motion::Right(n) => (1.0, 0.0, n),
+            Motion::Up(n) => (0.0, -1.0, n),
+            Motion::Down(n) => (0.0, 1.0, n),
+            // 位置を飛ばすモーションは変形量にならない。
+            _ => return,
+        };
+        let count = f64::from(count.max(1));
+        let amount = &mut pending.amount;
+        match pending.verb {
+            TransformVerb::Move => amount.delta += Vec2::new(dx, dy) * count * grid,
+            TransformVerb::Scale | TransformVerb::ScaleAtCenter => {
+                // hjkl は軸別。1押し 1%。
+                amount.scale.x = (amount.scale.x + dx * count / 100.0).max(MIN_SCALE);
+                amount.scale.y = (amount.scale.y + dy * count / 100.0).max(MIN_SCALE);
+            }
+            // h/l で±。1押し 1度。上下は回転に使わない。
+            TransformVerb::Rotate | TransformVerb::RotateAtCenter => amount.angle += dx * count,
+        }
+        self.refresh_transform_preview();
+    }
+
+    /// `+` / `-` — スケールを縦横まとめて増減する。
+    pub(super) fn adjust_scale_uniform(&mut self, sign: f64, count: u32) {
+        let Some(pending) = self.transform_mut() else {
+            return;
+        };
+        if !matches!(
+            pending.verb,
+            TransformVerb::Scale | TransformVerb::ScaleAtCenter
+        ) {
+            return;
+        }
+        let step = sign * f64::from(count.max(1)) / 100.0;
+        let scale = &mut pending.amount.scale;
+        scale.x = (scale.x + step).max(MIN_SCALE);
+        scale.y = (scale.y + step).max(MIN_SCALE);
+        self.refresh_transform_preview();
+    }
+
+    /// プレビューを作り直す。変形前の姿に、いまの変換を掛け直す。
+    ///
+    /// ドキュメントには触らない。描画は [`Editor::visible_objects`] から引く。
+    pub(super) fn refresh_transform_preview(&mut self) {
+        let Some(pending) = self.transform_mut() else {
+            return;
+        };
+        pending.previews = pending.transformed();
+        // `m` は「掴んで運ぶ」ので、対象と一緒にカーソルも動く (§9)。
+        if pending.verb == TransformVerb::Move {
+            let to = pending.origin_cursor + pending.amount.delta;
+            self.cursor = self.clamp_to_grid(to);
+        }
+    }
+
+    /// `ESC` / `Enter` — 変形を確定して履歴に積む。
+    ///
+    /// 変形前と変形後のスナップショットをそのまま差し替えとして積む。undo は変形前の
+    /// 姿を書き戻すだけなので、逆行列を使わずに必ず元へ戻る (§9)。
+    pub(super) fn confirm_transform(&mut self) {
+        let pending = match std::mem::replace(&mut self.state, ModeState::Normal) {
+            ModeState::Transform(pending) => pending,
+            other => {
+                self.state = other;
+                return;
+            }
+        };
+        if pending.affine() == Affine::IDENTITY {
+            return;
+        }
+        self.remember_edit(Action::TransformBy {
+            verb: pending.verb,
+            amount: pending.amount,
+        });
+        // プレビューは描画用なので使わず、いまの量から作り直す。`:move` のように
+        // 量を直接書き込んで確定する経路はプレビューを通らない。
+        let after = pending.transformed();
+        self.history.push(
+            EditCommand::new(CommandKind::Replace {
+                before: pending.originals,
+                after,
+            }),
+            &mut self.document,
+        );
+    }
+
+    /// 描画するオブジェクトを z順に並べたもの。
+    ///
+    /// 変形中は、対象をドキュメントの姿ではなくプレビューの姿で返す。ドキュメントは
+    /// 確定するまで変形前のまま (§9)。
+    pub fn visible_objects(&self) -> impl Iterator<Item = &Object> {
+        let previews: &[Object] = self
+            .transform()
+            .map_or(&[], |pending| pending.previews.as_slice());
+        self.document.objects_in_z_order().map(move |object| {
+            previews
+                .iter()
+                .find(|preview| preview.id == object.id)
+                .unwrap_or(object)
+        })
+    }
+}

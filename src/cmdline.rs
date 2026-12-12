@@ -5,48 +5,29 @@
 
 use std::path::Path;
 
-/// `:` で実行できるコマンドの名前。補完の候補になる。
+/// `:` コマンドの引数の種類。補完が候補を選ぶのに使う (§4.4)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgKind {
+    /// 引数を取らない。
+    None,
+    /// ファイル名。パスを補う。
+    Path,
+    /// `:set` の設定名。設定名を補う。
+    Setting,
+    /// 数値や色。何も補わない。まわりのファイルが並んでも邪魔なだけなので。
+    Value,
+}
+
+/// 補完の材料。`:` コマンドの登録表 (`editor::ex`) から作る。
 ///
-/// キーマップと違い表から構築できないので、ここに並べる。`Editor::execute` に
-/// 腕を足したらここにも書き足す。
-pub const COMMANDS: &[&str] = &[
-    "background",
-    "e",
-    "e!",
-    "enew",
-    "enew!",
-    "fill",
-    "move",
-    "nobackground",
-    "q",
-    "q!",
-    "resize",
-    "rotate",
-    "scale",
-    "set",
-    "source",
-    "stroke",
-    "w",
-    "wq",
-    "x",
-];
-
-/// ファイル名を引数に取るコマンド。補完でパスを探しに行く。
-const TAKES_PATH: &[&str] = &["w", "e", "e!", "background", "source"];
-
-/// `:set` が取る設定の名前。真偽の設定は3つの形をそのまま並べる。
-const OPTIONS: &[&str] = &[
-    "fill=",
-    "grid",
-    "grid!",
-    "gridwidth=",
-    "nogrid",
-    "noruler",
-    "ruler",
-    "ruler!",
-    "stroke=",
-    "strokewidth=",
-];
+/// 表から作るので、実装していないコマンドが候補に出ることはない。
+#[derive(Debug, Clone, Default)]
+pub struct Vocabulary {
+    /// コマンド名と引数の種類。名前の順に並べる。
+    pub commands: Vec<(&'static str, ArgKind)>,
+    /// `:set` の候補。真偽の設定は3つの形、値を取る設定は `name=` の形で並べる。
+    pub settings: Vec<String>,
+}
 
 /// 補完の候補と、いま何番目を当てているか。
 #[derive(Debug, Clone)]
@@ -174,7 +155,12 @@ impl CommandLine {
     ///
     /// `list_dir` はディレクトリの中身を返す関数。テストから差し替えられるように
     /// 引数で受ける。
-    pub fn complete(&mut self, forward: bool, list_dir: &dyn Fn(&Path) -> Vec<Entry>) {
+    pub fn complete(
+        &mut self,
+        forward: bool,
+        vocabulary: &Vocabulary,
+        list_dir: &dyn Fn(&Path) -> Vec<Entry>,
+    ) {
         self.browsing = None;
         if let Some(completion) = self.completion.as_mut() {
             let len = completion.candidates.len();
@@ -194,12 +180,15 @@ impl CommandLine {
         let (prefix, stem) = (prefix.to_owned(), stem.to_owned());
         let candidates = match command_of(&prefix) {
             // 最初の語はコマンド名。
-            None => command_candidates(&stem),
-            Some("set") => option_candidates(&stem),
-            // ファイル名を取るコマンドの引数だけパスを探す。数値や色を取る
-            // コマンドで、まわりのファイルが並んでも邪魔なだけなので。
-            Some(name) if TAKES_PATH.contains(&name) => path_candidates(&stem, list_dir),
-            Some(_) => Vec::new(),
+            None => matching(vocabulary.commands.iter().map(|(name, _)| *name), &stem),
+            // 引数は、そのコマンドが何を取るかで候補を変える。
+            Some(name) => match vocabulary.commands.iter().find(|(n, _)| *n == name) {
+                Some((_, ArgKind::Setting)) => {
+                    matching(vocabulary.settings.iter().map(String::as_str), &stem)
+                }
+                Some((_, ArgKind::Path)) => path_candidates(&stem, list_dir),
+                _ => Vec::new(),
+            },
         };
         if candidates.is_empty() {
             return;
@@ -236,19 +225,10 @@ fn command_of(prefix: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-fn command_candidates(stem: &str) -> Vec<String> {
-    matching(COMMANDS, stem)
-}
-
-fn option_candidates(stem: &str) -> Vec<String> {
-    matching(OPTIONS, stem)
-}
-
-fn matching(names: &[&str], stem: &str) -> Vec<String> {
+fn matching<'a>(names: impl Iterator<Item = &'a str>, stem: &str) -> Vec<String> {
     names
-        .iter()
         .filter(|name| name.starts_with(stem))
-        .map(|name| (*name).to_owned())
+        .map(str::to_owned)
         .collect()
 }
 
@@ -299,6 +279,7 @@ pub fn read_dir(dir: &Path) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::vocabulary;
 
     fn line_with_history(history: &[&str]) -> CommandLine {
         let mut line = CommandLine::default();
@@ -388,18 +369,18 @@ mod tests {
         let mut line = CommandLine::default();
         line.open();
         type_text(&mut line, "en");
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "en", "入力はそのまま");
         let (candidates, at) = line.candidates().expect("一覧は出る");
         assert_eq!(candidates, ["enew", "enew!"]);
         assert_eq!(at, None, "まだどれも当たっていない");
 
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "enew");
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "enew!");
         // 一周する
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "enew");
     }
 
@@ -408,10 +389,10 @@ mod tests {
         let mut line = CommandLine::default();
         line.open();
         type_text(&mut line, "set g");
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         let (candidates, _) = line.candidates().expect("一覧が出る");
         assert_eq!(candidates, ["grid", "grid!", "gridwidth="]);
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "set grid");
     }
 
@@ -420,9 +401,9 @@ mod tests {
         let mut line = CommandLine::default();
         line.open();
         type_text(&mut line, "set ");
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         let (candidates, _) = line.candidates().expect("全部並ぶ");
-        assert_eq!(candidates.len(), OPTIONS.len());
+        assert_eq!(candidates.len(), vocabulary().settings.len());
     }
 
     #[test]
@@ -430,9 +411,9 @@ mod tests {
         let mut line = CommandLine::default();
         line.open();
         type_text(&mut line, "en");
-        line.complete(false, &fake_dir);
+        line.complete(false, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "en", "1回目は一覧だけ");
-        line.complete(false, &fake_dir);
+        line.complete(false, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "enew!", "後ろから当たる");
     }
 
@@ -441,7 +422,7 @@ mod tests {
         let mut line = CommandLine::default();
         line.open();
         type_text(&mut line, "res");
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "resize", "1つしかなければそのまま入る");
         let (candidates, at) = line.candidates().unwrap();
         assert_eq!(candidates.len(), 1);
@@ -453,7 +434,7 @@ mod tests {
         let mut line = CommandLine::default();
         line.open();
         type_text(&mut line, "zzz");
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "zzz");
     }
 
@@ -462,7 +443,7 @@ mod tests {
         let mut line = CommandLine::default();
         line.open();
         type_text(&mut line, "w a");
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "w alpha.svg", "1つしかなければそのまま入る");
     }
 
@@ -471,8 +452,8 @@ mod tests {
         let mut line = CommandLine::default();
         line.open();
         type_text(&mut line, "e");
-        line.complete(true, &fake_dir);
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         let (candidates, at) = line.candidates().expect("複数あるはず");
         assert!(candidates.contains(&"enew".to_owned()));
         assert_eq!(candidates[at.expect("当たっている")], line.text());
@@ -496,6 +477,7 @@ mod tests {
 mod argument_tests {
     use super::tests::*;
     use super::*;
+    use crate::editor::vocabulary;
 
     #[test]
     fn ファイル名を取らないコマンドの引数は補完しない() {
@@ -505,7 +487,7 @@ mod argument_tests {
         for c in "set a".chars() {
             line.push(c);
         }
-        line.complete(true, &fake_dir);
+        line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "set a");
     }
 
@@ -522,7 +504,7 @@ mod argument_tests {
         for c in "e ".chars() {
             line.push(c);
         }
-        line.complete(true, &list);
+        line.complete(true, &vocabulary(), &list);
         assert_eq!(line.text(), "e assets/", "1つしかなければそのまま入る");
     }
 }
