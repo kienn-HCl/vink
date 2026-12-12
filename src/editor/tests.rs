@@ -2860,6 +2860,48 @@ mod action_tests {
     }
 
     #[test]
+    fn マクロの再生はエラーで止まる() {
+        // vim と同じく、対象が尽きたところのエラーで再生が終わる。
+        // 線は y=96, 120, 168。`x3j` を3回流すと、2回目の x (y=144) で対象が無く止まる。
+        let mut editor = Editor::default();
+        for y in [96.0, 120.0, 168.0] {
+            editor.cursor = Point::new(96.0, y);
+            feed(&mut editor, "i2l<Space><Esc>");
+        }
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "qax3jq");
+        assert_eq!(editor.document.object_count(), 2);
+
+        feed(&mut editor, "3@a");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(editor.document.object_count(), 1, "y=168 の線は残る");
+        assert_eq!(editor.cursor(), Point::new(96.0, 144.0), "止まった位置");
+
+        // 止まるまでの編集は1つの undo 単位
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.object_count(), 2);
+    }
+
+    #[test]
+    fn 入れ子のマクロのエラーは外側も止める() {
+        let mut editor = Editor::default();
+        for y in [96.0, 120.0, 168.0] {
+            editor.cursor = Point::new(96.0, y);
+            feed(&mut editor, "i2l<Space><Esc>");
+        }
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "qax3jq");
+        // b は a を呼んでから下へ動く。a が止まれば b の残りも流れない。
+        editor
+            .macros
+            .registers
+            .insert('b', Key::parse_seq("@a@a@a").unwrap());
+        feed(&mut editor, "@b");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(editor.document.object_count(), 1);
+    }
+
+    #[test]
     fn マクロの再生もrunから呼べる() {
         let mut editor = editor_at(96.0, 96.0);
         feed(&mut editor, "qai2l<Space><Esc>jq");

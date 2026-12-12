@@ -174,12 +174,18 @@ impl Editor {
         // `u` 一回で丸ごと戻る。入れ子の `@` は外側のグループに吸収される。
         self.history.begin_group();
         self.macros.depth += 1;
-        // 途中でエラーが出ても止めずに最後まで流す。打鍵したのと同じく、最後に出た
-        // 知らせかエラーを結果にする。
+        // 途中でエラーが出たらそこで止める (vim と同じ)。再帰するマクロや回数付きの
+        // 再生は、対象が尽きたところのエラーで終わる (§9)。止まるまでの編集は
+        // そのまま残り、全体で1つの undo 単位になる。入れ子の `@` のエラーは外側の
+        // 再生も止める。
         let mut last = DONE;
-        for _ in 0..count.max(1) {
+        'play: for _ in 0..count.max(1) {
             for key in &keys {
                 let result = self.dispatch_key(*key);
+                if result.is_err() {
+                    last = result;
+                    break 'play;
+                }
                 if result != DONE {
                     last = result;
                 }
