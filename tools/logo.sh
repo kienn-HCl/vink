@@ -27,24 +27,24 @@ keys=(
   ":resize 280x176" @Return 3zi ":set gridwidth=4" @Return gg0
   # まず全部を紺で描き、形ができてから vi (ペン先と i) を朱色に塗り替える。
   #
-  # :fill / :stroke は選択が空だとカーソル直下のオブジェクトに効く。描いている間は、
-  # 次に描くものの始点 (既存の線から離れた場所) へ動いてから既定の色を変える。
+  # これから描くものの色と太さ (ペン) は :set fill= / stroke= / strokewidth= で変える。
+  # :fill / :stroke は既にあるオブジェクト用で、塗り替えは最後にまとめて行う。
   # ペン先 (v)。上辺 → 右肩 → 先端 → 左肩 → 上辺へ戻る。
-  10l4j ":fill #284b75" @Return ":stroke #284b75 2" @Return
+  10l4j ":set fill=#284b75" @Return ":set stroke=#284b75" @Return ":set strokewidth=2" @Return
   i 18l @space 6l15j @space 15h21j @space 15h21k @space 6l15k @space @Escape
   # 切れ込み。穴の中心から先端へ。
-  9l18j ":fill none" @Return ":stroke #ffffff 3" @Return
+  9l18j ":set fill=none" @Return ":set stroke=#ffffff" @Return ":set strokewidth=3" @Return
   i 18j @space @Escape
   # 穴。
-  3h21k ":fill #ffffff" @Return
+  3h21k ":set fill=#ffffff" @Return
   i E 6l6j @space @Escape
   # i。ベースラインはペン先の先端に揃える。
-  14l3j ":fill none" @Return ":stroke #284b75 6" @Return
+  14l3j ":set fill=none" @Return ":set stroke=#284b75" @Return ":set strokewidth=6" @Return
   i 12j @space @Escape
-  1h17k ":fill #284b75" @Return ":stroke #284b75 2" @Return
+  1h17k ":set fill=#284b75" @Return ":set stroke=#284b75" @Return ":set strokewidth=2" @Return
   i E 2l2j @space @Escape
   # n k。
-  5l15j ":fill none" @Return ":stroke #284b75 6" @Return
+  5l15j ":set fill=none" @Return ":set stroke=#284b75" @Return ":set strokewidth=6" @Return
   i 12k @space 6l @space 3l3j @space 9j @space @Escape
   6l18k i 18j @space @Escape
   9l12k i 9h6j @space 9l6j @space @Escape
