@@ -62,8 +62,7 @@
               #
               # ホストに Vulkan ドライバの登録 (ICD) が無いなら足さない。足しても GPU の
               # 役に立たないうえ、ホストの libc.so.6 まで拾ってしまい、ホストの glibc が
-              # nixpkgs より古いとシェル内の rm や bash がすべて落ちる
-              # (AlmaLinux 10 の glibc 2.39 で実際に起きた)。
+              # nixpkgs より古いとシェル内の rm や bash がすべて落ちる。
               export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}"
               if [ -d /usr/share/vulkan/icd.d ] || [ -d /etc/vulkan/icd.d ]; then
                 export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/usr/lib64"

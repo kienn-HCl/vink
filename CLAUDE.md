@@ -139,6 +139,8 @@
 ## 環境・コマンド
 
 Nix flakeで環境管理(rustupは使わない)。すべて `nix develop` 経由で実行する。
+Nix 本体は、RHEL 系なら EPEL の `nix` `nix-daemon` `nix-system` で入る。flakes は既定で
+オフなので、`/etc/nix/nix.conf` に `experimental-features = nix-command flakes` を書く。
 
 - ビルド: `nix develop -c cargo build`
 - 実行: `nix develop -c cargo run`
@@ -178,6 +180,9 @@ nix develop -c tools/drive.sh out i 6l @space R 5l3j @space @Escape
   なければデスクトップの niri (`niri msg`)。他のコンポジタなら `drive.sh` 冒頭の関数群を足す。
 - キーは1回の `wtype` にまとめて送る。`wtype` を起動するたびに sway では最初の1打鍵が落ちる。
 
+書き出した SVG を確かめるほうが確実な場面も多い。`:w /tmp/x.svg` して中身を読む。
+`:enew!` して `:e` で開き直し、`:w` した結果と差分を取れば往復も確かめられる。
+
 #### 画面の無いマシンで (ヘッドレス)
 
 ```sh
@@ -193,9 +198,6 @@ nix develop -c tools/headless.sh stop      # restart で状態をまっさらに
 - mesa は必ず flake.lock の nixpkgs のものを使う。`nix build nixpkgs#mesa` のように別の版を
   持ってくると glibc が食い違い、ICD の読み込みに失敗してサーフェス生成で落ちる。
 - vink は起動したまま状態を持ち越すので、前回の作図が残る。比べたいときは `restart`。
-
-書き出した SVG を確かめるほうが確実な場面も多い。`:w /tmp/x.svg` して中身を読む。
-`:enew!` して `:e` で開き直し、`:w` した結果と差分を取れば往復も確かめられる。
 
 ### ホストの rustup と混ざらないようにしている
 
@@ -215,10 +217,8 @@ devShell は `CARGO_HOME` を `$XDG_CACHE_HOME/vink/cargo` に振り替える
 - ホストに Vulkan ICD の登録 (`/usr/share/vulkan/icd.d` か `/etc/vulkan/icd.d`) が
   無ければホストのパスは足さない。`/usr/lib64` にはホストの `libc.so.6` もあるので、
   ホストの glibc が nixpkgs より古いとシェル内のコマンドがすべて
-  `GLIBC_2.xx not found` で落ちる (AlmaLinux 10 のヘッドレス VM で実際に起きた)。
+  `GLIBC_2.xx not found` で落ちる (GPU の無いヘッドレスの VM で実際に起きた)。
   ICD があってなおかつ glibc が古いホストでは、この問題がまだ残る。そのときは nixGL を検討する。
-- Nix 本体は、RHEL 系なら EPEL の `nix` `nix-daemon` `nix-system` で入る。flakes は既定で
-  オフなので、`/etc/nix/nix.conf` に `experimental-features = nix-command flakes` を書く。
 - 副作用として cargo が `libcurl.so.4: no version information available` と警告するが
   無害(ネットワーク動作確認済み)。
 - 起動時の `Xlib: extension "GLX" missing` 警告も無害(Wayland/Vulkanで動作する)。

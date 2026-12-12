@@ -11,7 +11,6 @@ vim的なモーダル操作で描く、キーボード主体のベクターお�
 右下に出ているのが打ったキー。
 家を描き(`R` で矩形、`P` で屋根のパス)、`<C-v>` で囲んで `y`、`p` で貼ってから `.` でもう一度貼る。
 `u` / `<C-r>` で行き来したあと、1軒を `<C-v>` で選んで `R15l` で回し、`:w` で SVG に書き出している。
-撮り直しは `nix develop -c tools/demo.sh`。
 
 Rust + [vello](https://github.com/linebender/vello) + [winit](https://github.com/rust-windowing/winit) で実装している。
 Linux と Windows の両対応を要件としている。
@@ -161,7 +160,7 @@ nix develop -c cargo build   # ビルド
 Nix を使わない場合は、Rust 1.88 以降(edition 2024、vello の MSRV)と、winit / wgpu が要求するシステムライブラリを各自で揃える。
 
 > 非NixOSホストでは、GPUドライバ(Vulkan ICD の実体)を nixpkgs 側で供給できない。
-> そのため devShell は、ホストのライブラリパスを `LD_LIBRARY_PATH` に足している。
+> そのため devShell は、ホストに Vulkan ドライバが登録されていれば、ホストのライブラリパスを `LD_LIBRARY_PATH` に足す。
 > 既定値は Fedora/RHEL 系の `/usr/lib64` で、他のディストリでは `flake.nix` の該当箇所を読み替える。
 
 ## ドキュメント
