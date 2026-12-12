@@ -6,6 +6,13 @@ vim的なモーダル操作で描く、キーボード主体のベクターお�
 マウスやペンを使わず、vim の「オペレータ + モーション」という文法をそのまま描画に持ち込むことを狙っている。
 文法に一貫性を持たせることで、ドットリピート、マクロ、undoツリーが自然に成立することを最大の価値とする。
 
+![vink のデモ。家を描いて矩形選択でヤンクし、p と . で2回貼り、undo / redo してから1軒を回して SVG に書き出す](docs/demo.gif)
+
+右下に出ているのが打ったキー。
+家を描き(`R` で矩形、`P` で屋根のパス)、`<C-v>` で囲んで `y`、`p` で貼ってから `.` でもう一度貼る。
+`u` / `<C-r>` で行き来したあと、1軒を `<C-v>` で選んで `R15l` で回し、`:w` で SVG に書き出している。
+撮り直しは `nix develop -c tools/demo.sh`。
+
 Rust + [vello](https://github.com/linebender/vello) + [winit](https://github.com/rust-windowing/winit) で実装している。
 Linux と Windows の両対応を要件としている。
 
