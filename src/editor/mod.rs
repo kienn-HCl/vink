@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use vello::kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
+use kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
 
 use crate::cmdline::CommandLine;
 use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};

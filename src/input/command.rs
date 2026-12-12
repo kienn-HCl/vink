@@ -5,7 +5,7 @@
 //! 語を増やすときは、ここに variant を足して
 //! [`crate::input::keymap`] の表に1行加えるだけで済むようにしてある。
 
-use vello::kurbo::Vec2;
+use kurbo::Vec2;
 
 use crate::mode::Mode;
 

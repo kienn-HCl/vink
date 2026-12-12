@@ -1869,7 +1869,6 @@ dependencies = [
  "roxmltree",
  "skrifa",
  "softbuffer",
- "vello_common",
  "vello_cpu",
  "winit",
 ]

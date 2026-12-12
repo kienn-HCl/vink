@@ -2,15 +2,15 @@
 
 use super::ex::parse_color;
 use super::*;
-use vello::peniko::Color;
+use peniko::Color;
 
 #[cfg(test)]
 mod basics {
     use super::*;
     use crate::document::{DEFAULT_CANVAS, RotatedRect};
     use crate::input::key::Key;
-    use vello::kurbo::PathEl;
-    use vello::kurbo::Size;
+    use kurbo::PathEl;
+    use kurbo::Size;
 
     pub(super) fn editor_at(x: f64, y: f64) -> Editor {
         Editor {

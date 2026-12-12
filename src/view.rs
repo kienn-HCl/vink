@@ -3,7 +3,7 @@
 //! キャンバス座標と画面座標の対応を1箇所に集める。描画側は画面へ写す変換を、
 //! エディタ側は `H` `M` `L` のために「いまどこが見えているか」を、同じ式から得る。
 
-use vello::kurbo::{Affine, Point, Rect, Size};
+use kurbo::{Affine, Point, Rect, Size};
 
 /// `zi` `zo` 1押しぶんの倍率 (§4.1)。
 const ZOOM_STEP: f64 = 1.25;

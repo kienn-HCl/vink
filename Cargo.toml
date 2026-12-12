@@ -13,10 +13,6 @@ softbuffer = "0.4.8"
 # ジオメトリと色。vello_cpu が使っているものと同じ版。
 kurbo = "0.13.1"
 peniko = "0.6.1"
-# エディタ側 (editor.rs など) はまだ `vello::kurbo` / `vello::peniko` で引いている。
-# 中身の同じ再輸出を持つ vello_common をその名前で見せて、エディタに触らずに済ませている。
-# エディタ側の `use` を `kurbo` / `peniko` に直したら、この行は消す。
-vello = { package = "vello_common", version = "0.5.0", default-features = false, features = ["std"] }
 # ウィンドウと入力。
 winit = "0.30.13"
 # 埋め込みフォントから字形IDと送り幅を引く。

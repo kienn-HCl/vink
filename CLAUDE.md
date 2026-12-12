@@ -21,9 +21,6 @@ winit のウィンドウへ転送する**形に置き換えた。理由と測定
   `Frame` が包んでいて、`Painter` はそこへ `fill` / `stroke` / `glyphs` を積む。
 - 依存クレートは debug でも最適化している (`Cargo.toml` の `[profile.dev.package."*"]`)。
   外すと vello_cpu が 1コマ 0.5 秒かかり、`cargo run` で触れなくなる。
-- エディタ側 (`editor.rs` など) はまだ `vello::kurbo` / `vello::peniko` で引いている。
-  `Cargo.toml` で `vello_common` を `vello` の名前で見せて受けている。`use` を
-  `kurbo` / `peniko` に直したら、その行を消す。
 
 ## 技術スタック決定: vello + winit(2026-08-02)
 

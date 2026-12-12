@@ -9,9 +9,9 @@
 
 use std::path::PathBuf;
 
-use vello::kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Shape as _, Size, Vec2};
-use vello::kurbo::{ParamCurve as _, ParamCurveNearest as _, PathEl, PathSeg};
-use vello::peniko::Color;
+use kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Shape as _, Size, Vec2};
+use kurbo::{ParamCurve as _, ParamCurveNearest as _, PathEl, PathSeg};
+use peniko::Color;
 
 /// z順の位置。レイヤー順 → レイヤー内の並び順に通し番号を振ったもの。
 ///
@@ -532,7 +532,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vello::kurbo::Point;
+    use kurbo::Point;
 
     fn line_from(x: f64, y: f64) -> Shape {
         let mut path = BezPath::new();
