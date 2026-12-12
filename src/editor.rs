@@ -10,7 +10,7 @@ use vello::kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
 use vello::peniko::Color;
 
 use crate::cmdline::{self, CommandLine};
-use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
+use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, StylePatch, ZIndex};
 use crate::hint::{self, Hint, HintOutcome, HintState};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
@@ -24,6 +24,12 @@ use crate::view::View;
 
 /// グリッド幅の既定値 (§3.3)。`:set gridwidth=N` で変更する。
 pub const DEFAULT_GRID: f64 = 8.0;
+
+/// 変形の倍率の下限 (§4.1)。1押しぶんの 1%。
+///
+/// 0 を跨がせない。倍率 0 では図形が点や線に潰れ、矩形はパスへ降格し、
+/// そこから先の拡大でも元の形に戻らない (§9)。
+const MIN_SCALE: f64 = 0.01;
 
 /// ジャンプリストに残す位置の数 (§4.1)。vim の `'jumplist'` と同じ 100。
 const JUMP_LIST_LIMIT: usize = 100;
@@ -164,16 +170,18 @@ struct VisualState {
 
 /// 変形の実行中だけ存在する状態 (§4.1 の `m` `s` `r` `S` `R`)。
 ///
-/// 確定するまではドキュメントを直接書き換えてプレビューにし、履歴には積まない。
-/// `Enter` でいったん元に戻してから、最終的な変換を1つのコマンドとして積む。
+/// 確定するまでドキュメントには触らない。変形後の姿は `previews` に持ち、描画は
+/// ドキュメントの同じ ID のオブジェクトの代わりにそれを見せる (オーバーレイ)。
+/// 確定すると、変形前と変形後のスナップショットを1つの差し替えとして履歴に積む。
 #[derive(Debug, Clone)]
 struct PendingTransform {
     verb: TransformVerb,
     /// 変形の基準点。小文字はカーソル、大文字は対象自身の中心 (§4.1)。
     pivot: Point,
-    targets: Vec<ObjectId>,
-    /// 変形前の姿。プレビューの作り直しと取り消しに使う。
+    /// 変形前の姿。プレビューの作り直しと、履歴の「変える前」に使う。
     originals: Vec<Object>,
+    /// いまの量を掛けた姿。描画と、履歴の「変えた後」に使う。
+    previews: Vec<Object>,
     /// 開始時のカーソル。`m` の取り消しでここへ戻す。
     origin_cursor: Point,
     /// `m` の移動量。
@@ -201,6 +209,19 @@ impl PendingTransform {
                 around(Affine::rotate(self.angle.to_radians()))
             }
         }
+    }
+
+    /// 変形前の姿に、いまの変形を掛けたもの。
+    fn transformed(&self) -> Vec<Object> {
+        let affine = self.affine();
+        self.originals
+            .iter()
+            .map(|source| {
+                let mut object = source.clone();
+                object.apply_affine(affine);
+                object
+            })
+            .collect()
     }
 
     /// ステータスラインに出す、いまの変形量。
@@ -447,6 +468,11 @@ impl Editor {
         }
     }
 
+    /// 最後の保存から変わっているか (§9)。履歴の保存した時点と現在位置を比べる。
+    pub fn is_modified(&self) -> bool {
+        self.history.is_modified()
+    }
+
     /// `:q` が実行されたか。
     pub fn should_quit(&self) -> bool {
         self.quit
@@ -504,7 +530,7 @@ impl Editor {
         // 変形中はドキュメントがプレビューで書き換わっている。そこへ別の編集を通すと
         // 履歴とプレビューが食い違い、確定も取消も正しく効かなくなる (§9)。
         if self.transform.is_some() && !accepted_during_transform(command) {
-            self.report_error("transform in progress: Enter to confirm, ESC to cancel");
+            self.report_error("transform in progress: ESC to confirm (then u to undo)");
             return;
         }
         match command {
@@ -1000,7 +1026,7 @@ impl Editor {
         self.transform = Some(PendingTransform {
             verb,
             pivot,
-            targets: originals.iter().map(|object| object.id).collect(),
+            previews: originals.clone(),
             originals,
             origin_cursor: self.cursor,
             delta: Vec2::ZERO,
@@ -1030,8 +1056,8 @@ impl Editor {
             TransformVerb::Move => pending.delta += Vec2::new(dx, dy) * count * grid,
             TransformVerb::Scale | TransformVerb::ScaleAtCenter => {
                 // hjkl は軸別。1押し 1%。
-                pending.scale.x += dx * count / 100.0;
-                pending.scale.y += dy * count / 100.0;
+                pending.scale.x = (pending.scale.x + dx * count / 100.0).max(MIN_SCALE);
+                pending.scale.y = (pending.scale.y + dy * count / 100.0).max(MIN_SCALE);
             }
             // h/l で±。1押し 1度。上下は回転に使わない。
             TransformVerb::Rotate | TransformVerb::RotateAtCenter => pending.angle += dx * count,
@@ -1052,76 +1078,81 @@ impl Editor {
             return;
         }
         let amount = sign * f64::from(count.max(1)) / 100.0;
-        pending.scale.x += amount;
-        pending.scale.y += amount;
+        pending.scale.x = (pending.scale.x + amount).max(MIN_SCALE);
+        pending.scale.y = (pending.scale.y + amount).max(MIN_SCALE);
         self.refresh_transform_preview();
     }
 
     /// プレビューを作り直す。変形前の姿に、いまの変換を掛け直す。
+    ///
+    /// ドキュメントには触らない。描画は [`Editor::visible_objects`] から引く。
     fn refresh_transform_preview(&mut self) {
-        let Some(pending) = self.transform.as_ref() else {
+        let Some(pending) = self.transform.as_mut() else {
             return;
         };
-        let affine = pending.affine();
-        let previews: Vec<Object> = pending
-            .originals
-            .iter()
-            .map(|source| {
-                let mut object = source.clone();
-                object.apply_affine(affine);
-                object
-            })
-            .collect();
-        for object in &previews {
-            self.document.restore_object(object);
-        }
+        pending.previews = pending.transformed();
         // `m` は「掴んで運ぶ」ので、対象と一緒にカーソルも動く (§9)。
-        if let Some(pending) = self.transform.as_ref()
-            && pending.verb == TransformVerb::Move
-        {
-            self.cursor = self.clamp_to_grid(pending.origin_cursor + pending.delta);
+        if pending.verb == TransformVerb::Move {
+            let to = pending.origin_cursor + pending.delta;
+            self.cursor = self.clamp_to_grid(to);
         }
     }
 
-    /// `Enter` — 変形を確定して履歴に積む。
+    /// `ESC` / `Enter` — 変形を確定して履歴に積む。
+    ///
+    /// 変形前と変形後のスナップショットをそのまま差し替えとして積む。undo は変形前の
+    /// 姿を書き戻すだけなので、逆行列を使わずに必ず元へ戻る (§9)。
     fn confirm_transform(&mut self) {
         let Some(pending) = self.transform.take() else {
             return;
         };
-        // プレビューで書き換えた状態をいったん戻し、変換をコマンドとして適用し直す。
-        for object in &pending.originals {
-            self.document.restore_object(object);
+        if pending.affine() == Affine::IDENTITY {
+            return;
         }
-        let affine = pending.affine();
-        if affine != Affine::IDENTITY {
-            self.remember_edit(RepeatableEdit::Transform {
-                verb: pending.verb,
-                delta: pending.delta,
-                scale: pending.scale,
-                angle: pending.angle,
-            });
-            self.history.push(
-                EditCommand::new(CommandKind::Transform {
-                    targets: pending.targets,
-                    affine,
-                }),
-                &mut self.document,
-            );
-        }
+        self.remember_edit(RepeatableEdit::Transform {
+            verb: pending.verb,
+            delta: pending.delta,
+            scale: pending.scale,
+            angle: pending.angle,
+        });
+        // プレビューは描画用なので使わず、いまの量から作り直す。`:move` のように
+        // 量を直接書き込んで確定する経路はプレビューを通らない。
+        let after = pending.transformed();
+        self.history.push(
+            EditCommand::new(CommandKind::Replace {
+                before: pending.originals,
+                after,
+            }),
+            &mut self.document,
+        );
     }
 
     /// 始めた変形を無かったことにする。カーソルも開始位置へ戻す。
     ///
     /// キーには割り当てない。対話中の取り消しは `u` に任せる (§9)。これを使うのは
     /// `:rotate abc` のように引数が読めず、掴んだ対象を放さないといけない場合だけ。
+    /// ドキュメントには触っていないので、プレビューを捨てるだけで済む。
     fn abort_transform(&mut self) {
-        let Some(pending) = self.transform.take() else {
-            return;
-        };
-        for object in &pending.originals {
-            self.document.restore_object(object);
+        if let Some(pending) = self.transform.take() {
+            self.cursor = pending.origin_cursor;
         }
-        self.cursor = pending.origin_cursor;
+    }
+
+    /// 描画するオブジェクトを z順に並べたもの。
+    ///
+    /// 変形中は、対象をドキュメントの姿ではなくプレビューの姿で返す。ドキュメントは
+    /// 確定するまで変形前のまま (§9)。
+    pub fn visible_objects(&self) -> impl Iterator<Item = &Object> {
+        let previews: &[Object] = self
+            .transform
+            .as_ref()
+            .map_or(&[], |pending| pending.previews.as_slice());
+        self.document.objects_in_z_order().map(move |object| {
+            previews
+                .iter()
+                .find(|preview| preview.id == object.id)
+                .unwrap_or(object)
+        })
     }
 
     // --- ヒントジャンプ (§4.1 の `f`) ---
@@ -1496,7 +1527,7 @@ impl Editor {
             Ok(()) => {
                 self.report_info(format!("written: {}", path.display()));
                 self.document.file = Some(path);
-                self.document.mark_saved();
+                self.history.mark_saved();
                 true
             }
             Err(error) => {
@@ -1558,7 +1589,7 @@ impl Editor {
             self.report_error("usage: :e <file.svg>");
             return;
         };
-        if !force && self.document.is_modified() {
+        if !force && self.is_modified() {
             self.report_error("unsaved changes: use :e! to discard");
             return;
         }
@@ -1575,7 +1606,7 @@ impl Editor {
 
     /// `:enew` — 白紙から始める (§4.4)。
     fn new_document(&mut self, force: bool) {
-        if !force && self.document.is_modified() {
+        if !force && self.is_modified() {
             self.report_error("unsaved changes: use :enew! to discard");
             return;
         }
@@ -1602,7 +1633,6 @@ impl Editor {
             self.document.canvas.width / 2.0,
             self.document.canvas.height / 2.0,
         ));
-        self.document.mark_saved();
     }
 
     /// `:fill #RRGGBB` / `:fill none` — 塗り (§4.4)。
@@ -1622,7 +1652,10 @@ impl Editor {
                 }
             }
         };
-        self.restyle(|style| style.fill = fill);
+        self.restyle(StylePatch {
+            fill: Some(fill),
+            ..StylePatch::default()
+        });
     }
 
     /// `:stroke #RRGGBB [width]` — 線 (§4.4)。
@@ -1646,38 +1679,42 @@ impl Editor {
             },
             None => None,
         };
-        self.restyle(|style| {
-            style.stroke = color;
-            if let Some(width) = width {
-                style.stroke_width = width;
-            }
+        self.restyle(StylePatch {
+            stroke: Some(color),
+            stroke_width: width,
+            ..StylePatch::default()
         });
     }
 
     /// スタイルの変更を、選択集合(空ならカーソル直下)へ適用する。
     ///
-    /// 対象が無ければ、以後に描くものの既定を変える (§4.4)。
-    fn restyle(&mut self, change: impl Fn(&mut Style)) {
+    /// 対象ごとに、指定した属性だけを変える。対象が無ければ、以後に描くものの
+    /// 既定を変える (§4.4)。
+    fn restyle(&mut self, patch: StylePatch) {
         let targets = self.resolve_target(Target::Selection);
         if targets.is_empty() {
-            change(&mut self.default_style);
+            self.default_style = patch.apply(self.default_style);
             self.report_info("default style updated");
             return;
         }
-        // 対象ごとに元のスタイルを控える。1つ目を土台に変更後の値を作る。
-        let before: Vec<(ObjectId, Style)> = targets
+        let before: Vec<Object> = targets
             .iter()
-            .filter_map(|&z| self.document.object_at_z(z))
-            .map(|object| (object.id, object.style))
+            .filter_map(|&z| self.document.object_at_z(z).cloned())
             .collect();
-        let Some(&(_, first)) = before.first() else {
-            return;
-        };
-        let mut after = first;
-        change(&mut after);
+        let after: Vec<Object> = before
+            .iter()
+            .map(|object| Object {
+                style: patch.apply(object.style),
+                ..object.clone()
+            })
+            .collect();
         self.consume_selection();
+        // 何も変わらないなら履歴に積まない。積むと未保存扱いになる (§9)。
+        if before.iter().zip(&after).all(|(b, a)| b.style == a.style) {
+            return;
+        }
         self.history.push(
-            EditCommand::new(CommandKind::Restyle { before, after }),
+            EditCommand::new(CommandKind::Replace { before, after }),
             &mut self.document,
         );
     }
@@ -1729,8 +1766,9 @@ impl Editor {
                 None => false,
             },
             TransformVerb::ScaleAtCenter | TransformVerb::Scale => {
+                // 対話版と同じ下限 (1%) を守る。0 に近い倍率は図形を潰す (§9)。
                 match argument.trim_end_matches('%').trim().parse::<f64>() {
-                    Ok(percent) if percent > 0.0 => {
+                    Ok(percent) if percent / 100.0 >= MIN_SCALE => {
                         pending.scale = Vec2::new(percent / 100.0, percent / 100.0);
                         true
                     }
@@ -1756,7 +1794,7 @@ impl Editor {
     }
 
     fn request_quit(&mut self, force: bool) {
-        if !force && self.document.is_modified() {
+        if !force && self.is_modified() {
             self.report_error("unsaved changes: use :wq to save, :q! to discard");
             return;
         }
@@ -1946,7 +1984,7 @@ fn parse_pair(text: &str) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::DEFAULT_CANVAS;
+    use crate::document::{DEFAULT_CANVAS, RotatedRect};
     use crate::input::key::Key;
     use vello::kurbo::PathEl;
     use vello::kurbo::Size;
@@ -2382,7 +2420,7 @@ mod tests {
         assert_eq!(editor.mode, Mode::Normal);
         assert!(editor.draw.is_none());
         assert_eq!(editor.document.object_count(), 1);
-        assert!(editor.document.is_modified());
+        assert!(editor.is_modified());
     }
 
     #[test]
@@ -2403,7 +2441,7 @@ mod tests {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i<Esc>");
         assert_eq!(editor.document.object_count(), 0);
-        assert!(!editor.document.is_modified());
+        assert!(!editor.is_modified());
 
         // 移動だけして頂点を打たなかった場合も同じ
         feed(&mut editor, "ill<Esc>");
@@ -3141,6 +3179,121 @@ mod tests {
         assert!((bounds.x1 - bounds.x0 - 32.0).abs() < 1e-6, "幅が倍");
     }
 
+    /// パスの頂点がすべて有限か。
+    fn all_finite(object: &Object) -> bool {
+        let b = object.bounding_box();
+        [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())
+    }
+
+    #[test]
+    fn 倍率は0を跨がない() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "S100h");
+        assert_eq!(editor.transform_label().as_deref(), Some("SCALE 1%, 100%"));
+        feed(&mut editor, "300-");
+        assert_eq!(editor.transform_label().as_deref(), Some("SCALE 1%, 1%"));
+        feed(&mut editor, "<Esc>");
+        assert!(all_finite(editor.document.object_at_z(0).unwrap()));
+    }
+
+    #[test]
+    fn 潰すほど縮めてもundoで元に戻りnanにならない() {
+        // 逆行列で戻していた頃は、倍率 0 の変形を undo すると座標が NaN になった。
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        let before = editor.document.object_at_z(0).unwrap().clone();
+
+        feed(&mut editor, "S100h<Esc>u");
+        let after = editor.document.object_at_z(0).unwrap();
+        assert!(all_finite(after));
+        assert_eq!(after.shape, before.shape, "形はビット単位で元通り");
+    }
+
+    #[test]
+    fn 降格した矩形もundoで矩形に戻る() {
+        // 回転した矩形を軸ごとに拡大するとせん断が入り、パスへ降格する。
+        // 逆行列で戻していた頃は、undo してもパスのままだった。
+        let rect = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), 0.5);
+        let mut editor = editor_with_shapes(vec![Shape::Rect(rect)]);
+        editor.cursor = editor.document.object_at_z(0).unwrap().anchor();
+
+        feed(&mut editor, "S50l<Esc>");
+        assert!(
+            matches!(
+                editor.document.object_at_z(0).unwrap().shape,
+                Shape::Path(_)
+            ),
+            "前提: 非一様な拡大で降格する"
+        );
+        feed(&mut editor, "u");
+        assert_eq!(
+            editor.document.object_at_z(0).unwrap().shape,
+            Shape::Rect(rect)
+        );
+    }
+
+    #[test]
+    fn 変形のプレビューはドキュメントを書き換えない() {
+        let mut editor = editor_with_shapes(vec![Shape::rect(Rect::new(96.0, 96.0, 160.0, 160.0))]);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "m5l");
+        // ドキュメントは変形前のまま
+        assert_eq!(anchors(&editor), vec![Point::new(96.0, 96.0)]);
+        // 描画にはプレビューの姿が出る
+        let shown: Vec<Point> = editor.visible_objects().map(Object::anchor).collect();
+        assert_eq!(shown, vec![Point::new(136.0, 96.0)]);
+        assert!(!editor.is_modified(), "確定するまで未保存にならない");
+
+        feed(&mut editor, "<Esc>");
+        assert_eq!(anchors(&editor), vec![Point::new(136.0, 96.0)]);
+        let shown: Vec<Point> = editor.visible_objects().map(Object::anchor).collect();
+        assert_eq!(shown, anchors(&editor), "確定後はドキュメントと一致する");
+        assert!(editor.is_modified());
+    }
+
+    #[test]
+    fn 量を指定せずに確定しても未保存にならない() {
+        // 以前はプレビューがドキュメントを書き換えて変更の旗を立てていたので、
+        // `m<Esc>` だけで `:q` が拒否された。
+        for keys in ["m<Esc>", "s<Esc>", "m5l5h<Esc>", "r10l10h<Esc>"] {
+            let mut editor =
+                editor_with_shapes(vec![Shape::rect(Rect::new(96.0, 96.0, 160.0, 160.0))]);
+            editor.cursor = Point::new(96.0, 96.0);
+            feed(&mut editor, keys);
+            assert!(!editor.is_modified(), "{keys} で未保存になった");
+            feed(&mut editor, ":q<CR>");
+            assert!(editor.should_quit(), "{keys} のあと :q が拒否された");
+        }
+    }
+
+    #[test]
+    fn undoで保存した時点へ戻れば未保存ではなくなる() {
+        let mut editor = editor_with_shapes(vec![Shape::rect(Rect::new(96.0, 96.0, 160.0, 160.0))]);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "m5l<Esc>");
+        assert!(editor.is_modified());
+        feed(&mut editor, "u");
+        assert!(!editor.is_modified());
+    }
+
+    #[test]
+    fn 変形中のエラーは確定の仕方を案内する() {
+        // ESC で確定、取り消しは u (M7)。古い案内 (Enter で確定、ESC で取消) を出さない。
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "s50+x");
+        let message = editor.message().expect("エラーが出る");
+        assert!(message.is_error);
+        assert!(message.text.contains("ESC to confirm"), "{}", message.text);
+        assert!(!message.text.contains("cancel"), "{}", message.text);
+    }
+
     // --- ドットリピート (§4.1) ---
 
     #[test]
@@ -3410,6 +3563,70 @@ mod tests {
         assert_ne!(editor.document.object_at_z(0).unwrap().style, before);
         feed(&mut editor, "u");
         assert_eq!(editor.document.object_at_z(0).unwrap().style, before);
+    }
+
+    #[test]
+    fn 複数の対象には指定した属性だけを当てる() {
+        // 以前は先頭の対象のスタイルに変更を当てた1つの値を全員に配っていたので、
+        // 線の色だけ変えたつもりで線幅も塗りも揃ってしまった。
+        let mut editor = editor_with_shapes(vec![
+            Shape::rect(Rect::new(96.0, 96.0, 160.0, 160.0)),
+            Shape::rect(Rect::new(296.0, 96.0, 360.0, 160.0)),
+        ]);
+        let ids: Vec<ObjectId> = editor.document.objects_in_z_order().map(|o| o.id).collect();
+        let thick_filled = Object {
+            style: Style {
+                stroke_width: 6.0,
+                fill: Some(Color::from_rgb8(0, 0, 255)),
+                ..Style::default()
+            },
+            ..editor.document.object_at_z(1).unwrap().clone()
+        };
+        editor.document.replace_object(&thick_filled);
+
+        editor.selection = ids.clone();
+        feed(&mut editor, ":stroke #ff0000<CR>");
+        let styles: Vec<Style> = editor
+            .document
+            .objects_in_z_order()
+            .map(|o| o.style)
+            .collect();
+        let red = Color::from_rgb8(255, 0, 0);
+        assert_eq!(styles[0].stroke, red);
+        assert_eq!(styles[1].stroke, red);
+        assert_eq!(styles[0].stroke_width, 2.0, "線幅は各自のまま");
+        assert_eq!(styles[1].stroke_width, 6.0, "線幅は各自のまま");
+        assert_eq!(styles[0].fill, None, "塗りは各自のまま");
+        assert_eq!(
+            styles[1].fill,
+            Some(Color::from_rgb8(0, 0, 255)),
+            "塗りは各自のまま"
+        );
+
+        // 塗りだけを変えれば、線は各自のまま
+        editor.selection = ids;
+        feed(&mut editor, ":fill #00ff00<CR>");
+        let styles: Vec<Style> = editor
+            .document
+            .objects_in_z_order()
+            .map(|o| o.style)
+            .collect();
+        assert_eq!(styles[1].stroke_width, 6.0);
+        assert!(
+            styles
+                .iter()
+                .all(|s| s.fill == Some(Color::from_rgb8(0, 255, 0)))
+        );
+
+        // undo で各自の元の値へ戻る
+        feed(&mut editor, "uu");
+        let styles: Vec<Style> = editor
+            .document
+            .objects_in_z_order()
+            .map(|o| o.style)
+            .collect();
+        assert_eq!(styles[0], Style::default());
+        assert_eq!(styles[1], thick_filled.style);
     }
 
     #[test]
@@ -3738,7 +3955,7 @@ mod tests {
         feed(&mut editor, &format!(":w {}<CR>", path.display()));
 
         assert!(editor.message().is_some_and(|m| !m.is_error));
-        assert!(!editor.document.is_modified());
+        assert!(!editor.is_modified());
         assert_eq!(editor.document.file.as_deref(), Some(path.as_path()));
 
         let svg = std::fs::read_to_string(&path).unwrap();
