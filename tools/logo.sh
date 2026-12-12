@@ -12,8 +12,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export VINK_SHOT_DIR="${VINK_SHOT_DIR:-/tmp/vink-shots}"
 export VINK_VIDEO_TAIL="${VINK_VIDEO_TAIL:-3}"
-# GIF の幅に合わせて小さく撮る。lavapipe の描画は画素数に比例して重く、
-# 大きく撮ると打鍵に描画が追いつかない。
+# GIF の幅に合わせて小さく撮る。
 export VINK_HEADLESS_SIZE="${VINK_HEADLESS_SIZE:-720x540}"
 
 # `:w docs/logo.svg` を相対パスで打つので、vink をリポジトリの直下で起こす。

@@ -6,13 +6,25 @@ description = "vim的なモーダル操作で描くキーボード主体のベ�
 license = "MIT"
 
 [dependencies]
-# 2D描画。kurbo / peniko は vello 経由で使う。
-vello = "0.9.0"
+# 2D描画。CPU でピクセルに描き (vello_cpu)、ウィンドウへそのまま転送する (softbuffer)。
+# GPU もサーフェス管理も持たない。選定理由は仕様書 §9 の「描画バックエンド」。
+vello_cpu = { version = "0.5.0", features = ["multithreading"] }
+softbuffer = "0.4.8"
+# ジオメトリと色。vello_cpu が使っているものと同じ版。
+kurbo = "0.13.1"
+peniko = "0.6.1"
+# エディタ側 (editor.rs など) はまだ `vello::kurbo` / `vello::peniko` で引いている。
+# 中身の同じ再輸出を持つ vello_common をその名前で見せて、エディタに触らずに済ませている。
+# エディタ側の `use` を `kurbo` / `peniko` に直したら、この行は消す。
+vello = { package = "vello_common", version = "0.5.0", default-features = false, features = ["std"] }
 # ウィンドウと入力。
 winit = "0.30.13"
-# サーフェス生成が async なので、そこだけブロックするために使う。
-pollster = "1.0.1"
 # 埋め込みフォントから字形IDと送り幅を引く。
-# vello 0.9 が内部で使っているものと同じ系列に揃えて、重複ビルドを避けている。
-skrifa = "0.42.1"
+# vello_cpu が内部で使っているもの (glifo 経由) と同じ系列に揃えて、重複ビルドを避けている。
+skrifa = "0.50.0"
 roxmltree = "0.21.1"
+
+# 依存クレートは debug ビルドでも最適化する。vello_cpu は最適化なしだと 1コマ 0.5 秒かかり、
+# `cargo run` で触れなくなる。vink 自身は最適化しないので、手元の再ビルドは速いまま。
+[profile.dev.package."*"]
+opt-level = 3

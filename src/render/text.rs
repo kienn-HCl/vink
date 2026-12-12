@@ -1,7 +1,7 @@
 //! 埋め込みフォントによるテキスト描画。
 //!
-//! vello 自体は文字を持たないので、skrifa で字形IDと送り幅を引き、
-//! [`vello::Scene::draw_glyphs`] にグリフ列を渡す。
+//! 整形 (どの字形をどこに置くか) はここで済ませ、skrifa で字形IDと送り幅を引いて、
+//! グリフ列を [`Frame::glyphs`] に渡す。輪郭の取り出しとヒンティングは vello_cpu が持つ。
 //!
 //! フォントはバイナリに埋め込む。OS のフォント検出に依存しないので、Linux と Windows で
 //! 同じ表示になり (§2)、プラットフォーム依存コードも増えない。
@@ -10,12 +10,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use kurbo::{Affine, Point};
+use peniko::{Blob, Color, FontData};
 use skrifa::instance::{LocationRef, Size as FontSize};
 use skrifa::raw::ReadError;
 use skrifa::{FontRef, MetadataProvider};
-use vello::Scene;
-use vello::kurbo::{Affine, Point};
-use vello::peniko::{Blob, Color, Fill, FontData};
+use vello_cpu::Glyph;
+
+use super::Frame;
 
 /// 事前に引いておく文字の範囲。ステータスラインで使うのは ASCII のみ。
 const PRELOAD: std::ops::RangeInclusive<char> = ' '..='~';
@@ -99,13 +101,13 @@ impl Font {
     }
 
     /// `origin` をベースラインの左端として描画する。
-    pub fn draw(&self, scene: &mut Scene, text: &str, origin: Point, size: f64, color: Color) {
+    pub fn draw(&self, frame: &mut Frame, text: &str, origin: Point, size: f64, color: Color) {
         let mut x = 0.0f32;
         let glyphs: Vec<_> = text
             .chars()
             .filter_map(|c| self.glyph(c))
             .map(|g| {
-                let glyph = vello::Glyph {
+                let glyph = Glyph {
                     id: g.id,
                     x,
                     y: 0.0,
@@ -116,13 +118,13 @@ impl Font {
             .collect();
 
         if !glyphs.is_empty() {
-            scene
-                .draw_glyphs(&self.data)
-                .font_size(size as f32)
-                .brush(color)
-                .hint(true)
-                .transform(Affine::translate((origin.x, origin.y)))
-                .draw(Fill::NonZero, glyphs.into_iter());
+            frame.glyphs(
+                &self.data,
+                size as f32,
+                Affine::translate((origin.x, origin.y)),
+                color,
+                glyphs.into_iter(),
+            );
         }
     }
 }
