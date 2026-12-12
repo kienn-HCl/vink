@@ -152,7 +152,10 @@ Nix 本体は、RHEL 系なら EPEL の `nix` `nix-daemon` `nix-system` で入�
 
 CI (`.github/workflows/ci.yml`) は nix ではなく rustup を使う。Windows で nix が
 使えないので両OSを同じ土俵に乗せている。手元で `cargo clippy --all-targets -- -D warnings`
-まで通しておけば CI で落ちない。
+まで通しておく。ただし CI は rustup の最新 stable なので、flake.lock の nixpkgs より
+rustc が新しいことがあり、手元に無い新しい clippy リントで落ちることがある
+(`chunks_exact_to_as_chunks` で実際に落ちた)。その場合はリントに従って直す。
+MSRV は 1.88 なので、提案された API がそれより新しくないかだけ確かめる。
 
 ### 実機での動作確認
 

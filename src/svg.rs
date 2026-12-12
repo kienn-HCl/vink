@@ -232,10 +232,9 @@ fn parse_points(text: &str) -> Vec<Point> {
         .filter(|part| !part.is_empty())
         .filter_map(|part| part.parse().ok())
         .collect();
-    numbers
-        .chunks_exact(2)
-        .map(|p| Point::new(p[0], p[1]))
-        .collect()
+    // 端数 (対にならない最後の1つ) は捨てる。
+    let (pairs, _) = numbers.as_chunks::<2>();
+    pairs.iter().map(|&[x, y]| Point::new(x, y)).collect()
 }
 
 /// 線と塗りを読む。`none` は塗りなし、読めない指定は既定のままにする。
