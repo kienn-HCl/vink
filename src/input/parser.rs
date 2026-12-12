@@ -142,17 +142,17 @@ impl Parser {
                     self.reset();
                     return Outcome::Command(Command::Apply {
                         operator,
-                        target: Target::Selection,
+                        target: Target::Implicit,
                     });
                 }
                 match self.operator {
                     // 同じオペレータを重ねると目的語を省略した形になり、暗黙の対象
-                    // (選択集合、空ならカーソル直下) を採る。vim の `dd` と同型 (§3.2)。
+                    // (ノーマルモードではカーソル直下) を採る。vim の `dd` と同型 (§3.2)。
                     Some(pending) if pending == operator => {
                         self.reset();
                         return Outcome::Command(Command::Apply {
                             operator,
-                            target: Target::Selection,
+                            target: Target::Implicit,
                         });
                     }
                     // 種類の違うオペレータの重ね掛けは意味を持たない。
@@ -346,15 +346,16 @@ mod tests {
     #[test]
     fn 何も溜まっていないescは表を引く() {
         // パーサは ESC を握り潰さないので、モードごとに別の意味を割り当てられる。
-        // ノーマルモードでは変形の確定 (変形中でなければ何も起きない)。
+        // 変形中は確定。ノーマルモードの表には無いので何も起きない。
         let mut parser = Parser::default();
         assert_eq!(
-            feed_into(&mut parser, "<Esc>"),
+            parser.feed(Key::parse_seq("<Esc>").unwrap()[0], Mode::Transform),
             Outcome::Command(Command::Simple {
                 action: SimpleAction::ConfirmTransform,
                 count: 1,
             })
         );
+        assert_eq!(feed_into(&mut parser, "<Esc>"), Outcome::Unbound);
     }
 
     #[test]
@@ -387,14 +388,14 @@ mod tests {
             feed("dd"),
             Outcome::Command(Command::Apply {
                 operator: Operator::Delete,
-                target: Target::Selection,
+                target: Target::Implicit,
             })
         );
         assert_eq!(
             feed("yy"),
             Outcome::Command(Command::Apply {
                 operator: Operator::Yank,
-                target: Target::Selection,
+                target: Target::Implicit,
             })
         );
     }

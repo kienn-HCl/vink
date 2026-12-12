@@ -1,7 +1,7 @@
 //! エディタの状態と、確定コマンドの適用。
 //!
-//! モードごとの状態 (作図中のパス、コマンドラインの入力) もここが持つ。
-//! 選択集合 (§3.2) と undoツリー (§3.1) は M3 で足す。
+//! モードとそのモードのあいだだけ存在する状態 (作図中の点列、選択集合、変形の量、
+//! コマンドラインの戻り先) は [`ModeState`] 1つにまとめてある。手で同期する旗を持たない。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -128,6 +128,57 @@ enum AwaitingRegister {
     Play { count: u32 },
 }
 
+/// 打鍵をキーマップより先に横取りする入力待ち。
+///
+/// モードとは独立している。ヒントはノーマルでもビジュアルでも出せ、出ているあいだも
+/// 下のモード (ビジュアルなら選択集合) はそのまま残る。
+#[derive(Debug, Clone)]
+enum PendingInput {
+    /// `q` / `@` の直後。次の打鍵がレジスタ名になる。
+    Register(AwaitingRegister),
+    /// `f` のヒント表示中。打鍵はラベルの入力になる。
+    Hint(HintState),
+}
+
+/// モードと、そのモードのあいだだけ存在する状態 (§4)。
+///
+/// 作図中の点列、選択集合、変形の量はそれぞれのモードの中にしか無いので、
+/// モードと状態が食い違うことがない。
+#[derive(Debug, Clone)]
+enum ModeState {
+    Normal,
+    Draw(DrawState),
+    Visual(VisualState),
+    /// 変形動詞を押してから確定するまで (§4.1)。量の指定と確定だけを受ける。
+    Transform(PendingTransform),
+    /// コマンドラインの入力中 (§4.4)。抜けたときに戻る先を持つ。
+    Command {
+        return_to: CommandReturn,
+    },
+}
+
+/// コマンドラインを抜けたときに戻る先。入れるのはノーマルとビジュアルからだけ。
+///
+/// ビジュアルから入ったときは選択集合ごと持っておく。`:fill` などはそれを対象にし、
+/// `ESC` で抜ければ選択を保ったままビジュアルへ戻る (§4.3)。
+#[derive(Debug, Clone)]
+enum CommandReturn {
+    Normal,
+    Visual(VisualState),
+}
+
+/// 操作が対象をどう決めるか (§3.2)。対象を取る操作はどれもこのどちらかを宣言する。
+///
+/// どちらも、対象が無ければエラーにして何も変えない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetPolicy {
+    /// 暗黙の対象。ビジュアル (とそこから入ったコマンドライン) では選択集合、
+    /// それ以外ではカーソル直下。選択が空でもカーソル直下には落ちない。
+    Implicit,
+    /// カーソル直下だけ。`x`。
+    UnderCursor,
+}
+
 /// `.` で繰り返せる編集 (§4.1)。
 ///
 /// キー列ではなく確定したコマンドを覚える。§4.1 が「直前の編集コマンドを
@@ -161,6 +212,8 @@ pub enum VisualKind {
 #[derive(Debug, Clone)]
 struct VisualState {
     kind: VisualKind,
+    /// 選択集合 (§3.2)。ビジュアルの中にしか無い。ノーマルへ戻ると消費される。
+    selection: Vec<ObjectId>,
     /// `<C-v>` の矩形の基準。`v` では使わない。
     anchor: Point,
     /// `v` に入ってからのカーソルの軌跡。通過ルールの「見えない線」を可視化する (§6)。
@@ -326,7 +379,10 @@ impl DrawState {
 }
 
 pub struct Editor {
-    pub mode: Mode,
+    /// モードとその状態 (§4)。
+    state: ModeState,
+    /// キーマップより先に打鍵を受ける入力待ち (ヒントとレジスタ名)。
+    pending: Option<PendingInput>,
     pub document: Document,
     /// スナップ用グリッドの幅 (§3.3)。
     pub grid: f64,
@@ -340,26 +396,16 @@ pub struct Editor {
     pub parser: Parser,
     /// undoツリー (§3.1)。ドキュメントへの編集はすべてここを通す。
     history: History,
-    /// 選択集合 (§3.2)。カーソルとは別に保持する。
-    selection: Vec<ObjectId>,
     /// `gv` で復元する直前の選択 (§4.3)。オペレータが選択を消費するときに控える。
     last_selection: Vec<ObjectId>,
-    /// ビジュアルモード中だけ存在する状態 (§4.3)。
-    visual: Option<VisualState>,
-    /// 変形の実行中だけ存在する状態 (§4.1)。
-    transform: Option<PendingTransform>,
     /// `.` が繰り返す直前の編集 (§4.1)。
     last_edit: Option<RepeatableEdit>,
     /// `.` の再生中。再生した編集で `last_edit` を上書きしないための目印。
     repeating: bool,
     /// マクロの録画と再生 (§4.1)。
     macros: Macros,
-    /// `q` / `@` の直後、レジスタ名の入力を待っている状態。
-    awaiting_register: Option<AwaitingRegister>,
-    /// ヒント表示中の状態 (§4.1)。
-    hint: Option<HintState>,
-    /// 以後に描くものへ与えるスタイル (§4.4)。`:fill` `:stroke` を対象なしで
-    /// 実行すると、ここが変わる。
+    /// ペン — 以後に描くものへ与えるスタイル (§4.4)。`:set fill=` `:set stroke=`
+    /// `:set strokewidth=` で変える。既にあるオブジェクトの `:fill` `:stroke` とは別。
     pub default_style: Style,
     /// グリッド線を描くか (§6)。`:set grid` / `zg` で切り替える。
     ///
@@ -372,7 +418,6 @@ pub struct Editor {
     /// vim の `relativenumber` と同じ役目。
     pub relative_ruler: bool,
     register: Option<Register>,
-    draw: Option<DrawState>,
     /// コマンドラインの入力状態 — 文字列・履歴・補完 (§4.4)。
     command_line: CommandLine,
     message: Option<Message>,
@@ -384,7 +429,8 @@ impl Default for Editor {
         let document = Document::default();
         let cursor = Point::new(document.canvas.width / 2.0, document.canvas.height / 2.0);
         let mut editor = Self {
-            mode: Mode::Normal,
+            state: ModeState::Normal,
+            pending: None,
             document,
             grid: DEFAULT_GRID,
             cursor,
@@ -392,20 +438,14 @@ impl Default for Editor {
             jumps: JumpList::default(),
             parser: Parser::default(),
             history: History::default(),
-            selection: Vec::new(),
             last_selection: Vec::new(),
-            visual: None,
-            transform: None,
             last_edit: None,
             repeating: false,
             macros: Macros::default(),
-            awaiting_register: None,
-            hint: None,
             default_style: Style::default(),
             show_grid: true,
             relative_ruler: false,
             register: None,
-            draw: None,
             command_line: CommandLine::default(),
             message: None,
             quit: false,
@@ -417,9 +457,71 @@ impl Default for Editor {
     }
 }
 
+/// 変形中に、受け付けない打鍵へ返す案内 (§4.1)。
+const TRANSFORM_IN_PROGRESS: &str = "transform in progress: ESC to confirm (then u to undo)";
+
 impl Editor {
     pub fn cursor(&self) -> Point {
         self.cursor
+    }
+
+    /// いまのモード (§4)。キーマップの表とステータスラインの表示名はこれで引く。
+    pub fn mode(&self) -> Mode {
+        match &self.state {
+            ModeState::Normal => Mode::Normal,
+            ModeState::Draw(_) => Mode::Draw,
+            ModeState::Visual(_) => Mode::Visual,
+            ModeState::Transform(_) => Mode::Transform,
+            ModeState::Command { .. } => Mode::Command,
+        }
+    }
+
+    fn draw(&self) -> Option<&DrawState> {
+        match &self.state {
+            ModeState::Draw(draw) => Some(draw),
+            _ => None,
+        }
+    }
+
+    fn draw_mut(&mut self) -> Option<&mut DrawState> {
+        match &mut self.state {
+            ModeState::Draw(draw) => Some(draw),
+            _ => None,
+        }
+    }
+
+    /// ビジュアルの状態。ビジュアルから入ったコマンドラインの入力中も返す。
+    /// そのあいだも選択集合は生きていて、`:fill` などの対象になる (§4.3)。
+    fn visual(&self) -> Option<&VisualState> {
+        match &self.state {
+            ModeState::Visual(visual)
+            | ModeState::Command {
+                return_to: CommandReturn::Visual(visual),
+            } => Some(visual),
+            _ => None,
+        }
+    }
+
+    /// ビジュアルの状態を書き換える。選択を積み増せるのはビジュアルモードの中だけ。
+    fn visual_mut(&mut self) -> Option<&mut VisualState> {
+        match &mut self.state {
+            ModeState::Visual(visual) => Some(visual),
+            _ => None,
+        }
+    }
+
+    fn transform(&self) -> Option<&PendingTransform> {
+        match &self.state {
+            ModeState::Transform(pending) => Some(pending),
+            _ => None,
+        }
+    }
+
+    fn transform_mut(&mut self) -> Option<&mut PendingTransform> {
+        match &mut self.state {
+            ModeState::Transform(pending) => Some(pending),
+            _ => None,
+        }
     }
 
     pub fn message(&self) -> Option<&Message> {
@@ -445,17 +547,14 @@ impl Editor {
 
     /// 確定済みの図形。まだドキュメントには入っていないので、描画だけする。
     pub fn drawing_shapes(&self) -> Vec<Shape> {
-        self.draw
-            .as_ref()
-            .map(DrawState::shapes)
-            .unwrap_or_default()
+        self.draw().map(DrawState::shapes).unwrap_or_default()
     }
 
     /// うっすら出す候補 (直前の確定点からカーソルまで)。ドローモード中のみ。
     ///
     /// パスなら線分、矩形と楕円なら対角で決まる図形。潰れているあいだは何も返さない。
     pub fn drawing_preview(&self) -> Option<Shape> {
-        let draw = self.draw.as_ref()?;
+        let draw = self.draw()?;
         let last = draw.last()?;
         match draw.kind {
             DrawKind::Path => (last != self.cursor).then(|| {
@@ -500,37 +599,38 @@ impl Editor {
     /// レジスタ名の待ち受けもここで見る。`@a` の中に `@b` があるような
     /// 入れ子のマクロは、再生した打鍵がこの経路を通るため。
     fn dispatch_key(&mut self, key: Key) {
-        // `q` / `@` の直後はレジスタ名の入力。キーマップは引かない。
-        if let Some(awaiting) = self.awaiting_register.take() {
-            self.take_register_name(awaiting, key);
+        // `q` / `@` の直後はレジスタ名、ヒント表示中はラベルの入力。キーマップは引かない。
+        if let Some(pending) = self.pending.take() {
+            match pending {
+                PendingInput::Register(awaiting) => self.take_register_name(awaiting, key),
+                PendingInput::Hint(state) => self.feed_hint(state, key),
+            }
             return;
         }
-        // ヒント表示中はラベルの入力。こちらもキーマップを引かない。
-        if self.hint.is_some() {
-            self.feed_hint(key);
-            return;
-        }
-        if self.mode == Mode::Command {
+        if let ModeState::Command { .. } = self.state {
             self.feed_command_line(key);
             return;
         }
-        let mode = self.mode;
-        if let Outcome::Command(command) = self.parser.feed(key, mode) {
-            self.apply(command);
+        let mode = self.mode();
+        match self.parser.feed(key, mode) {
+            Outcome::Command(command) => self.apply(command),
+            // 変形中の表にない打鍵は黙って捨てず、確定の仕方を案内する。
+            Outcome::Unbound if mode == Mode::Transform => {
+                self.report_error(TRANSFORM_IN_PROGRESS);
+            }
+            _ => {}
         }
     }
 
     /// 録画を終える `q` かどうか。ノーマルモードでの `q` だけが終了になる。
     fn is_record_toggle(&self, key: Key) -> bool {
-        self.mode == Mode::Normal && key == Key::char('q')
+        self.mode() == Mode::Normal && key == Key::char('q')
     }
 
     /// 確定したコマンドを適用する。
     pub fn apply(&mut self, command: Command) {
-        // 変形中はドキュメントがプレビューで書き換わっている。そこへ別の編集を通すと
-        // 履歴とプレビューが食い違い、確定も取消も正しく効かなくなる (§9)。
-        if self.transform.is_some() && !accepted_during_transform(command) {
-            self.report_error("transform in progress: ESC to confirm (then u to undo)");
+        if self.mode() == Mode::Transform {
+            self.apply_in_transform(command);
             return;
         }
         match command {
@@ -540,13 +640,31 @@ impl Editor {
         }
     }
 
+    /// 変形中のコマンド。量の指定と確定だけを通す (§4.1)。
+    ///
+    /// キーマップの変形用の表がそれ以外を持たないので、普通はここに来ない。表を
+    /// 差し替えられるようにしても (M10)、掴んだスナップショットが古くならないよう
+    /// ここで止める (§9)。
+    fn apply_in_transform(&mut self, command: Command) {
+        match command {
+            // モーションはカーソル移動ではなく変形量の指定になる。
+            Command::Move(motion) => self.adjust_transform(motion),
+            Command::Simple {
+                action: SimpleAction::ScaleUniform { grow },
+                count,
+            } => self.adjust_scale_uniform(if grow { 1.0 } else { -1.0 }, count),
+            Command::Simple {
+                action: SimpleAction::ConfirmTransform,
+                ..
+            } => self.confirm_transform(),
+            _ => self.report_error(TRANSFORM_IN_PROGRESS),
+        }
+    }
+
     fn apply_simple(&mut self, action: SimpleAction, count: u32) {
         match action {
             SimpleAction::EnterMode(Mode::Draw) => self.start_path(),
-            SimpleAction::EnterMode(Mode::Command) => {
-                self.mode = Mode::Command;
-                self.command_line.open();
-            }
+            SimpleAction::EnterMode(Mode::Command) => self.open_command_line(),
             SimpleAction::EnterMode(_) => {}
             SimpleAction::PlaceVertex => self.place_vertex(),
             SimpleAction::UndoVertex => self.undo_vertex(),
@@ -557,8 +675,9 @@ impl Editor {
             SimpleAction::Redo => self.redo(),
             // ドキュメントを変える単発の編集は `.` の対象になる (§4.1)。
             SimpleAction::DeleteUnderCursor => {
-                self.remember_edit(RepeatableEdit::Simple(action));
-                self.delete_under_cursor();
+                if self.delete_under_cursor() {
+                    self.remember_edit(RepeatableEdit::Simple(action));
+                }
             }
             SimpleAction::Paste(handle) => {
                 self.remember_edit(RepeatableEdit::Simple(action));
@@ -566,11 +685,8 @@ impl Editor {
             }
             SimpleAction::VisualTouch => self.start_visual(VisualKind::Touch),
             SimpleAction::VisualBlock => self.start_visual(VisualKind::Block),
-            SimpleAction::CancelVisual => {
-                // ESC で捨てた選択も `gv` で戻せる (vim と同じ)。
-                self.consume_selection();
-                self.leave_visual();
-            }
+            // ESC で捨てた選択も `gv` で戻せる (vim と同じ)。
+            SimpleAction::CancelVisual => self.consume_selection(),
             SimpleAction::RestoreSelection => self.restore_selection(),
             SimpleAction::Toggle(display) => match display {
                 Display::Ruler => self.relative_ruler = !self.relative_ruler,
@@ -578,36 +694,38 @@ impl Editor {
             },
             SimpleAction::View(action) => self.apply_view(action, count),
             SimpleAction::Jump(direction) => self.jump_history(direction, count),
-            SimpleAction::ScaleUniform { grow } => {
-                self.adjust_scale_uniform(if grow { 1.0 } else { -1.0 }, count);
+            SimpleAction::Transform(verb) => {
+                self.start_transform(verb);
             }
-            SimpleAction::Transform(verb) => self.start_transform(verb),
             SimpleAction::Repeat => self.repeat_last_edit(),
             SimpleAction::Hint => self.start_hint(),
             SimpleAction::MacroRecord => self.toggle_macro_record(),
             SimpleAction::MacroPlay => {
-                self.awaiting_register = Some(AwaitingRegister::Play { count });
+                self.pending = Some(PendingInput::Register(AwaitingRegister::Play { count }));
             }
-            SimpleAction::ConfirmTransform => self.confirm_transform(),
+            // 変形中だけ意味を持つ。変形用の表にしか無いので、ここには来ない。
+            SimpleAction::ScaleUniform { .. } | SimpleAction::ConfirmTransform => {}
         }
     }
 
     // --- ビジュアルモード (§4.3) ---
 
     /// 選択中のオブジェクトの ID。描画とステータス表示に使う。
+    ///
+    /// 選択集合はビジュアルの中にしか無いので、それ以外では空。
     pub fn selection(&self) -> &[ObjectId] {
-        &self.selection
+        self.visual().map_or(&[], |visual| &visual.selection)
     }
 
     /// `<C-v>` の選択矩形。描画に使う。
     pub fn visual_rect(&self) -> Option<Rect> {
-        let visual = self.visual.as_ref()?;
+        let visual = self.visual()?;
         (visual.kind == VisualKind::Block).then(|| Rect::from_points(visual.anchor, self.cursor))
     }
 
     /// `v` で通ってきた軌跡。描画に使う (§6)。
     pub fn visual_trail(&self) -> &[Point] {
-        match self.visual.as_ref() {
+        match self.visual() {
             Some(visual) if visual.kind == VisualKind::Touch => &visual.trail,
             _ => &[],
         }
@@ -615,13 +733,12 @@ impl Editor {
 
     /// `v` / `<C-v>` — ビジュアルモードに入る。
     fn start_visual(&mut self, kind: VisualKind) {
-        self.selection.clear();
-        self.visual = Some(VisualState {
+        self.state = ModeState::Visual(VisualState {
             kind,
+            selection: Vec::new(),
             anchor: self.cursor,
             trail: vec![self.cursor],
         });
-        self.mode = Mode::Visual;
         if kind == VisualKind::Touch {
             // 押した時点でカーソル直下にあるものは選択に入る (§4.3)。
             self.extend_selection_along(&[self.cursor]);
@@ -630,20 +747,11 @@ impl Editor {
 
     /// 経路が掠めたオブジェクトを選択に加える。`<C-v>` では矩形から選び直す。
     fn extend_selection_along(&mut self, path: &[Point]) {
-        let Some(visual) = self.visual.as_mut() else {
+        let Some(visual) = self.visual_mut() else {
             return;
         };
-        let kind = visual.kind;
-        let anchor = visual.anchor;
-        if kind == VisualKind::Touch {
-            // 動かなかった打鍵で同じ点を重ねない。
-            for &point in path {
-                if visual.trail.last() != Some(&point) {
-                    visual.trail.push(point);
-                }
-            }
-        }
-        match kind {
+        let (kind, anchor) = (visual.kind, visual.anchor);
+        let found: Vec<ObjectId> = match kind {
             VisualKind::Touch => {
                 let mut from = self.cursor;
                 let mut found = Vec::new();
@@ -651,40 +759,64 @@ impl Editor {
                     found.extend(self.objects_along(from, to));
                     from = to;
                 }
-                for z in found {
-                    if let Some(object) = self.document.object_at_z(z)
-                        && !self.selection.contains(&object.id)
-                    {
-                        self.selection.push(object.id);
-                    }
-                }
+                found
+                    .into_iter()
+                    .filter_map(|z| self.document.object_at_z(z).map(|object| object.id))
+                    .collect()
             }
             VisualKind::Block => {
                 // 矩形は動かすたびに引き直すので、選択も毎回作り直す。
                 let cursor = path.last().copied().unwrap_or(self.cursor);
                 let rect = Rect::from_points(anchor, cursor);
-                self.selection = self
-                    .document
+                self.document
                     .objects_in_z_order()
                     .filter(|object| object.is_within(rect))
                     .map(|object| object.id)
-                    .collect();
+                    .collect()
             }
+        };
+        let Some(visual) = self.visual_mut() else {
+            return;
+        };
+        match kind {
+            VisualKind::Touch => {
+                // 動かなかった打鍵で同じ点を重ねない。
+                for &point in path {
+                    if visual.trail.last() != Some(&point) {
+                        visual.trail.push(point);
+                    }
+                }
+                for id in found {
+                    if !visual.selection.contains(&id) {
+                        visual.selection.push(id);
+                    }
+                }
+            }
+            VisualKind::Block => visual.selection = found,
         }
     }
 
-    /// ビジュアルモードを抜ける。選択を残すかどうかは呼び出し側が決める。
-    fn leave_visual(&mut self) {
-        self.visual = None;
-        self.mode = Mode::Normal;
-    }
-
-    /// 選択を消費する。`gv` で戻せるように内容を控えてから空にする (§4.3)。
+    /// ビジュアル (とそこから入ったコマンドライン) を終えてノーマルへ戻り、選択を消費する。
+    ///
+    /// 消費した選択は `gv` で戻せるように控える (§4.3)。ノーマルから入ったコマンド
+    /// ラインもここでノーマルへ戻る。作図中と変形中には何もしない。
     fn consume_selection(&mut self) {
-        if !self.selection.is_empty() {
-            self.last_selection = std::mem::take(&mut self.selection);
-        } else {
-            self.selection.clear();
+        let selection = match std::mem::replace(&mut self.state, ModeState::Normal) {
+            ModeState::Visual(visual)
+            | ModeState::Command {
+                return_to: CommandReturn::Visual(visual),
+            } => visual.selection,
+            ModeState::Normal
+            | ModeState::Command {
+                return_to: CommandReturn::Normal,
+            } => return,
+            other => {
+                self.state = other;
+                return;
+            }
+        };
+        if !selection.is_empty() {
+            self.last_selection = selection;
         }
     }
 
@@ -701,14 +833,13 @@ impl Editor {
             self.report_error("no previous selection");
             return;
         }
-        self.selection = restored;
         // 選択を積み上げる側の状態で戻す。矩形選択はアンカーが失われているため。
-        self.visual = Some(VisualState {
+        self.state = ModeState::Visual(VisualState {
             kind: VisualKind::Touch,
+            selection: restored,
             anchor: self.cursor,
             trail: vec![self.cursor],
         });
-        self.mode = Mode::Visual;
     }
 
     // --- オブジェクトを対象に取る操作 (§3.2, §4.1) ---
@@ -846,45 +977,73 @@ impl Editor {
         found
     }
 
-    /// オペレータの対象を z順の位置で返す。
+    /// オペレータの目的語を z順の位置で返す。見つからなければエラーの文言。
     ///
-    /// 選択集合が空なら、カーソル直下を暗黙の対象にする (§3.2)。
     /// 結果は z順に整えて返す。ヤンクした並びがそのままレジスタの並びになるため。
-    fn resolve_target(&self, target: Target) -> Vec<ZIndex> {
-        let mut targets = self.collect_target(target);
-        targets.sort_unstable();
-        targets.dedup();
-        targets
+    fn resolve_target(&self, target: Target) -> Result<Vec<ZIndex>, &'static str> {
+        match target {
+            Target::Motion(motion) => {
+                let mut targets = self.motion_targets(motion);
+                if targets.is_empty() {
+                    return Err("no object along the motion");
+                }
+                targets.sort_unstable();
+                targets.dedup();
+                Ok(targets)
+            }
+            Target::Implicit => self.resolve(TargetPolicy::Implicit),
+        }
     }
 
-    fn collect_target(&self, target: Target) -> Vec<ZIndex> {
-        match target {
-            Target::Motion(motion) => self.motion_targets(motion),
-            Target::Selection => {
-                if self.selection.is_empty() {
-                    self.object_under_cursor().into_iter().collect()
-                } else {
-                    self.selection
-                        .iter()
-                        .filter_map(|&id| self.document.z_of(id))
-                        .collect()
-                }
+    /// 操作が宣言した決め方で対象を求める (§3.2)。見つからなければエラーの文言。
+    fn resolve(&self, policy: TargetPolicy) -> Result<Vec<ZIndex>, &'static str> {
+        let selection = match (policy, self.visual()) {
+            (TargetPolicy::Implicit, Some(visual)) => Some(&visual.selection),
+            _ => None,
+        };
+        let mut targets: Vec<ZIndex> = match selection {
+            // 選択が空でもカーソル直下には落ちない。`<C-v>` で何も囲まずに `d` を
+            // 押して、カーソル直下が消えてしまわないように (§9)。
+            Some(selection) => selection
+                .iter()
+                .filter_map(|&id| self.document.z_of(id))
+                .collect(),
+            None => self.object_under_cursor().into_iter().collect(),
+        };
+        if targets.is_empty() {
+            return Err(match selection {
+                Some(_) => "nothing selected",
+                None => "no object under the cursor",
+            });
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        Ok(targets)
+    }
+
+    /// 対象を求め、無ければエラーを出して `None` を返す。
+    fn require(&mut self, policy: TargetPolicy) -> Option<Vec<ZIndex>> {
+        match self.resolve(policy) {
+            Ok(targets) => Some(targets),
+            Err(error) => {
+                self.report_error(error);
+                None
             }
         }
     }
 
+    /// オペレータを実行する。対象が無ければエラーにし、選択もモードもそのまま残す。
     fn apply_operator(&mut self, operator: Operator, target: Target) {
-        let targets = self.resolve_target(target);
-        // ビジュアルモードから実行した場合は、対象の有無によらずノーマルへ戻る (§4.3)。
-        if self.visual.is_some() {
-            self.leave_visual();
-        }
+        let targets = match self.resolve_target(target) {
+            Ok(targets) => targets,
+            Err(error) => {
+                self.report_error(error);
+                return;
+            }
+        };
         // 対象が決まった時点で選択は役目を終える。vim と同じく、オペレータの実行で
-        // 選択は消費される。選び直しは `gv` で復元する (§4.3)。
+        // 選択は消費され、ノーマルへ戻る。選び直しは `gv` で復元する (§4.3)。
         self.consume_selection();
-        if targets.is_empty() {
-            return;
-        }
         match operator {
             Operator::Delete => {
                 // ヤンクはドキュメントを変えないので `.` の対象にしない (vim と同じ)。
@@ -932,11 +1091,13 @@ impl Editor {
         });
     }
 
-    /// `x` — カーソル直下のオブジェクトを削除する (`d` の短縮 / §4.1)。
-    fn delete_under_cursor(&mut self) {
-        if let Some(z) = self.object_under_cursor() {
-            self.delete_at(&[z]);
-        }
+    /// `x` — カーソル直下のオブジェクトを削除する (`d` の短縮 / §4.1)。消したら true。
+    fn delete_under_cursor(&mut self) -> bool {
+        let Some(targets) = self.require(TargetPolicy::UnderCursor) else {
+            return false;
+        };
+        self.delete_at(&targets);
+        true
     }
 
     /// `p` / `P` — レジスタの中身を貼る。
@@ -978,12 +1139,12 @@ impl Editor {
 
     /// 変形中なら、いまの量を示すラベル。ステータスラインに出す。
     pub fn transform_label(&self) -> Option<String> {
-        self.transform.as_ref().map(PendingTransform::label)
+        self.transform().map(PendingTransform::label)
     }
 
     /// 作図中に、次に確定するものの種類と候補の大きさをステータスラインへ出す (§6)。
     pub fn draw_label(&self) -> Option<String> {
-        let draw = self.draw.as_ref()?;
+        let draw = self.draw()?;
         let last = draw.last()?;
         let offset = self.cursor - last;
         Some(format!(
@@ -994,24 +1155,19 @@ impl Editor {
         ))
     }
 
-    /// `m` `s` `r` `S` `R` — 暗黙の対象 (選択集合、空ならカーソル直下) を掴んで変形を始める。
+    /// `m` `s` `r` `S` `R` — 暗黙の対象 (§3.2) を掴んで変形を始める。始められたら true。
     ///
     /// オペレータと違って目的語を待たないので、`s10+` のように押した直後から
-    /// 量を指定できる (§4.1)。
-    fn start_transform(&mut self, verb: TransformVerb) {
-        let targets = self.resolve_target(Target::Selection);
-        if self.visual.is_some() {
-            self.leave_visual();
-        }
-        self.consume_selection();
+    /// 量を指定できる (§4.1)。対象が無ければエラーにし、モードも選択もそのまま残す。
+    fn start_transform(&mut self, verb: TransformVerb) -> bool {
+        let Some(targets) = self.require(TargetPolicy::Implicit) else {
+            return false;
+        };
         let originals: Vec<Object> = targets
             .iter()
             .filter_map(|&z| self.document.object_at_z(z).cloned())
             .collect();
-        if originals.is_empty() {
-            self.report_error("no target: place the cursor on an object or select first");
-            return;
-        }
+        self.consume_selection();
         // 大文字は対象自身の中心、小文字はカーソルを基準点にする (§4.1)。
         let pivot = if verb.pivots_at_center() {
             let bounds = originals
@@ -1023,7 +1179,7 @@ impl Editor {
         } else {
             self.cursor
         };
-        self.transform = Some(PendingTransform {
+        self.state = ModeState::Transform(PendingTransform {
             verb,
             pivot,
             previews: originals.clone(),
@@ -1033,14 +1189,14 @@ impl Editor {
             scale: Vec2::new(1.0, 1.0),
             angle: 0.0,
         });
+        true
     }
 
     /// 変形中のモーション入力。量の指定になり、カーソルは (`m` を除いて) 動かない。
-    /// 変形中でなければ `false` を返し、呼び出し側が通常の移動として扱う。
-    fn adjust_transform(&mut self, motion: Motion) -> bool {
+    fn adjust_transform(&mut self, motion: Motion) {
         let grid = self.grid;
-        let Some(pending) = self.transform.as_mut() else {
-            return false;
+        let Some(pending) = self.transform_mut() else {
+            return;
         };
         // 変形量は「1押し=1単位、カウントで倍数」。移動のカウントと同じ文法 (§5)。
         let (dx, dy, count) = match motion {
@@ -1049,7 +1205,7 @@ impl Editor {
             Motion::Up(n) => (0.0, -1.0, n),
             Motion::Down(n) => (0.0, 1.0, n),
             // 位置を飛ばすモーションは変形量にならない。
-            _ => return true,
+            _ => return,
         };
         let count = f64::from(count.max(1));
         match pending.verb {
@@ -1063,12 +1219,11 @@ impl Editor {
             TransformVerb::Rotate | TransformVerb::RotateAtCenter => pending.angle += dx * count,
         }
         self.refresh_transform_preview();
-        true
     }
 
     /// `+` / `-` — スケールを縦横まとめて増減する。
     fn adjust_scale_uniform(&mut self, sign: f64, count: u32) {
-        let Some(pending) = self.transform.as_mut() else {
+        let Some(pending) = self.transform_mut() else {
             return;
         };
         if !matches!(
@@ -1087,7 +1242,7 @@ impl Editor {
     ///
     /// ドキュメントには触らない。描画は [`Editor::visible_objects`] から引く。
     fn refresh_transform_preview(&mut self) {
-        let Some(pending) = self.transform.as_mut() else {
+        let Some(pending) = self.transform_mut() else {
             return;
         };
         pending.previews = pending.transformed();
@@ -1103,8 +1258,12 @@ impl Editor {
     /// 変形前と変形後のスナップショットをそのまま差し替えとして積む。undo は変形前の
     /// 姿を書き戻すだけなので、逆行列を使わずに必ず元へ戻る (§9)。
     fn confirm_transform(&mut self) {
-        let Some(pending) = self.transform.take() else {
-            return;
+        let pending = match std::mem::replace(&mut self.state, ModeState::Normal) {
+            ModeState::Transform(pending) => pending,
+            other => {
+                self.state = other;
+                return;
+            }
         };
         if pending.affine() == Affine::IDENTITY {
             return;
@@ -1127,25 +1286,13 @@ impl Editor {
         );
     }
 
-    /// 始めた変形を無かったことにする。カーソルも開始位置へ戻す。
-    ///
-    /// キーには割り当てない。対話中の取り消しは `u` に任せる (§9)。これを使うのは
-    /// `:rotate abc` のように引数が読めず、掴んだ対象を放さないといけない場合だけ。
-    /// ドキュメントには触っていないので、プレビューを捨てるだけで済む。
-    fn abort_transform(&mut self) {
-        if let Some(pending) = self.transform.take() {
-            self.cursor = pending.origin_cursor;
-        }
-    }
-
     /// 描画するオブジェクトを z順に並べたもの。
     ///
     /// 変形中は、対象をドキュメントの姿ではなくプレビューの姿で返す。ドキュメントは
     /// 確定するまで変形前のまま (§9)。
     pub fn visible_objects(&self) -> impl Iterator<Item = &Object> {
         let previews: &[Object] = self
-            .transform
-            .as_ref()
+            .transform()
             .map_or(&[], |pending| pending.previews.as_slice());
         self.document.objects_in_z_order().map(move |object| {
             previews
@@ -1159,7 +1306,10 @@ impl Editor {
 
     /// 表示中のヒント。描画に使う。
     pub fn hints(&self) -> Option<&HintState> {
-        self.hint.as_ref()
+        match &self.pending {
+            Some(PendingInput::Hint(state)) => Some(state),
+            _ => None,
+        }
     }
 
     /// `f` — オブジェクトへのヒントジャンプ。
@@ -1185,33 +1335,24 @@ impl Editor {
                 target: id,
             })
             .collect();
-        self.hint = Some(HintState::new(hints));
+        self.pending = Some(PendingInput::Hint(HintState::new(hints)));
     }
 
     /// ヒント表示中の打鍵。ラベルの入力として扱う。
-    fn feed_hint(&mut self, key: Key) {
-        // ESC でヒントを取り消す。
+    ///
+    /// 呼ばれた時点でヒントは入力待ちから外してある。続きを待つときだけ戻す。
+    fn feed_hint(&mut self, mut state: HintState, key: Key) {
+        // ESC でヒントを取り消す。ラベルにならない打鍵も同じ。
         if key.code == KeyCode::Esc && !key.ctrl {
-            self.hint = None;
             return;
         }
         let Some(c) = key.label_char() else {
-            self.hint = None;
-            return;
-        };
-        let Some(state) = self.hint.as_mut() else {
             return;
         };
         match state.feed(c) {
-            HintOutcome::Pending => {}
-            HintOutcome::NoMatch => {
-                self.hint = None;
-                self.report_error("no such hint");
-            }
-            HintOutcome::Chosen(id) => {
-                self.hint = None;
-                self.take_hint(id);
-            }
+            HintOutcome::Pending => self.pending = Some(PendingInput::Hint(state)),
+            HintOutcome::NoMatch => self.report_error("no such hint"),
+            HintOutcome::Chosen(id) => self.take_hint(id),
         }
     }
 
@@ -1219,9 +1360,9 @@ impl Editor {
     ///
     /// ビジュアルモードでは選択への個別追加になる (§4.3)。
     fn take_hint(&mut self, id: ObjectId) {
-        if self.visual.is_some() {
-            if !self.selection.contains(&id) {
-                self.selection.push(id);
+        if let Some(visual) = self.visual_mut() {
+            if !visual.selection.contains(&id) {
+                visual.selection.push(id);
             }
             return;
         }
@@ -1247,7 +1388,7 @@ impl Editor {
                 self.macros.registers.insert(register, keys);
                 self.report_info(format!("recorded @{register}"));
             }
-            None => self.awaiting_register = Some(AwaitingRegister::Record),
+            None => self.pending = Some(PendingInput::Register(AwaitingRegister::Record)),
         }
     }
 
@@ -1317,7 +1458,7 @@ impl Editor {
                 angle,
             } => {
                 self.start_transform(verb);
-                if let Some(pending) = self.transform.as_mut() {
+                if let Some(pending) = self.transform_mut() {
                     pending.delta = delta;
                     pending.scale = scale;
                     pending.angle = angle;
@@ -1332,14 +1473,12 @@ impl Editor {
     // --- undo / redo (§3.1) ---
 
     fn undo(&mut self) {
-        self.selection.clear();
         if !self.history.undo(&mut self.document) {
             self.report_info("already at oldest change");
         }
     }
 
     fn redo(&mut self) {
-        self.selection.clear();
         if !self.history.redo(&mut self.document) {
             self.report_info("already at newest change");
         }
@@ -1349,13 +1488,12 @@ impl Editor {
 
     /// `i` — カーソル位置を最初の確定点として描き始める。
     fn start_path(&mut self) {
-        self.mode = Mode::Draw;
-        self.draw = Some(DrawState::new(self.cursor));
+        self.state = ModeState::Draw(DrawState::new(self.cursor));
     }
 
     /// `P` `R` `E` — 次に確定するものの種類を変える。点は置かない。
     fn set_draw_kind(&mut self, kind: DrawKind) {
-        if let Some(draw) = self.draw.as_mut() {
+        if let Some(draw) = self.draw_mut() {
             draw.kind = kind;
         }
     }
@@ -1366,7 +1504,7 @@ impl Editor {
     /// (カーソルが直前の確定点と重なる、あるいは矩形の幅か高さが 0) は確定しない。
     fn place_vertex(&mut self) {
         let cursor = self.cursor;
-        let Some(draw) = self.draw.as_mut() else {
+        let Some(draw) = self.draw_mut() else {
             return;
         };
         let Some(last) = draw.last() else {
@@ -1392,7 +1530,7 @@ impl Editor {
     /// 頂点が1つ消え、矩形や楕円なら直前に確定した図形が消えてその前の確定点へ戻る。
     /// 種類の切り替えは対象にしない。戻したければ `P` を押す。
     fn undo_vertex(&mut self) {
-        let Some(draw) = self.draw.as_mut() else {
+        let Some(draw) = self.draw_mut() else {
             return;
         };
         draw.points.pop();
@@ -1402,10 +1540,18 @@ impl Editor {
     /// 確定済みのぶんをドキュメントへ入れる。
     ///
     /// 一度の区切りで複数の図形ができるので、まとめて1つの undo 単位にする。
-    fn commit_path(&mut self) {
-        let Some(draw) = self.draw.take() else {
-            return;
-        };
+    /// 作図を終える。ドローモードでなければ `None`。モードはノーマルになる。
+    fn take_draw(&mut self) -> Option<DrawState> {
+        match std::mem::replace(&mut self.state, ModeState::Normal) {
+            ModeState::Draw(draw) => Some(draw),
+            other => {
+                self.state = other;
+                None
+            }
+        }
+    }
+
+    fn commit_path(&mut self, draw: DrawState) {
         let shapes = draw.shapes();
         if shapes.is_empty() {
             return;
@@ -1430,8 +1576,9 @@ impl Editor {
 
     /// `ESC` — 確定してノーマルモードへ戻る。未確定の候補は破棄する。
     fn finish_path(&mut self) {
-        self.commit_path();
-        self.mode = Mode::Normal;
+        if let Some(draw) = self.take_draw() {
+            self.commit_path(draw);
+        }
     }
 
     /// `Enter` — ここで区切る。候補を捨て、カーソル位置を新しい確定点にする。
@@ -1439,29 +1586,70 @@ impl Editor {
     /// 種類は引き継ぐ。矩形を並べて描いている途中で離れた位置へ移りたい場合に、
     /// 種類まで戻ると押し直しが要るため。
     fn finish_and_continue(&mut self) {
-        let kind = self.draw.as_ref().map_or(DrawKind::Path, |d| d.kind);
-        self.commit_path();
+        let Some(draw) = self.take_draw() else {
+            return;
+        };
+        let kind = draw.kind;
+        self.commit_path(draw);
         self.start_path();
         self.set_draw_kind(kind);
     }
 
     // --- コマンドラインモード (§4.4) ---
 
+    /// `:` — コマンドラインに入る。ノーマルとビジュアルからだけ入れる。
+    ///
+    /// ビジュアルからなら選択集合を持ったまま入る。実行すると `:fill` などの対象に
+    /// なって消費され、`ESC` で抜ければ選択を保ってビジュアルへ戻る (§4.3)。
+    fn open_command_line(&mut self) {
+        let return_to = match std::mem::replace(&mut self.state, ModeState::Normal) {
+            ModeState::Normal => CommandReturn::Normal,
+            ModeState::Visual(visual) => CommandReturn::Visual(visual),
+            other => {
+                self.state = other;
+                return;
+            }
+        };
+        self.state = ModeState::Command { return_to };
+        self.command_line.open();
+    }
+
+    /// 実行せずにコマンドラインを抜け、入る前のモードへ戻る。
+    fn leave_command_line(&mut self) {
+        if let ModeState::Command { return_to } =
+            std::mem::replace(&mut self.state, ModeState::Normal)
+        {
+            self.state = match return_to {
+                CommandReturn::Normal => ModeState::Normal,
+                CommandReturn::Visual(visual) => ModeState::Visual(visual),
+            };
+        }
+    }
+
     fn feed_command_line(&mut self, key: Key) {
         match (key.code, key.ctrl) {
             (KeyCode::Esc, _) => {
-                self.mode = Mode::Normal;
                 self.command_line.clear();
+                self.leave_command_line();
             }
             (KeyCode::Enter, _) => {
                 let line = self.command_line.take();
-                self.mode = Mode::Normal;
                 self.execute(&line);
+                // まだコマンドラインにいるなら、実行したコマンドはモードを変えなかった。
+                // 成功なら選択を消費してノーマルへ (vim と同じく、`:` の実行でビジュアルは
+                // 終わる)。失敗なら入る前へ戻し、選択を保ったまま打ち直せるようにする。
+                if let ModeState::Command { .. } = self.state {
+                    if self.message.as_ref().is_some_and(|m| m.is_error) {
+                        self.leave_command_line();
+                    } else {
+                        self.consume_selection();
+                    }
+                }
             }
             (KeyCode::Backspace, _) => {
                 // 空の状態でさらに消すと、コマンドライン自体を抜ける (vim と同じ)。
                 if !self.command_line.backspace() {
-                    self.mode = Mode::Normal;
+                    self.leave_command_line();
                 }
             }
             // 履歴。打ちかけの文字列を接頭辞として絞り込む (§4.4)。
@@ -1537,11 +1725,12 @@ impl Editor {
         }
     }
 
-    /// `:set` — エディタの設定 (§4.4)。
+    /// `:set` — エディタの設定 (§4.4)。ペン (以後に描くもののスタイル) もここ。
     ///
     /// ドキュメントの編集ではないので履歴には積まない (vim の `:set` も undo できない)。
     fn set_option(&mut self, argument: Option<&str>) {
-        const USAGE: &str = "usage: :set gridwidth=N | :set [no]grid[!] | :set [no]ruler[!]";
+        const USAGE: &str = "usage: :set gridwidth=N | fill=#RRGGBB|none | stroke=#RRGGBB \
+                             | strokewidth=N | [no]grid[!] | [no]ruler[!]";
         let Some(argument) = argument.map(str::trim).filter(|a| !a.is_empty()) else {
             self.report_error(USAGE);
             return;
@@ -1556,6 +1745,19 @@ impl Editor {
                         self.cursor = self.clamp_to_grid(self.cursor);
                     }
                     _ => self.report_error("gridwidth must be a positive number"),
+                },
+                // ペン。既にあるオブジェクトは変えない。それは `:fill` `:stroke` の役目 (§9)。
+                "fill" => match parse_fill(value) {
+                    Some(fill) => self.default_style.fill = fill,
+                    None => self.report_error(format!("bad color: {}", value.trim())),
+                },
+                "stroke" => match parse_color(value) {
+                    Some(color) => self.default_style.stroke = color,
+                    None => self.report_error(format!("bad color: {}", value.trim())),
+                },
+                "strokewidth" => match value.trim().parse::<f64>() {
+                    Ok(width) if width > 0.0 => self.default_style.stroke_width = width,
+                    _ => self.report_error("strokewidth must be a positive number"),
                 },
                 other => self.report_error(format!("unknown option: {other}")),
             }
@@ -1620,37 +1822,26 @@ impl Editor {
     fn reset_document(&mut self, document: Document) {
         self.document = document;
         self.history = History::default();
-        self.selection.clear();
         self.last_selection.clear();
         self.register = None;
         self.last_edit = None;
-        self.visual = None;
-        self.transform = None;
-        self.draw = None;
-        self.hint = None;
-        self.mode = Mode::Normal;
+        self.state = ModeState::Normal;
+        self.pending = None;
         self.cursor = self.clamp_to_grid(Point::new(
             self.document.canvas.width / 2.0,
             self.document.canvas.height / 2.0,
         ));
     }
 
-    /// `:fill #RRGGBB` / `:fill none` — 塗り (§4.4)。
+    /// `:fill #RRGGBB` / `:fill none` — 対象の塗り (§4.4)。
     fn set_fill(&mut self, argument: Option<&str>) {
         let Some(argument) = argument.map(str::trim).filter(|a| !a.is_empty()) else {
             self.report_error("usage: :fill #RRGGBB | :fill none");
             return;
         };
-        let fill = if argument == "none" {
-            None
-        } else {
-            match parse_color(argument) {
-                Some(color) => Some(color),
-                None => {
-                    self.report_error(format!("bad color: {argument}"));
-                    return;
-                }
-            }
+        let Some(fill) = parse_fill(argument) else {
+            self.report_error(format!("bad color: {argument}"));
+            return;
         };
         self.restyle(StylePatch {
             fill: Some(fill),
@@ -1658,7 +1849,7 @@ impl Editor {
         });
     }
 
-    /// `:stroke #RRGGBB [width]` — 線 (§4.4)。
+    /// `:stroke #RRGGBB [width]` — 対象の線 (§4.4)。
     fn set_stroke(&mut self, argument: Option<&str>) {
         let Some(argument) = argument.map(str::trim).filter(|a| !a.is_empty()) else {
             self.report_error("usage: :stroke #RRGGBB [width]");
@@ -1686,17 +1877,15 @@ impl Editor {
         });
     }
 
-    /// スタイルの変更を、選択集合(空ならカーソル直下)へ適用する。
+    /// スタイルの変更を暗黙の対象 (§3.2) へ適用する。
     ///
-    /// 対象ごとに、指定した属性だけを変える。対象が無ければ、以後に描くものの
-    /// 既定を変える (§4.4)。
+    /// 対象ごとに、指定した属性だけを変える。対象が無ければエラー。ペンには
+    /// 落ちない — 描いた直後はカーソルが図形の上にあるので、ペンのつもりで
+    /// 描いたばかりの図形を塗り替えてしまう (§9)。ペンは `:set` で変える。
     fn restyle(&mut self, patch: StylePatch) {
-        let targets = self.resolve_target(Target::Selection);
-        if targets.is_empty() {
-            self.default_style = patch.apply(self.default_style);
-            self.report_info("default style updated");
+        let Some(targets) = self.require(TargetPolicy::Implicit) else {
             return;
-        }
+        };
         let before: Vec<Object> = targets
             .iter()
             .filter_map(|&z| self.document.object_at_z(z).cloned())
@@ -1746,51 +1935,42 @@ impl Editor {
     /// `:move X Y` `:scale N[%]` `:rotate N` — 数値指定の変形 (§4.4)。
     ///
     /// 対話版と違って即座に確定する。基準点は対話版の大文字と同じく対象自身の中心。
+    /// 引数を先に読む。読めなければ対象を掴まず、選択も残す。
     fn command_transform(&mut self, verb: TransformVerb, argument: Option<&str>) {
         let Some(argument) = argument.filter(|a| !a.is_empty()) else {
             self.report_error("missing amount");
             return;
         };
-
-        self.start_transform(verb);
-        let Some(pending) = self.transform.as_mut() else {
-            // 対象が無ければ start_transform がエラーを出している。
-            return;
-        };
-        let ok = match verb {
-            TransformVerb::Move => match parse_pair(argument) {
-                Some((x, y)) => {
-                    pending.delta = Vec2::new(x, y);
-                    true
-                }
-                None => false,
-            },
+        let (mut delta, mut scale, mut angle) = (Vec2::ZERO, Vec2::new(1.0, 1.0), 0.0);
+        let parsed = match verb {
+            TransformVerb::Move => parse_pair(argument).map(|(x, y)| delta = Vec2::new(x, y)),
             TransformVerb::ScaleAtCenter | TransformVerb::Scale => {
                 // 対話版と同じ下限 (1%) を守る。0 に近い倍率は図形を潰す (§9)。
                 match argument.trim_end_matches('%').trim().parse::<f64>() {
                     Ok(percent) if percent / 100.0 >= MIN_SCALE => {
-                        pending.scale = Vec2::new(percent / 100.0, percent / 100.0);
-                        true
+                        scale = Vec2::new(percent / 100.0, percent / 100.0);
+                        Some(())
                     }
-                    _ => false,
+                    _ => None,
                 }
             }
             TransformVerb::RotateAtCenter | TransformVerb::Rotate => {
-                match argument.trim().parse::<f64>() {
-                    Ok(degrees) => {
-                        pending.angle = degrees;
-                        true
-                    }
-                    _ => false,
-                }
+                argument.trim().parse::<f64>().ok().map(|n| angle = n)
             }
         };
-        if ok {
-            self.confirm_transform();
-        } else {
-            self.abort_transform();
+        if parsed.is_none() {
             self.report_error(format!("bad argument: {argument}"));
+            return;
         }
+        if !self.start_transform(verb) {
+            return;
+        }
+        if let Some(pending) = self.transform_mut() {
+            pending.delta = delta;
+            pending.scale = scale;
+            pending.angle = angle;
+        }
+        self.confirm_transform();
     }
 
     fn request_quit(&mut self, force: bool) {
@@ -1823,11 +2003,8 @@ impl Editor {
     /// ビジュアルモードでは、通った経路が掠めたオブジェクトを選択に加える (§4.3)。
     /// 変形中はカーソルを動かさず、変形量の指定として解釈する (§4.1)。
     fn move_cursor(&mut self, motion: Motion) {
-        if self.adjust_transform(motion) {
-            return;
-        }
         let path = self.motion_path(motion);
-        if self.visual.is_some() {
+        if self.mode() == Mode::Visual {
             self.extend_selection_along(&path);
         }
         if let Some(&last) = path.last() {
@@ -1911,22 +2088,6 @@ impl Editor {
     }
 }
 
-/// 変形中に受け付けるコマンドか (§4.1)。
-///
-/// 量の指定と、確定・取消だけを通す。それ以外は、変形を終えてからでないと
-/// 安全に適用できない。
-fn accepted_during_transform(command: Command) -> bool {
-    match command {
-        // モーションはカーソル移動ではなく変形量の指定になる。
-        Command::Move(_) => true,
-        Command::Simple { action, .. } => matches!(
-            action,
-            SimpleAction::ScaleUniform { .. } | SimpleAction::ConfirmTransform
-        ),
-        Command::Apply { .. } => false,
-    }
-}
-
 /// 2つの外接矩形が `margin` 以内に近づいているか。輪郭までの距離を測る前の粗い判定。
 ///
 /// 図形は自分の外接矩形の内側にあるので、矩形どうしが `margin` より離れていれば、
@@ -1956,6 +2117,14 @@ impl BoolOption {
             Self::Off => false,
             Self::Toggle => !current,
         }
+    }
+}
+
+/// 塗りの指定を読む。`none` は塗りなし (§4.4)。読めなければ `None`。
+fn parse_fill(text: &str) -> Option<Option<Color>> {
+    match text.trim() {
+        "none" => Some(None),
+        color => parse_color(color).map(Some),
     }
 }
 
@@ -2005,7 +2174,7 @@ mod tests {
 
     /// 作図中の確定点。まだドキュメントには入っていない。
     fn points_of(editor: &Editor) -> Vec<Point> {
-        editor.draw.as_ref().unwrap().points.clone()
+        editor.draw().unwrap().points.clone()
     }
 
     /// うっすら出ている候補を線分として読む。パス以外や潰れているときは None。
@@ -2257,7 +2426,7 @@ mod tests {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "iR3l2j<Esc>");
         assert_eq!(editor.document.object_count(), 0);
-        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(editor.mode(), Mode::Normal);
     }
 
     #[test]
@@ -2268,7 +2437,7 @@ mod tests {
             editor.document.layers()[0].objects[0].shape,
             Shape::rect(Rect::new(80.0, 80.0, 104.0, 96.0))
         );
-        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(editor.mode(), Mode::Normal);
     }
 
     #[test]
@@ -2337,7 +2506,7 @@ mod tests {
     fn iでドローモードに入り始点が置かれる() {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i");
-        assert_eq!(editor.mode, Mode::Draw);
+        assert_eq!(editor.mode(), Mode::Draw);
         assert_eq!(points_of(&editor), vec![Point::new(80.0, 80.0)]);
         // カーソルが始点に重なっている間は候補も出ない
         assert_eq!(preview_line(&editor), None);
@@ -2417,8 +2586,8 @@ mod tests {
     fn escで確定してノーマルへ戻る() {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i5l<Space><Esc>");
-        assert_eq!(editor.mode, Mode::Normal);
-        assert!(editor.draw.is_none());
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert!(editor.draw().is_none());
         assert_eq!(editor.document.object_count(), 1);
         assert!(editor.is_modified());
     }
@@ -2474,7 +2643,7 @@ mod tests {
     fn 線を打つ前のenterは始点を置き直すだけ() {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i3l<CR>");
-        assert_eq!(editor.mode, Mode::Draw);
+        assert_eq!(editor.mode(), Mode::Draw);
         assert_eq!(editor.document.object_count(), 0);
         assert_eq!(points_of(&editor), vec![Point::new(104.0, 80.0)]);
     }
@@ -2860,7 +3029,7 @@ mod tests {
 
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "v");
-        assert_eq!(editor.mode, Mode::Visual);
+        assert_eq!(editor.mode(), Mode::Visual);
         assert_eq!(editor.selection().len(), 1, "押した時点で直下が入る");
 
         // 下へ抜けると2本目も通過する
@@ -2914,7 +3083,7 @@ mod tests {
 
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "v8jd");
-        assert_eq!(editor.mode, Mode::Normal, "実行後はノーマルへ戻る");
+        assert_eq!(editor.mode(), Mode::Normal, "実行後はノーマルへ戻る");
         assert_eq!(editor.document.object_count(), 0);
         assert!(editor.selection().is_empty());
     }
@@ -2942,7 +3111,7 @@ mod tests {
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "v<Esc>");
-        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(editor.mode(), Mode::Normal);
         assert!(editor.selection().is_empty());
     }
 
@@ -3011,7 +3180,7 @@ mod tests {
         assert_eq!(editor.selection().len(), 2);
 
         feed(&mut editor, "m4l<CR>");
-        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(editor.mode(), Mode::Normal);
         assert_eq!(anchors(&editor)[0], Point::new(128.0, 96.0));
         assert_eq!(anchors(&editor)[1], Point::new(128.0, 160.0));
     }
@@ -3443,7 +3612,7 @@ mod tests {
 
         assert_eq!(editor.selection().len(), 1, "飛ばずに選択へ入る");
         assert_eq!(editor.cursor(), Point::new(0.0, 0.0), "カーソルは動かない");
-        assert_eq!(editor.mode, Mode::Visual);
+        assert_eq!(editor.mode(), Mode::Visual);
     }
 
     #[test]
@@ -3463,7 +3632,170 @@ mod tests {
         feed(&mut editor, "i");
         feed(&mut editor, "f");
         assert!(editor.hints().is_none());
-        assert_eq!(editor.mode, Mode::Draw, "ドローモードのまま");
+        assert_eq!(editor.mode(), Mode::Draw, "ドローモードのまま");
+    }
+
+    // --- モードと暗黙の対象 (§3.2, §4) ---
+
+    #[test]
+    fn ビジュアルからコロンで選択を保ってコマンドラインへ入る() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "v8j:");
+        assert_eq!(editor.mode(), Mode::Command);
+        assert_eq!(editor.selection().len(), 2, "入力中も選択は生きている");
+
+        feed(&mut editor, "fill #ff0000<CR>");
+        let red = Some(Color::from_rgb8(255, 0, 0));
+        assert!(
+            editor
+                .document
+                .objects_in_z_order()
+                .all(|o| o.style.fill == red)
+        );
+        // 実行すると選択は消費されてノーマルへ戻る。gv で戻せる。
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert!(editor.selection().is_empty());
+        feed(&mut editor, "gv");
+        assert_eq!(editor.selection().len(), 2);
+    }
+
+    #[test]
+    fn ビジュアルから数値指定変形を選択集合へ当てる() {
+        // 以前は `:` でビジュアルを抜けると選択が消え、選択集合への分岐に届かなかった。
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 96.0, 160.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "v8j:move 32 0<CR>");
+        assert_eq!(
+            anchors(&editor),
+            vec![Point::new(128.0, 96.0), Point::new(128.0, 160.0)]
+        );
+        feed(&mut editor, "u");
+        assert_eq!(
+            anchors(&editor),
+            vec![Point::new(96.0, 96.0), Point::new(96.0, 160.0)],
+            "まとめて1つの undo 単位"
+        );
+    }
+
+    #[test]
+    fn コマンドラインをescで抜けると選択を保ってビジュアルへ戻る() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "v:fi<Esc>");
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection().len(), 1);
+
+        // 空で Backspace を押して抜けても同じ
+        feed(&mut editor, ":<BS>");
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection().len(), 1);
+
+        // ノーマルから入ったならノーマルへ戻る
+        feed(&mut editor, "<Esc>:<Esc>");
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn コマンドが失敗したら選択を保ってビジュアルへ戻る() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "v:fill red<CR>");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(editor.mode(), Mode::Visual, "打ち直せるように戻る");
+        assert_eq!(editor.selection().len(), 1);
+    }
+
+    #[test]
+    fn 空の選択はカーソル直下に落ちない() {
+        // 以前は何も囲まない `<C-v>` で `d` を押すと、カーソル直下が消えた。
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "<C-v>d");
+        assert_eq!(editor.document.object_count(), 1, "消えない");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(editor.mode(), Mode::Visual, "エラーなら何も変えない");
+
+        for keys in ["m", "y", ":fill #ff0000<CR>", ":rotate 10<CR>"] {
+            feed(&mut editor, &format!("<Esc><C-v>{keys}"));
+            assert!(editor.message().is_some_and(|m| m.is_error), "{keys}");
+            assert_eq!(editor.mode(), Mode::Visual, "{keys}");
+            assert_eq!(
+                editor.document.object_at_z(0).unwrap().style,
+                Style::default()
+            );
+        }
+    }
+
+    #[test]
+    fn 対象が無ければどの操作もエラーになる() {
+        // 以前は m はエラー、x と dd は無反応、:fill はペンへ切り替わり、と割れていた。
+        for keys in [
+            "x",
+            "dd",
+            "yy",
+            "dw",
+            "m",
+            "s",
+            "R",
+            ":fill #ff0000<CR>",
+            ":stroke #ff0000<CR>",
+            ":move 8 8<CR>",
+        ] {
+            let mut editor = editor_at(400.0, 400.0);
+            feed(&mut editor, keys);
+            assert!(
+                editor.message().is_some_and(|m| m.is_error),
+                "{keys} がエラーにならない"
+            );
+            assert_eq!(editor.mode(), Mode::Normal, "{keys}");
+        }
+    }
+
+    #[test]
+    fn 変形中は変形モードにいる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "v");
+        feed(&mut editor, "r");
+        assert_eq!(editor.mode(), Mode::Transform);
+        assert!(
+            editor.selection().is_empty(),
+            "掴んだ時点で選択は消費される"
+        );
+        feed(&mut editor, "<Esc>");
+        assert_eq!(editor.mode(), Mode::Normal);
+        feed(&mut editor, "gv");
+        assert_eq!(editor.selection().len(), 1);
+    }
+
+    #[test]
+    fn ヒント中も下のビジュアルは保たれる() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 304.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "vf");
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection().len(), 1);
+        feed(&mut editor, "<Esc>");
+        assert_eq!(editor.mode(), Mode::Visual, "ESC はヒントだけを取り消す");
+        assert_eq!(editor.selection().len(), 1);
     }
 
     // --- 選択の復元 (§4.3 の `gv`) ---
@@ -3483,7 +3815,7 @@ mod tests {
         assert!(editor.selection().is_empty());
         feed(&mut editor, "gv");
         assert_eq!(editor.selection().len(), 2);
-        assert_eq!(editor.mode, Mode::Visual);
+        assert_eq!(editor.mode(), Mode::Visual);
     }
 
     #[test]
@@ -3520,23 +3852,68 @@ mod tests {
         let mut editor = editor_at(96.0, 96.0);
         feed(&mut editor, "gv");
         assert!(editor.message().is_some_and(|m| m.is_error));
-        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(editor.mode(), Mode::Normal);
     }
 
     // --- スタイル指定 (§4.4) ---
 
     #[test]
-    fn 対象がなければ既定のスタイルが変わる() {
+    fn ペンはsetで変え以後に描くものへ効く() {
         let mut editor = editor_at(96.0, 96.0);
-        feed(&mut editor, ":stroke #ff0000 4<CR>");
+        feed(&mut editor, ":set stroke=#ff0000<CR>:set strokewidth=4<CR>");
+        feed(&mut editor, ":set fill=#00ff00<CR>");
         assert_eq!(editor.default_style.stroke, Color::from_rgb8(255, 0, 0));
         assert_eq!(editor.default_style.stroke_width, 4.0);
+        assert_eq!(editor.default_style.fill, Some(Color::from_rgb8(0, 255, 0)));
+        assert!(!editor.is_modified(), "ペンはドキュメントの編集ではない");
 
         // 以後に描くものへ効く
         feed(&mut editor, "il<Space><Esc>");
         let style = editor.document.object_at_z(0).unwrap().style;
         assert_eq!(style.stroke, Color::from_rgb8(255, 0, 0));
         assert_eq!(style.stroke_width, 4.0);
+        assert_eq!(style.fill, Some(Color::from_rgb8(0, 255, 0)));
+
+        feed(&mut editor, ":set fill=none<CR>");
+        assert_eq!(editor.default_style.fill, None);
+    }
+
+    #[test]
+    fn ペンを変えても描いたばかりの図形は変わらない() {
+        // 描いた直後はカーソルが図形の上にある。`:fill` がペンを兼ねていた頃は、
+        // 次の色のつもりで描いたばかりの図形を塗り替えていた (§9)。
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        feed(&mut editor, ":set stroke=#ff0000<CR>");
+        assert_eq!(
+            editor.document.object_at_z(0).unwrap().style,
+            Style::default()
+        );
+    }
+
+    #[test]
+    fn 対象がなければfillとstrokeはエラーになる() {
+        let mut editor = editor_at(96.0, 96.0);
+        for command in [":stroke #ff0000 4<CR>", ":fill #00ff00<CR>"] {
+            feed(&mut editor, command);
+            assert!(editor.message().is_some_and(|m| m.is_error), "{command}");
+        }
+        assert_eq!(editor.default_style, Style::default(), "ペンには落ちない");
+    }
+
+    #[test]
+    fn ペンの不正な値はエラーになる() {
+        let mut editor = editor_at(96.0, 96.0);
+        for bad in [
+            ":set fill=red<CR>",
+            ":set stroke=none<CR>",
+            ":set strokewidth=0<CR>",
+            ":set strokewidth=abc<CR>",
+        ] {
+            feed(&mut editor, bad);
+            assert!(editor.message().is_some_and(|m| m.is_error), "{bad}");
+        }
+        assert_eq!(editor.default_style, Style::default());
     }
 
     #[test]
@@ -3573,7 +3950,6 @@ mod tests {
             Shape::rect(Rect::new(96.0, 96.0, 160.0, 160.0)),
             Shape::rect(Rect::new(296.0, 96.0, 360.0, 160.0)),
         ]);
-        let ids: Vec<ObjectId> = editor.document.objects_in_z_order().map(|o| o.id).collect();
         let thick_filled = Object {
             style: Style {
                 stroke_width: 6.0,
@@ -3584,7 +3960,10 @@ mod tests {
         };
         editor.document.replace_object(&thick_filled);
 
-        editor.selection = ids.clone();
+        // 2つを矩形で囲み、選択を持ったままコマンドラインへ入る。
+        editor.cursor = Point::new(88.0, 88.0);
+        feed(&mut editor, "<C-v>35l10j");
+        assert_eq!(editor.selection().len(), 2);
         feed(&mut editor, ":stroke #ff0000<CR>");
         let styles: Vec<Style> = editor
             .document
@@ -3604,8 +3983,7 @@ mod tests {
         );
 
         // 塗りだけを変えれば、線は各自のまま
-        editor.selection = ids;
-        feed(&mut editor, ":fill #00ff00<CR>");
+        feed(&mut editor, "gv:fill #00ff00<CR>");
         let styles: Vec<Style> = editor
             .document
             .objects_in_z_order()
@@ -3831,11 +4209,11 @@ mod tests {
         feed(&mut editor, "qb");
         feed(&mut editor, "i2l<Space>2j<Space><Esc>");
         feed(&mut editor, "q");
-        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(editor.mode(), Mode::Normal);
 
         editor.cursor = Point::new(300.0, 300.0);
         feed(&mut editor, "@b");
-        assert_eq!(editor.mode, Mode::Normal, "再生後もノーマルに戻る");
+        assert_eq!(editor.mode(), Mode::Normal, "再生後もノーマルに戻る");
         assert_eq!(editor.document.object_count(), 2);
         assert_eq!(anchors(&editor)[1], Point::new(300.0, 300.0));
     }
@@ -3887,7 +4265,7 @@ mod tests {
     fn コロンでコマンドラインに入り文字が溜まる() {
         let mut editor = Editor::default();
         feed(&mut editor, ":w foo.svg");
-        assert_eq!(editor.mode, Mode::Command);
+        assert_eq!(editor.mode(), Mode::Command);
         assert_eq!(editor.command_line(), "w foo.svg");
     }
 
@@ -3895,7 +4273,7 @@ mod tests {
     fn escでコマンドラインを破棄する() {
         let mut editor = Editor::default();
         feed(&mut editor, ":w foo<Esc>");
-        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(editor.mode(), Mode::Normal);
         assert_eq!(editor.command_line(), "");
     }
 
@@ -3903,14 +4281,14 @@ mod tests {
     fn 空でbackspaceを押すとコマンドラインを抜ける() {
         let mut editor = Editor::default();
         feed(&mut editor, ":w<BS><BS>");
-        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(editor.mode(), Mode::Normal);
     }
 
     #[test]
     fn 未知のコマンドはエラーを出す() {
         let mut editor = Editor::default();
         feed(&mut editor, ":nosuch<CR>");
-        assert_eq!(editor.mode, Mode::Normal);
+        assert_eq!(editor.mode(), Mode::Normal);
         assert!(editor.message().is_some_and(|m| m.is_error));
     }
 
@@ -4117,6 +4495,13 @@ mod command_line_tests {
         let mut editor = Editor::default();
         feed(&mut editor, ":set gridw<Tab>");
         assert_eq!(editor.command_line(), "set gridwidth=");
+    }
+
+    #[test]
+    fn ペンの設定名も補完する() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":set strokew<Tab>");
+        assert_eq!(editor.command_line(), "set strokewidth=");
     }
 
     #[test]

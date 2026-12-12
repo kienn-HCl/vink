@@ -11,6 +11,11 @@ pub enum Mode {
     Draw,
     /// 選択の構築。
     Visual,
+    /// 変形動詞 (`m` `s` `r` `S` `R`) を押してから確定するまで (§4.1)。
+    ///
+    /// ツールとしてのモードではなく、動詞が量を待っている途中の状態。vim の
+    /// operator-pending と同じ位置づけで、量の指定と確定だけを受ける専用の表を持つ。
+    Transform,
     /// ファイルI/O・設定・数値指定変形。
     Command,
 }
@@ -22,6 +27,7 @@ impl Mode {
             Self::Normal => "NORMAL",
             Self::Draw => "DRAW",
             Self::Visual => "VISUAL",
+            Self::Transform => "TRANSFORM",
             Self::Command => "COMMAND",
         }
     }
