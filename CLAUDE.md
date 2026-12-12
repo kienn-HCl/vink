@@ -91,7 +91,7 @@
 |---|---|
 | `src/mode.rs` | モード定義 (§4) |
 | `src/input/key.rs` | キーの内部表現と vim風記法 (`gg`, `<C-v>`, `<Esc>`) の相互変換 |
-| `src/input/command.rs` | モーション・オペレータ・確定コマンドの語彙 (§4.1) |
+| `src/input/command.rs` | モーション・オペレータ・単発の動作の語彙 (§4.1) と、それをまとめた公開の操作 `Action` (§5) |
 | `src/input/keymap.rs` | モード別キーマップ表 (§5) |
 | `src/input/parser.rs` | `[count][operator][count][motion]` のステートマシン (§5) |
 | `src/input/from_winit.rs` | winit のキーイベントを内部表現に落とす境界 |
@@ -101,7 +101,13 @@
 | `src/svg.rs` | SVG の書き出しと読み込み (§4.4 の `:w` と `:e`)。どちらも自前 |
 | `src/cmdline.rs` | コマンドラインの入力状態 — 履歴と補完 (§4.4) |
 | `src/view.rs` | ズームとパン。キャンバス座標と画面座標の対応 (§4.1 の `zz` `zi` `zo`) |
-| `src/editor.rs` | エディタ状態とコマンド適用。モードとその状態 (作図中の点列・選択集合・変形の量・コマンドラインの戻り先) は `ModeState` 1つにまとめてある |
+| `src/editor/mod.rs` | エディタ状態と `Editor::run(Action)`。モードとその状態 (作図中の点列・選択集合・変形の量・コマンドラインの戻り先) は `ModeState` 1つにまとめてある。カーソル移動とビューもここ |
+| `src/editor/selection.rs` | 対象の決め方 (§3.2)。カーソル直下・通過ルール・ビジュアルの選択集合と `TargetPolicy` |
+| `src/editor/edit.rs` | オペレータ・ペースト・`.`・マクロ・undo とレジスタ (§4.1) |
+| `src/editor/transform.rs` | 変形 (§4.1 の `m` `s` `r` `S` `R`)。プレビューの重ね描きと確定 |
+| `src/editor/draw.rs` | ドローモード (§4.2) の作図状態と確定 |
+| `src/editor/ex.rs` | `:` コマンドの登録表 `EX_COMMANDS` と `:set` の設定の登録表、その処理 (§4.4) |
+| `src/editor/tests.rs` | エディタのテスト。打鍵を流して振る舞いを確かめる |
 | `src/render/` | vello シーンの組み立て (§6)。`text.rs` は埋め込みフォント描画 |
 | `src/app.rs` | winit イベントループと vello レンダラの結線 |
 | `src/panic_log.rs` | 落ちたときの内容を `vink-panic.log` に残す (§9 の配布) |
@@ -109,27 +115,33 @@
 拡張の勘所:
 
 - **キー割り当てを増やす** → `keymap.rs` の `NORMAL_MODE` 表に `("記法", Bind::…)` を
-  1行足す。ハードコードせず表から構築しているので、将来 TOML 設定ファイル (§8) に
-  移すときも `Key::parse_seq` がそのまま入口になる。
-- **新しいモードを実装する** → `mode.rs` の `Mode` と `editor.rs` の `ModeState` に variant を
+  1行足す。ハードコードせず表から構築しているので、将来の設定ファイル (M10) に
+  移すときも `Key::parse_seq` がそのまま入口になる。引数まで決まった操作 (`:fill #f00` など) は
+  `Bind::Action(Action::Ex(..))` として `Keymap::bind` で足せる。
+- **エディタに操作を足す** → 外から頼める操作はすべて `Action` (`command.rs`) を通る。キー・`:`・
+  `.`・マクロの再生はどれも `Editor::run` に `Action` を渡す。処理は `RunResult`
+  (`Result<Option<String>, Error>`) を返し、エラーは `Err`、知らせは `Ok(Some(..))` にする。
+  ステータスラインへ出すのは `Editor::feed_key` だけで、処理の途中でメッセージを書かない。
+- **新しいモードを実装する** → `mode.rs` の `Mode` と `editor/mod.rs` の `ModeState` に variant を
   足し、そのモードのあいだだけ要る状態は `ModeState` の中に持たせる (Editor に `Option` の
   旗を足して手で同期しない)。`Keymap::build_default` にそのモードの表を追加する。
   未登録のモードは空の表を返すので、実装前でも安全に遷移できる。コマンドラインモードだけは
   文字入力そのものを受けるため表を持たず、`Editor::feed_command_line` が直接処理する。
-- **オブジェクトを対象に取る操作を足す** → `Editor::require(TargetPolicy::…)` で対象を求める。
+- **オブジェクトを対象に取る操作を足す** → `self.resolve(TargetPolicy::…)?` で対象を求める。
   `Implicit` はビジュアルからなら選択集合、ノーマルからならカーソル直下、`UnderCursor` は
-  カーソル直下だけ。対象が無ければエラーを出して `None` が返るので、何も変えずに戻る。
+  カーソル直下だけ。対象が無ければ `Err` が返るので、`?` で何も変えずに戻る。
   成功したら `consume_selection` でビジュアルを終える。
 - **同じキーをモードごとに違う意味にする** → 表を分けるだけでよい。モーションはどのモードでも
   「ただ移動する」だけで副作用を持たせない。ドローモードで形が確定するのは `Space` を
   打った瞬間 (`Editor::place_vertex`)。
 - **描けるものの種類を増やす** → `command.rs` の `DrawKind` に variant を足し、
-  `editor.rs` の `shape_between` に「2点からどんな形を作るか」を書く。作図状態は
+  `editor/draw.rs` の `shape_between` に「2点からどんな形を作るか」を書く。作図状態は
   「確定した点の列 + 各点の種類」なので、候補の表示も取り消しも自動的に効く。
-- **ビューの操作を増やす** → `command.rs` の `ViewAction` に variant を足し、`editor.rs` の
+- **ビューの操作を増やす** → `command.rs` の `ViewAction` に variant を足し、`editor/mod.rs` の
   `apply_view` に腕を足す。座標変換は `view.rs` に閉じていて、描画もエディタも同じ式を引く。
-- **`:` コマンドを増やす** → `Editor::execute` の match に腕を足し、`cmdline.rs` の
-  `COMMANDS` にも名前を書き足す (補完の候補になる)。ファイル名を取るなら `TAKES_PATH` にも。
+- **`:` コマンドを増やす** → `editor/ex.rs` の `EX_COMMANDS` に名前・引数の種類 (`ArgKind`)・
+  処理を1行足す。実行も補完もこの表を引くので、ほかに書き足す所は無い。`:set` の設定は
+  値を取るものが `VALUE_SETTINGS`、真偽のものが `Display::ALL` (`zr` `zg` と同じ処理を通る)。
 - **オブジェクトの指し方を増やす** → `Editor::motion_path` に経路を足せば、`w`/`b` と
   同じように通過ルールが効く。選択もオペレータの目的語も同じ経路から決まる。
 - **ドキュメントを変える操作を足す** → 既存のオブジェクトの中身 (形・スタイル) を変えるだけなら、
