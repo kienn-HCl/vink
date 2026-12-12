@@ -44,6 +44,28 @@ impl Default for Style {
     }
 }
 
+/// スタイルの部分的な変更 (§4.4 の `:fill` `:stroke`)。
+///
+/// 指定した属性だけを変え、残りは対象ごとの元の値を保つ。複数の対象に当てても、
+/// 線の色だけを変えたつもりで線幅や塗りまで揃ってしまうことがない。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StylePatch {
+    pub stroke: Option<Color>,
+    pub stroke_width: Option<f64>,
+    /// 外側の `None` は「変えない」、`Some(None)` は「塗りなしにする」。
+    pub fill: Option<Option<Color>>,
+}
+
+impl StylePatch {
+    pub fn apply(self, style: Style) -> Style {
+        Style {
+            stroke: self.stroke.unwrap_or(style.stroke),
+            stroke_width: self.stroke_width.unwrap_or(style.stroke_width),
+            fill: self.fill.unwrap_or(style.fill),
+        }
+    }
+}
+
 /// 回転を持つ矩形 (§3.1)。
 ///
 /// 軸平行な `rect` を、その中心まわりに `rotation` ラジアン回した形。SVG では
@@ -343,9 +365,10 @@ pub struct Document {
     /// 次に振る ID。
     next_id: u64,
     /// `:w` の保存先。一度も保存していなければ `None`。
+    ///
+    /// 未保存かどうかはドキュメントではなく履歴が知っている (保存した時点のノードと
+    /// 現在位置の比較 / [`crate::history::History::is_modified`])。
     pub file: Option<PathBuf>,
-    /// 最後の保存以降に変更があるか。
-    modified: bool,
 }
 
 impl Default for Document {
@@ -356,7 +379,6 @@ impl Default for Document {
             active_layer: 0,
             next_id: 0,
             file: None,
-            modified: false,
         }
     }
 }
@@ -364,14 +386,6 @@ impl Default for Document {
 impl Document {
     pub fn layers(&self) -> &[Layer] {
         &self.layers
-    }
-
-    pub fn is_modified(&self) -> bool {
-        self.modified
-    }
-
-    pub fn mark_saved(&mut self) {
-        self.modified = false;
     }
 
     /// レイヤーをまるごと差し替える。SVG の読み込みで使う。
@@ -386,7 +400,6 @@ impl Document {
 
     pub fn set_canvas(&mut self, size: Size) {
         self.canvas = size;
-        self.modified = true;
     }
 
     /// レイヤーをまたいだオブジェクトの総数。z順の長さでもある。
@@ -458,7 +471,6 @@ impl Document {
         let objects = &mut self.layers[placement.layer].objects;
         let index = placement.index.min(objects.len());
         objects.insert(index, placement.object.clone());
-        self.modified = true;
     }
 
     /// z順の位置にあるオブジェクトの居場所を、取り出さずに読む。
@@ -476,7 +488,6 @@ impl Document {
     pub fn take_at_z(&mut self, z: ZIndex) -> Option<Placement> {
         let (layer, index) = self.locate(z)?;
         let object = self.layers[layer].objects.remove(index);
-        self.modified = true;
         Some(Placement {
             layer,
             index,
@@ -494,34 +505,13 @@ impl Document {
         self.objects_in_z_order().find(|object| object.id == id)
     }
 
-    /// ID の指すオブジェクトを変形する。並び順は変えない。
-    pub fn transform_object(&mut self, id: ObjectId, affine: Affine) {
-        for layer in &mut self.layers {
-            if let Some(object) = layer.objects.iter_mut().find(|object| object.id == id) {
-                object.apply_affine(affine);
-                self.modified = true;
-                return;
-            }
-        }
-    }
-
-    /// ID の指すオブジェクトのスタイルを差し替える (§4.4 の `:fill` `:stroke`)。
-    pub fn set_style(&mut self, id: ObjectId, style: Style) {
-        for layer in &mut self.layers {
-            if let Some(object) = layer.objects.iter_mut().find(|object| object.id == id) {
-                object.style = style;
-                self.modified = true;
-                return;
-            }
-        }
-    }
-
-    /// ID の指すオブジェクトの形を差し替える。変形プレビューの取り消しに使う。
-    pub fn restore_object(&mut self, source: &Object) {
+    /// 同じ ID のオブジェクトを丸ごと差し替える。並び順は変えない。
+    ///
+    /// 変形とスタイルの変更はこれで行う (履歴の `Replace`)。
+    pub fn replace_object(&mut self, source: &Object) {
         for layer in &mut self.layers {
             if let Some(object) = layer.objects.iter_mut().find(|o| o.id == source.id) {
                 *object = source.clone();
-                self.modified = true;
                 return;
             }
         }
@@ -554,7 +544,6 @@ mod tests {
         let doc = Document::default();
         assert_eq!(doc.layers().len(), 1);
         assert_eq!(doc.object_count(), 0);
-        assert!(!doc.is_modified());
     }
 
     #[test]
@@ -566,12 +555,17 @@ mod tests {
     }
 
     #[test]
-    fn 挿入すると変更済みになり保存でクリアされる() {
+    fn 差し替えは並び順を保つ() {
         let mut doc = Document::default();
-        push(&mut doc, 0.0, 0.0);
-        assert!(doc.is_modified());
-        doc.mark_saved();
-        assert!(!doc.is_modified());
+        let ids: Vec<_> = [0.0, 100.0, 200.0]
+            .iter()
+            .map(|&x| push(&mut doc, x, 0.0))
+            .collect();
+        let mut changed = doc.object_by_id(ids[1]).unwrap().clone();
+        changed.translate(Vec2::new(0.0, 50.0));
+        doc.replace_object(&changed);
+        assert_eq!(doc.object_at_z(1).unwrap().id, ids[1]);
+        assert_eq!(doc.object_at_z(1).unwrap().bounding_box().y0, 50.0);
     }
 
     #[test]

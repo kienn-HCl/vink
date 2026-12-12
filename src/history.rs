@@ -7,9 +7,9 @@
 
 use std::time::SystemTime;
 
-use vello::kurbo::{Affine, Size};
+use vello::kurbo::Size;
 
-use crate::document::{Document, ObjectId, Placement, Style};
+use crate::document::{Document, Object, Placement};
 
 /// 編集の単位 (§3.1)。適用と逆適用ができる。
 #[allow(dead_code, reason = "timestamp を読むのは履歴リプレイ (§8) から")]
@@ -32,15 +32,8 @@ impl Command {
         match &self.kind {
             CommandKind::Insert(placements) => insert_all(document, placements),
             CommandKind::Delete(placements) => remove_all(document, placements),
-            CommandKind::Transform { targets, affine } => {
-                transform_all(document, targets, *affine);
-            }
+            CommandKind::Replace { after, .. } => replace_all(document, after),
             CommandKind::Resize { to, .. } => document.set_canvas(*to),
-            CommandKind::Restyle { before, after } => {
-                for (id, _) in before {
-                    document.set_style(*id, *after);
-                }
-            }
             CommandKind::Group(commands) => {
                 for command in commands {
                     command.apply(document);
@@ -53,15 +46,8 @@ impl Command {
         match &self.kind {
             CommandKind::Insert(placements) => remove_all(document, placements),
             CommandKind::Delete(placements) => insert_all(document, placements),
-            CommandKind::Transform { targets, affine } => {
-                transform_all(document, targets, affine.inverse());
-            }
+            CommandKind::Replace { before, .. } => replace_all(document, before),
             CommandKind::Resize { from, .. } => document.set_canvas(*from),
-            CommandKind::Restyle { before, .. } => {
-                for (id, style) in before {
-                    document.set_style(*id, *style);
-                }
-            }
             CommandKind::Group(commands) => {
                 // 積んだ順の逆から戻す。
                 for command in commands.iter().rev() {
@@ -79,21 +65,18 @@ pub enum CommandKind {
     Insert(Vec<Placement>),
     /// オブジェクトの削除。逆適用すると元の位置へ戻る。
     Delete(Vec<Placement>),
-    /// オブジェクトの変形 (§4.1 の `m` `s` `r`)。逆適用は逆行列。
-    Transform {
-        targets: Vec<ObjectId>,
-        affine: Affine,
+    /// オブジェクトを丸ごと差し替える。変形 (§4.1 の `m` `s` `r`) とスタイルの変更
+    /// (§4.4 の `:fill` `:stroke`) はこれで表す。
+    ///
+    /// 変える前と後のスナップショットを ObjectId で差し替えるだけなので、逆適用は
+    /// 必ず元の姿に戻る。逆行列で戻す形だと、倍率 0 で特異になり、せん断でパスへ
+    /// 降格した矩形も矩形へ戻らない (§9)。並び順は変えない。
+    Replace {
+        before: Vec<Object>,
+        after: Vec<Object>,
     },
     /// キャンバスサイズの変更 (§4.4 の `:resize`)。
     Resize { from: Size, to: Size },
-    /// スタイルの変更 (§4.4 の `:fill` `:stroke`)。
-    ///
-    /// 対象ごとに元のスタイルを持つ。オブジェクトによって元の値が違うため、
-    /// 逆適用には個別の控えが要る。
-    Restyle {
-        before: Vec<(ObjectId, Style)>,
-        after: Style,
-    },
     /// 複数の編集をまとめて1つの undo 単位にしたもの (§3.1)。
     ///
     /// マクロ再生のように、一度の打鍵が内部で何度も編集を起こす場合に使う。
@@ -101,9 +84,9 @@ pub enum CommandKind {
     Group(Vec<Command>),
 }
 
-fn transform_all(document: &mut Document, targets: &[ObjectId], affine: Affine) {
-    for &id in targets {
-        document.transform_object(id, affine);
+fn replace_all(document: &mut Document, objects: &[Object]) {
+    for object in objects {
+        document.replace_object(object);
     }
 }
 
@@ -140,7 +123,28 @@ struct GroupRecording {
     depth: u32,
 }
 
+/// 最後に保存したときの状態が、木のどこにあるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SavePoint {
+    /// このノードを適用し終えた状態で保存した。`None` は何も適用していない状態。
+    At(Option<usize>),
+    /// 保存した状態がどのノードとも一致しない。マクロ再生の途中で保存し、
+    /// そのあと同じ再生の中でさらに編集した場合だけ起きる。
+    Nowhere,
+}
+
+impl Default for SavePoint {
+    /// 開いた (または白紙から始めた) 直後は、保存済みと同じ扱い。
+    fn default() -> Self {
+        Self::At(None)
+    }
+}
+
 /// undoツリー (§3.1)。
+///
+/// 未保存かどうかもここで判定する。保存した時点のノードを覚えておき、現在位置と
+/// 比べる。ドキュメントに「変わったか」の旗を持たせると、変形のプレビューや、
+/// 結果的に何も変えなかった操作でも旗が立ってしまう (§9)。
 #[derive(Debug, Clone, Default)]
 pub struct History {
     nodes: Vec<Node>,
@@ -150,9 +154,35 @@ pub struct History {
     current: Option<usize>,
     /// グループ記録中のみ存在する。
     group: Option<GroupRecording>,
+    /// 最後に保存した状態。
+    saved: SavePoint,
+    /// グループ記録中に保存したとき、その時点でグループに溜まっていた編集の数。
+    /// グループを閉じたときに保存位置を決めるのに使う。
+    saved_in_group: Option<usize>,
 }
 
 impl History {
+    /// 最後の保存から変わっているか。undo で保存した時点へ戻れば `false` に戻る。
+    pub fn is_modified(&self) -> bool {
+        if let Some(group) = &self.group {
+            // 記録中のグループは、まだノードになっていない編集を抱えている。
+            return match self.saved_in_group {
+                Some(count) => count != group.commands.len(),
+                None => !group.commands.is_empty() || self.saved != SavePoint::At(self.current),
+            };
+        }
+        self.saved != SavePoint::At(self.current)
+    }
+
+    /// いまの状態を保存済みとして覚える。
+    pub fn mark_saved(&mut self) {
+        match &self.group {
+            // グループはまだノードになっていないので、閉じるまで位置が決まらない。
+            Some(group) => self.saved_in_group = Some(group.commands.len()),
+            None => self.saved = SavePoint::At(self.current),
+        }
+    }
+
     /// グループの記録を始める。閉じるまでの編集は1つの undo 単位にまとまる (§3.1)。
     ///
     /// 入れ子で呼ばれても、最も外側が閉じたときにだけ履歴へ積む。
@@ -174,11 +204,25 @@ impl History {
         }
         let commands = std::mem::take(&mut group.commands);
         self.group = None;
-        match commands.len() {
+        let count = commands.len();
+        match count {
             0 => {}
             // 1つだけなら包む意味がないので、そのまま積む。
             1 => self.push_node(commands.into_iter().next().expect("1つある")),
             _ => self.push_node(Command::new(CommandKind::Group(commands))),
+        }
+        // グループの途中で保存していたら、保存位置をここで決める。最後まで溜めたあと
+        // だったならできたノードが保存した状態で、途中ならどのノードとも一致しない。
+        if let Some(saved_count) = self.saved_in_group.take() {
+            self.saved = if saved_count == count {
+                SavePoint::At(self.current)
+            } else if saved_count == 0 {
+                // 何も溜まっていないうちの保存は、グループを始める前の状態。
+                // いま積んだノードの親にあたる。
+                SavePoint::At(self.current.and_then(|index| self.nodes[index].parent))
+            } else {
+                SavePoint::Nowhere
+            };
         }
     }
 
@@ -354,6 +398,94 @@ mod tests {
         history.undo(&mut document);
         assert!(history.redo(&mut document));
         assert_eq!(xs(&document), vec![0.0, 200.0]);
+    }
+
+    #[test]
+    fn 差し替えはundoで前のスナップショットへ戻る() {
+        let (mut history, mut document) = (History::default(), Document::default());
+        add(&mut history, &mut document, 0.0);
+        let before = document.object_at_z(0).unwrap().clone();
+        // 矩形を潰したような、逆変換では戻せない形に差し替える。
+        let mut after = before.clone();
+        after.shape = Shape::rect(vello::kurbo::Rect::new(5.0, 5.0, 5.0, 5.0));
+        history.push(
+            Command::new(CommandKind::Replace {
+                before: vec![before.clone()],
+                after: vec![after.clone()],
+            }),
+            &mut document,
+        );
+        assert_eq!(document.object_at_z(0).unwrap().shape, after.shape);
+
+        history.undo(&mut document);
+        assert_eq!(document.object_at_z(0).unwrap().shape, before.shape);
+        history.redo(&mut document);
+        assert_eq!(document.object_at_z(0).unwrap().shape, after.shape);
+    }
+
+    #[test]
+    fn 保存した時点と比べて未保存かを決める() {
+        let (mut history, mut document) = (History::default(), Document::default());
+        assert!(!history.is_modified(), "白紙は保存済みと同じ");
+        add(&mut history, &mut document, 0.0);
+        assert!(history.is_modified());
+        history.mark_saved();
+        assert!(!history.is_modified());
+
+        add(&mut history, &mut document, 100.0);
+        assert!(history.is_modified());
+        // undo で保存した時点へ戻れば未保存ではなくなる (vim と同じ)
+        history.undo(&mut document);
+        assert!(!history.is_modified());
+        // 保存より前へ戻ると、また未保存
+        history.undo(&mut document);
+        assert!(history.is_modified());
+    }
+
+    #[test]
+    fn 別の枝へ移ると保存した時点から外れる() {
+        let (mut history, mut document) = (History::default(), Document::default());
+        add(&mut history, &mut document, 0.0);
+        history.mark_saved();
+        history.undo(&mut document);
+        add(&mut history, &mut document, 100.0);
+        assert!(history.is_modified());
+    }
+
+    #[test]
+    fn グループの途中で保存したときの扱い() {
+        // グループの最後で保存したら、できたノードが保存した状態。
+        let (mut history, mut document) = (History::default(), Document::default());
+        history.begin_group();
+        add(&mut history, &mut document, 0.0);
+        add(&mut history, &mut document, 100.0);
+        history.mark_saved();
+        assert!(!history.is_modified());
+        history.end_group();
+        assert!(!history.is_modified());
+
+        // 始めてすぐ保存したら、グループの前の状態が保存した状態。
+        let (mut history, mut document) = (History::default(), Document::default());
+        add(&mut history, &mut document, 0.0);
+        history.begin_group();
+        history.mark_saved();
+        add(&mut history, &mut document, 100.0);
+        assert!(history.is_modified());
+        history.end_group();
+        assert!(history.is_modified());
+        history.undo(&mut document);
+        assert!(!history.is_modified());
+
+        // 途中で保存してさらに編集したら、どのノードとも一致しない。
+        let (mut history, mut document) = (History::default(), Document::default());
+        history.begin_group();
+        add(&mut history, &mut document, 0.0);
+        history.mark_saved();
+        add(&mut history, &mut document, 100.0);
+        history.end_group();
+        assert!(history.is_modified());
+        history.undo(&mut document);
+        assert!(history.is_modified());
     }
 
     #[test]

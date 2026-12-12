@@ -280,20 +280,16 @@ impl Painter {
     /// どこまでが確定したのか画面から読めない。
     fn draw_objects(&self, scene: &mut Scene, editor: &Editor, view: View) {
         let transform = view.affine();
-        for layer in editor.document.layers() {
-            for object in &layer.objects {
-                // 矩形と楕円はパスへ均さずそのまま渡す。vello が直接扱える。
-                match &object.shape {
-                    Shape::Path(path) => self.stroke_shape(scene, transform, path, &object.style),
-                    Shape::Rect(rect) => self.stroke_shape(
-                        scene,
-                        transform * rect.affine(),
-                        &rect.rect,
-                        &object.style,
-                    ),
-                    Shape::Ellipse(ellipse) => {
-                        self.stroke_shape(scene, transform, ellipse, &object.style);
-                    }
+        // 変形中の対象はプレビューの姿で返ってくる。ドキュメントは確定まで変わらない。
+        for object in editor.visible_objects() {
+            // 矩形と楕円はパスへ均さずそのまま渡す。vello が直接扱える。
+            match &object.shape {
+                Shape::Path(path) => self.stroke_shape(scene, transform, path, &object.style),
+                Shape::Rect(rect) => {
+                    self.stroke_shape(scene, transform * rect.affine(), &rect.rect, &object.style)
+                }
+                Shape::Ellipse(ellipse) => {
+                    self.stroke_shape(scene, transform, ellipse, &object.style);
                 }
             }
         }
