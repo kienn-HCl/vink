@@ -7,22 +7,28 @@
 use std::collections::{HashMap, HashSet};
 
 use super::command::{
-    Display, DrawKind, JumpDirection, MotionKind, Operator, PasteHandle, SimpleAction,
+    Action, Display, DrawKind, JumpDirection, MotionKind, Operator, PasteHandle, SimpleAction,
     TransformVerb, ViewAction,
 };
 use super::key::{Key, KeyParseError};
 use crate::mode::Mode;
 
 /// キー列に割り当てられるもの。カウントはパーサ側が管理するので、ここには持たない。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Bind {
+    /// 文法の語。カウントやオペレータと組み合わさる。
     Motion(MotionKind),
     Operator(Operator),
     Simple(SimpleAction),
+    /// 引数まで決まった操作。`:fill #ff0000` のようなものを1つのキーに割り当てる。
+    /// オペレータの目的語にはならず、カウントも取らない。既定の表には無く、
+    /// 設定ファイル (M10) から足す入口。
+    #[allow(dead_code, reason = "既定の表は使わない。M10 の設定ファイルから足す")]
+    Action(Action),
 }
 
 /// キー列を引いた結果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Lookup {
     /// 割り当てが確定した。
     Bound(Bind),
@@ -45,7 +51,7 @@ impl ModeMap {
     pub fn from_pairs(pairs: &[(&str, Bind)]) -> Result<Self, KeymapError> {
         let mut map = Self::default();
         for (notation, bind) in pairs {
-            map.insert(notation, *bind)?;
+            map.insert(notation, bind.clone())?;
         }
         Ok(map)
     }
@@ -77,7 +83,7 @@ impl ModeMap {
     /// キー列を引く。
     pub fn lookup(&self, keys: &[Key]) -> Lookup {
         if let Some(bind) = self.binds.get(keys) {
-            return Lookup::Bound(*bind);
+            return Lookup::Bound(bind.clone());
         }
         if self.prefixes.contains(keys) {
             return Lookup::Prefix;
@@ -113,6 +119,14 @@ impl Keymap {
     /// モードに対応する表。未実装のモードでは空の表を返す。
     pub fn mode(&self, mode: Mode) -> &ModeMap {
         self.modes.get(&mode).unwrap_or(&self.empty)
+    }
+
+    /// 割り当てを1つ足す。設定ファイル (M10) はここを入口にする。
+    ///
+    /// 既存の割り当てと接頭辞関係になる (曖昧になる) ものは弾く (§5)。
+    #[allow(dead_code, reason = "M10 の設定ファイルから使う")]
+    pub fn bind(&mut self, mode: Mode, notation: &str, bind: Bind) -> Result<(), KeymapError> {
+        self.modes.entry(mode).or_default().insert(notation, bind)
     }
 }
 

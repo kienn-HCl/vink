@@ -124,6 +124,11 @@ impl RotatedRect {
     /// 一般のアフィン変換をかけると矩形は平行四辺形になる。「回転 + 軸ごとの拡大」に
     /// 分解できるあいだだけ矩形のまま保てる。分解できるのは、自分の回転と変換の
     /// 線形部を合成した行列の2つの列が直交しているとき。せん断が入ると直交しなくなる。
+    ///
+    /// 鏡映 (負の倍率) は矩形のまま保てる。矩形は自分の横軸で折り返しても同じ形なので、
+    /// 縦の列の向きだけが逆になった行列も「回転 + 正の幅と高さ」で表せる。回転は横の列の
+    /// 向きから、幅と高さは2つの列の長さから決まるので、縦の列の向きは結果に効かない。
+    /// 代表点 (左上だった角) は別の角へ移るが、形は同じ (§9)。
     pub fn transformed(self, affine: Affine) -> Option<Self> {
         let [a, b, c, d, _, _] = affine.as_coeffs();
         let (sin, cos) = self.rotation.sin_cos();
@@ -135,10 +140,6 @@ impl RotatedRect {
             return None;
         }
         if (col0.dot(col1) / (len0 * len1)).abs() > 1e-9 {
-            return None;
-        }
-        // 鏡映は幅と高さを正のままでは表せない。
-        if col0.cross(col1) <= 0.0 {
             return None;
         }
         let size = Size::new(self.rect.width() * len0, self.rect.height() * len1);
@@ -194,7 +195,17 @@ impl Shape {
                     Shape::Path(path)
                 }
             },
-            Shape::Ellipse(ellipse) => Shape::Ellipse(affine * *ellipse),
+            Shape::Ellipse(ellipse) => {
+                let transformed = affine * *ellipse;
+                // 鏡映を含むと、内部の行列が裏返ったまま残る。形は同じ楕円なので、
+                // 中心・半径・回転から組み直して、読み込んだ楕円と同じ持ち方に揃える。
+                if affine.determinant() < 0.0 {
+                    let (radii, rotation) = transformed.radii_and_rotation();
+                    Shape::Ellipse(Ellipse::new(transformed.center(), radii, rotation))
+                } else {
+                    Shape::Ellipse(transformed)
+                }
+            }
         }
     }
 }
@@ -667,6 +678,27 @@ mod rotated_rect_tests {
         assert!((scaled.rect.width() - 160.0).abs() < 1e-9);
         assert!((scaled.rect.height() - 80.0).abs() < 1e-9);
         assert!((scaled.rotation - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 鏡映しても矩形のまま保つ() {
+        for rotation in [0.0_f64, 0.5, -1.2] {
+            let r = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), rotation);
+            let flip = Affine::translate(r.center().to_vec2())
+                * Affine::scale_non_uniform(-1.0, 1.0)
+                * Affine::translate(-r.center().to_vec2());
+            let flipped = r.transformed(flip).expect("鏡映では降格しない");
+            // 角の集合が、元の角を鏡に映したものと一致する。
+            let mut expected: Vec<Point> = r.corners().iter().map(|&p| flip * p).collect();
+            let mut actual = flipped.corners().to_vec();
+            let key = |p: &Point| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64);
+            expected.sort_by_key(key);
+            actual.sort_by_key(key);
+            for (a, e) in actual.iter().zip(&expected) {
+                assert!((*a - *e).hypot() < 1e-9, "rot={rotation}: {a:?} / {e:?}");
+            }
+            assert!(flipped.rect.width() > 0.0 && flipped.rect.height() > 0.0);
+        }
     }
 
     #[test]

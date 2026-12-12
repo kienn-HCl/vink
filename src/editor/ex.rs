@@ -1,0 +1,562 @@
+//! コマンドラインモード (§4.4) — `:` コマンドの登録表と、その処理。
+//!
+//! `:` コマンドは [`EX_COMMANDS`] の1行が名前・引数の種類・処理をまとめて持つ。
+//! 実行も補完もこの表を引くので、表に無いコマンドは補完にも出ない。`:set` の設定も
+//! 同じく [`VALUE_SETTINGS`] と [`Display::ALL`] から引く。
+
+use std::path::PathBuf;
+
+use vello::kurbo::{Point, Size};
+use vello::peniko::Color;
+
+use super::{Action, CommandReturn, DONE, Editor, Error, ModeState, RunResult, TargetPolicy, info};
+use crate::cmdline::{self, ArgKind, Vocabulary};
+use crate::document::{Document, Object, StylePatch};
+use crate::history::{Command as EditCommand, CommandKind, History};
+use crate::input::key::{Key, KeyCode};
+use crate::input::{Display, TransformAmount, TransformVerb};
+use crate::svg;
+
+/// `:` コマンド1つ。
+pub struct ExCommand {
+    pub name: &'static str,
+    /// 引数の種類。補完が候補を選ぶのに使う。
+    pub arg: ArgKind,
+    /// 処理。引数は名前の後ろの文字列 (前後の空白を除いたもの、無ければ `None`)。
+    run: fn(&mut Editor, Option<&str>) -> RunResult,
+}
+
+/// `:` で実行できるコマンドの登録表 (§4.4)。
+///
+/// コマンドを足すときはここに1行足す。実行と補完の両方がこの表を引く。
+pub const EX_COMMANDS: &[ExCommand] = &[
+    ExCommand {
+        name: "w",
+        arg: ArgKind::Path,
+        run: |editor, arg| editor.write(arg),
+    },
+    ExCommand {
+        name: "wq",
+        arg: ArgKind::Path,
+        run: |editor, arg| editor.write_and_quit(arg),
+    },
+    // `:x` は `:wq` の別名 (§4.4)。
+    ExCommand {
+        name: "x",
+        arg: ArgKind::Path,
+        run: |editor, arg| editor.write_and_quit(arg),
+    },
+    ExCommand {
+        name: "q",
+        arg: ArgKind::None,
+        run: |editor, _| editor.request_quit(false),
+    },
+    ExCommand {
+        name: "q!",
+        arg: ArgKind::None,
+        run: |editor, _| editor.request_quit(true),
+    },
+    ExCommand {
+        name: "e",
+        arg: ArgKind::Path,
+        run: |editor, arg| editor.edit_file(arg, false),
+    },
+    ExCommand {
+        name: "e!",
+        arg: ArgKind::Path,
+        run: |editor, arg| editor.edit_file(arg, true),
+    },
+    ExCommand {
+        name: "enew",
+        arg: ArgKind::None,
+        run: |editor, _| editor.new_document(false),
+    },
+    ExCommand {
+        name: "enew!",
+        arg: ArgKind::None,
+        run: |editor, _| editor.new_document(true),
+    },
+    ExCommand {
+        name: "set",
+        arg: ArgKind::Setting,
+        run: |editor, arg| editor.set_option(arg),
+    },
+    ExCommand {
+        name: "fill",
+        arg: ArgKind::Value,
+        run: |editor, arg| editor.set_fill(arg),
+    },
+    ExCommand {
+        name: "stroke",
+        arg: ArgKind::Value,
+        run: |editor, arg| editor.set_stroke(arg),
+    },
+    ExCommand {
+        name: "resize",
+        arg: ArgKind::Value,
+        run: |editor, arg| editor.resize_canvas(arg),
+    },
+    // 数値指定の変形。基準点は対話版の大文字と同じく対象自身の中心。
+    ExCommand {
+        name: "move",
+        arg: ArgKind::Value,
+        run: |editor, arg| editor.command_transform(TransformVerb::Move, arg),
+    },
+    ExCommand {
+        name: "scale",
+        arg: ArgKind::Value,
+        run: |editor, arg| editor.command_transform(TransformVerb::ScaleAtCenter, arg),
+    },
+    ExCommand {
+        name: "rotate",
+        arg: ArgKind::Value,
+        run: |editor, arg| editor.command_transform(TransformVerb::RotateAtCenter, arg),
+    },
+];
+
+/// `:set` の値を取る設定 (`name=value`)。
+struct ValueSetting {
+    name: &'static str,
+    set: fn(&mut Editor, &str) -> RunResult,
+}
+
+/// 値を取る設定の登録表。真偽の設定は [`Display::ALL`]。
+///
+/// 真偽の設定と名前が衝突しないよう、幅は `gridwidth` `strokewidth` と呼ぶ
+/// (vim の `number` と `numberwidth` と同じ)。
+const VALUE_SETTINGS: &[ValueSetting] = &[
+    ValueSetting {
+        name: "gridwidth",
+        set: |editor, value| {
+            let width = parse_positive(value).ok_or("gridwidth must be a positive number")?;
+            editor.grid = width;
+            // 新しい格子の交点へ吸着し直す。
+            editor.cursor = editor.clamp_to_grid(editor.cursor);
+            DONE
+        },
+    },
+    // ペン。既にあるオブジェクトは変えない。それは `:fill` `:stroke` の役目 (§9)。
+    ValueSetting {
+        name: "fill",
+        set: |editor, value| {
+            editor.default_style.fill = parse_fill(value).ok_or_else(|| bad_color(value))?;
+            DONE
+        },
+    },
+    ValueSetting {
+        name: "stroke",
+        set: |editor, value| {
+            editor.default_style.stroke = parse_color(value).ok_or_else(|| bad_color(value))?;
+            DONE
+        },
+    },
+    ValueSetting {
+        name: "strokewidth",
+        set: |editor, value| {
+            editor.default_style.stroke_width =
+                parse_positive(value).ok_or("strokewidth must be a positive number")?;
+            DONE
+        },
+    },
+];
+
+/// 補完の材料。登録表から作るので、表に無いものは候補に出ない。
+pub fn vocabulary() -> Vocabulary {
+    let mut settings: Vec<String> = Vec::new();
+    for display in Display::ALL {
+        let name = display.name();
+        settings.extend([name.to_owned(), format!("no{name}"), format!("{name}!")]);
+    }
+    settings.extend(VALUE_SETTINGS.iter().map(|s| format!("{}=", s.name)));
+    settings.sort();
+    let mut commands: Vec<(&'static str, ArgKind)> =
+        EX_COMMANDS.iter().map(|c| (c.name, c.arg)).collect();
+    commands.sort_by_key(|(name, _)| *name);
+    Vocabulary { commands, settings }
+}
+
+/// 真偽の設定をどう変えるか (§4.4)。`opt` / `noopt` / `opt!` に対応する。
+#[derive(Debug, Clone, Copy)]
+pub(super) enum BoolOption {
+    On,
+    Off,
+    Toggle,
+}
+
+impl BoolOption {
+    fn apply(self, current: bool) -> bool {
+        match self {
+            Self::On => true,
+            Self::Off => false,
+            Self::Toggle => !current,
+        }
+    }
+}
+
+impl Editor {
+    /// `:` — コマンドラインに入る。ノーマルとビジュアルからだけ入れる。
+    ///
+    /// ビジュアルからなら選択集合を持ったまま入る。実行すると `:fill` などの対象に
+    /// なって消費され、`ESC` で抜ければ選択を保ってビジュアルへ戻る (§4.3)。
+    pub(super) fn open_command_line(&mut self) {
+        let return_to = match std::mem::replace(&mut self.state, ModeState::Normal) {
+            ModeState::Normal => CommandReturn::Normal,
+            ModeState::Visual(visual) => CommandReturn::Visual(visual),
+            other => {
+                self.state = other;
+                return;
+            }
+        };
+        self.state = ModeState::Command { return_to };
+        self.command_line.open();
+    }
+
+    /// 実行せずにコマンドラインを抜け、入る前のモードへ戻る。
+    fn leave_command_line(&mut self) {
+        if let ModeState::Command { return_to } =
+            std::mem::replace(&mut self.state, ModeState::Normal)
+        {
+            self.state = match return_to {
+                CommandReturn::Normal => ModeState::Normal,
+                CommandReturn::Visual(visual) => ModeState::Visual(visual),
+            };
+        }
+    }
+
+    pub(super) fn feed_command_line(&mut self, key: Key) -> RunResult {
+        match (key.code, key.ctrl) {
+            (KeyCode::Esc, _) => {
+                self.command_line.clear();
+                self.leave_command_line();
+            }
+            (KeyCode::Enter, _) => {
+                let line = self.command_line.take();
+                let result = self.run(Action::Ex(line));
+                // まだコマンドラインにいるなら、実行したコマンドはモードを変えなかった。
+                // 成功なら選択を消費してノーマルへ (vim と同じく、`:` の実行でビジュアルは
+                // 終わる)。失敗なら入る前へ戻し、選択を保ったまま打ち直せるようにする。
+                if let ModeState::Command { .. } = self.state {
+                    if result.is_err() {
+                        self.leave_command_line();
+                    } else {
+                        self.consume_selection();
+                    }
+                }
+                return result;
+            }
+            (KeyCode::Backspace, _) => {
+                // 空の状態でさらに消すと、コマンドライン自体を抜ける (vim と同じ)。
+                if !self.command_line.backspace() {
+                    self.leave_command_line();
+                }
+            }
+            // 履歴。打ちかけの文字列を接頭辞として絞り込む (§4.4)。
+            (KeyCode::Up, _) | (KeyCode::Char('p'), true) => self.command_line.browse(true),
+            (KeyCode::Down, _) | (KeyCode::Char('n'), true) => self.command_line.browse(false),
+            // 補完。同じキーを続けて押すと候補を順に送る。
+            (KeyCode::Tab, _) => {
+                self.command_line
+                    .complete(true, &vocabulary(), &cmdline::read_dir);
+            }
+            (KeyCode::BackTab, _) => {
+                self.command_line
+                    .complete(false, &vocabulary(), &cmdline::read_dir);
+            }
+            (KeyCode::Char(c), false) => self.command_line.push(c),
+            _ => {}
+        }
+        DONE
+    }
+
+    /// `:` コマンドを1行実行する ([`Action::Ex`])。名前で [`EX_COMMANDS`] を引く。
+    pub(super) fn execute(&mut self, line: &str) -> RunResult {
+        let line = line.trim();
+        let (name, argument) = match line.split_once(char::is_whitespace) {
+            Some((name, rest)) => (name, Some(rest.trim()).filter(|a| !a.is_empty())),
+            None => (line, None),
+        };
+        if name.is_empty() {
+            return DONE;
+        }
+        let command = EX_COMMANDS
+            .iter()
+            .find(|command| command.name == name)
+            .ok_or_else(|| Error::from(format!("unknown command: {name}")))?;
+        (command.run)(self, argument)
+    }
+
+    /// `:w [file]` — 書き出す。
+    fn write(&mut self, argument: Option<&str>) -> RunResult {
+        let path = match argument {
+            Some(argument) => PathBuf::from(argument),
+            None => self
+                .document
+                .file
+                .clone()
+                .ok_or("no file name: use :w <file.svg>")?,
+        };
+        svg::write_file(&self.document, &path)
+            .map_err(|error| Error::from(format!("write failed: {error}")))?;
+        let written = format!("written: {}", path.display());
+        self.document.file = Some(path);
+        self.history.mark_saved();
+        info(written)
+    }
+
+    /// `:wq [file]` / `:x` — 書き出せたら終了する。
+    fn write_and_quit(&mut self, argument: Option<&str>) -> RunResult {
+        let result = self.write(argument)?;
+        self.quit = true;
+        Ok(result)
+    }
+
+    fn request_quit(&mut self, force: bool) -> RunResult {
+        if !force && self.is_modified() {
+            return Err("unsaved changes: use :wq to save, :q! to discard".into());
+        }
+        self.quit = true;
+        DONE
+    }
+
+    /// `:set` — エディタの設定 (§4.4)。ペン (以後に描くもののスタイル) もここ。
+    ///
+    /// ドキュメントの編集ではないので履歴には積まない (vim の `:set` も undo できない)。
+    fn set_option(&mut self, argument: Option<&str>) -> RunResult {
+        const USAGE: &str = "usage: :set gridwidth=N | fill=#RRGGBB|none | stroke=#RRGGBB \
+                             | strokewidth=N | [no]grid[!] | [no]ruler[!]";
+        let argument = argument.ok_or(USAGE)?;
+        if let Some((name, value)) = argument.split_once('=') {
+            let name = name.trim();
+            let setting = VALUE_SETTINGS
+                .iter()
+                .find(|setting| setting.name == name)
+                .ok_or_else(|| Error::from(format!("unknown option: {name}")))?;
+            return (setting.set)(self, value.trim());
+        }
+        // 真偽の設定。`opt` / `noopt` / `opt!` の3つの形を受ける (vim と同じ)。
+        let (name, action) = match argument.strip_suffix('!') {
+            Some(name) => (name, BoolOption::Toggle),
+            None => match argument.strip_prefix("no") {
+                Some(name) => (name, BoolOption::Off),
+                None => (argument, BoolOption::On),
+            },
+        };
+        let display = Display::ALL
+            .into_iter()
+            .find(|display| display.name() == name)
+            .ok_or_else(|| Error::from(format!("unknown option: {argument}")))?;
+        self.set_display(display, action);
+        DONE
+    }
+
+    /// 表示の切り替え (§6)。`:set grid` 系と `zr` `zg` の両方がここを通る。
+    pub(super) fn set_display(&mut self, display: Display, action: BoolOption) {
+        let flag = match display {
+            Display::Grid => &mut self.show_grid,
+            Display::Ruler => &mut self.relative_ruler,
+        };
+        *flag = action.apply(*flag);
+    }
+
+    /// `:e file.svg` — SVG を読み込む (§4.4)。
+    ///
+    /// 読み込みは元のドキュメントを丸ごと置き換えるので、履歴も畳んで作り直す。
+    /// 未保存の変更があるときは `:e!` でないと通さない (`:q` と同じ扱い)。
+    fn edit_file(&mut self, argument: Option<&str>, force: bool) -> RunResult {
+        let path = PathBuf::from(argument.ok_or("usage: :e <file.svg>")?);
+        if !force && self.is_modified() {
+            return Err("unsaved changes: use :e! to discard".into());
+        }
+        let document =
+            svg::read_file(&path).map_err(|error| Error::from(format!("read failed: {error}")))?;
+        let count = document.object_count();
+        self.reset_document(document);
+        let read = format!("read {}: {count} object(s)", path.display());
+        self.document.file = Some(path);
+        info(read)
+    }
+
+    /// `:enew` — 白紙から始める (§4.4)。
+    fn new_document(&mut self, force: bool) -> RunResult {
+        if !force && self.is_modified() {
+            return Err("unsaved changes: use :enew! to discard".into());
+        }
+        self.reset_document(Document::default());
+        DONE
+    }
+
+    /// ドキュメントを差し替え、それに紐づく状態を初期化する。
+    ///
+    /// 履歴・選択・レジスタは古いドキュメントのオブジェクトを指しているので、
+    /// 持ち越すと存在しない ID を触ることになる。
+    fn reset_document(&mut self, document: Document) {
+        self.document = document;
+        self.history = History::default();
+        self.last_selection.clear();
+        self.register = None;
+        self.last_edit = None;
+        self.state = ModeState::Normal;
+        self.pending = None;
+        self.cursor = self.clamp_to_grid(Point::new(
+            self.document.canvas.width / 2.0,
+            self.document.canvas.height / 2.0,
+        ));
+    }
+
+    /// `:fill #RRGGBB` / `:fill none` — 対象の塗り (§4.4)。
+    fn set_fill(&mut self, argument: Option<&str>) -> RunResult {
+        let argument = argument.ok_or("usage: :fill #RRGGBB | :fill none")?;
+        let fill = parse_fill(argument).ok_or_else(|| bad_color(argument))?;
+        self.restyle(StylePatch {
+            fill: Some(fill),
+            ..StylePatch::default()
+        })
+    }
+
+    /// `:stroke #RRGGBB [width]` — 対象の線 (§4.4)。
+    fn set_stroke(&mut self, argument: Option<&str>) -> RunResult {
+        let argument = argument.ok_or("usage: :stroke #RRGGBB [width]")?;
+        let mut parts = argument.split_whitespace();
+        let color = parts
+            .next()
+            .and_then(parse_color)
+            .ok_or_else(|| bad_color(argument))?;
+        let width = match parts.next() {
+            Some(text) => Some(
+                parse_positive(text).ok_or_else(|| Error::from(format!("bad width: {text}")))?,
+            ),
+            None => None,
+        };
+        self.restyle(StylePatch {
+            stroke: Some(color),
+            stroke_width: width,
+            ..StylePatch::default()
+        })
+    }
+
+    /// スタイルの変更を暗黙の対象 (§3.2) へ適用する。
+    ///
+    /// 対象ごとに、指定した属性だけを変える。対象が無ければエラー。ペンには
+    /// 落ちない — 描いた直後はカーソルが図形の上にあるので、ペンのつもりで
+    /// 描いたばかりの図形を塗り替えてしまう (§9)。ペンは `:set` で変える。
+    fn restyle(&mut self, patch: StylePatch) -> RunResult {
+        let targets = self.resolve(TargetPolicy::Implicit)?;
+        let before: Vec<Object> = targets
+            .iter()
+            .filter_map(|&z| self.document.object_at_z(z).cloned())
+            .collect();
+        let after: Vec<Object> = before
+            .iter()
+            .map(|object| Object {
+                style: patch.apply(object.style),
+                ..object.clone()
+            })
+            .collect();
+        self.consume_selection();
+        // 何も変わらないなら履歴に積まない。積むと未保存扱いになる (§9)。
+        if before.iter().zip(&after).all(|(b, a)| b.style == a.style) {
+            return DONE;
+        }
+        self.history.push(
+            EditCommand::new(CommandKind::Replace { before, after }),
+            &mut self.document,
+        );
+        DONE
+    }
+
+    /// `:resize WxH` — キャンバスサイズ (§4.4)。ドキュメントの編集なので履歴に積む。
+    fn resize_canvas(&mut self, argument: Option<&str>) -> RunResult {
+        let size = argument
+            .and_then(|a| a.split_once(['x', 'X']))
+            .and_then(
+                |(width, height)| match (width.trim().parse(), height.trim().parse()) {
+                    (Ok(width), Ok(height)) => Some(Size::new(width, height)),
+                    _ => None,
+                },
+            )
+            .filter(|s: &Size| s.width > 0.0 && s.height > 0.0)
+            .ok_or("usage: :resize WxH")?;
+        self.history.push(
+            EditCommand::new(CommandKind::Resize {
+                from: self.document.canvas,
+                to: size,
+            }),
+            &mut self.document,
+        );
+        self.cursor = self.clamp_to_grid(self.cursor);
+        DONE
+    }
+
+    /// `:move X Y` `:scale N[%]` `:rotate N` — 数値指定の変形 (§4.4)。
+    ///
+    /// 引数を量に読み替えて [`Action::TransformBy`] として実行する。対話版と違って
+    /// 即座に確定する。引数を先に読むので、読めなければ対象を掴まず、選択も残る。
+    fn command_transform(&mut self, verb: TransformVerb, argument: Option<&str>) -> RunResult {
+        let argument = argument.ok_or("missing amount")?;
+        let bad = || Error::from(format!("bad argument: {argument}"));
+        let mut amount = TransformAmount::default();
+        match verb {
+            TransformVerb::Move => {
+                let (x, y) = parse_pair(argument).ok_or_else(bad)?;
+                amount.delta = vello::kurbo::Vec2::new(x, y);
+            }
+            TransformVerb::Scale | TransformVerb::ScaleAtCenter => {
+                // 0 だけは図形を潰すので受け付けない。負は鏡映として受け付ける (§9)。
+                let percent: f64 = argument
+                    .trim_end_matches('%')
+                    .trim()
+                    .parse()
+                    .map_err(|_| bad())?;
+                if !percent.is_finite() {
+                    return Err(bad());
+                }
+                if percent == 0.0 {
+                    return Err("scale must not be 0".into());
+                }
+                amount.scale = vello::kurbo::Vec2::new(percent / 100.0, percent / 100.0);
+            }
+            TransformVerb::Rotate | TransformVerb::RotateAtCenter => {
+                amount.angle = argument.trim().parse().map_err(|_| bad())?;
+            }
+        }
+        self.run(Action::TransformBy { verb, amount })
+    }
+}
+
+fn bad_color(text: &str) -> Error {
+    Error::from(format!("bad color: {}", text.trim()))
+}
+
+fn parse_positive(text: &str) -> Option<f64> {
+    text.trim().parse::<f64>().ok().filter(|v| *v > 0.0)
+}
+
+/// 塗りの指定を読む。`none` は塗りなし (§4.4)。読めなければ `None`。
+fn parse_fill(text: &str) -> Option<Option<Color>> {
+    match text.trim() {
+        "none" => Some(None),
+        color => parse_color(color).map(Some),
+    }
+}
+
+/// `#RRGGBB` を読む (§4.4)。
+pub(super) fn parse_color(text: &str) -> Option<Color> {
+    let hex = text.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some(Color::from_rgb8(byte(0)?, byte(2)?, byte(4)?))
+}
+
+/// `:move X Y` の引数を読む。空白かカンマで区切る。
+fn parse_pair(text: &str) -> Option<(f64, f64)> {
+    let mut parts = text
+        .split([' ', ',', '\t'])
+        .filter(|part| !part.is_empty())
+        .map(str::parse::<f64>);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(x)), Some(Ok(y)), None) => Some((x, y)),
+        _ => None,
+    }
+}
