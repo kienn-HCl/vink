@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.svg" alt="vink のロゴ。万年筆のペン先を v に見立て、ink と続けたもの" width="360">
+</p>
+
 # vink
 
 vim + ink。
@@ -11,6 +15,16 @@ vim的なモーダル操作で描く、キーボード主体のベクターお�
 右下に出ているのが打ったキー。
 家を描き(`R` で矩形、`P` で屋根のパス)、`<C-v>` で囲んで `y`、`p` で貼ってから `.` でもう一度貼る。
 `u` / `<C-r>` で行き来したあと、1軒を `<C-v>` で選んで `R15l` で回し、`:w` で SVG に書き出している。
+
+上のロゴも vink で描いた。
+
+<details>
+<summary>ロゴを描いている様子</summary>
+
+![vink でロゴを描く様子。ペン先と ink を紺で描き、w / b でペン先と i へ飛んで朱色に塗り替える](docs/logo.gif)
+
+全部を紺で描いてから、`7b` でペン先へ戻り、`3w` `w` で i と点へ飛んで、`:fill` `:stroke` で朱色に塗り替えている。
+</details>
 
 Rust + [vello](https://github.com/linebender/vello) + [winit](https://github.com/rust-windowing/winit) で実装している。
 Linux と Windows の両対応を要件としている。
