@@ -139,6 +139,8 @@
 ## 環境・コマンド
 
 Nix flakeで環境管理(rustupは使わない)。すべて `nix develop` 経由で実行する。
+Nix 本体は、RHEL 系なら EPEL の `nix` `nix-daemon` `nix-system` で入る。flakes は既定で
+オフなので、`/etc/nix/nix.conf` に `experimental-features = nix-command flakes` を書く。
 
 - ビルド: `nix develop -c cargo build`
 - 実行: `nix develop -c cargo run`
@@ -150,7 +152,10 @@ Nix flakeで環境管理(rustupは使わない)。すべて `nix develop` 経由
 
 CI (`.github/workflows/ci.yml`) は nix ではなく rustup を使う。Windows で nix が
 使えないので両OSを同じ土俵に乗せている。手元で `cargo clippy --all-targets -- -D warnings`
-まで通しておけば CI で落ちない。
+まで通しておく。ただし CI は rustup の最新 stable なので、flake.lock の nixpkgs より
+rustc が新しいことがあり、手元に無い新しい clippy リントで落ちることがある
+(`chunks_exact_to_as_chunks` で実際に落ちた)。その場合はリントに従って直す。
+MSRV は 1.88 なので、提案された API がそれより新しくないかだけ確かめる。
 
 ### 実機での動作確認
 
@@ -166,16 +171,36 @@ nix develop -c tools/drive.sh out i 6l @space R 5l3j @space @Escape
 - 第1引数が出力名、以降が送るキー。`@名前` は特殊キー (`@Return` `@Escape` `@space`
   `@Tab` `@BackSpace` `@Up` `@Down`)、`^文字` は Ctrl 修飾 (`^o` で Ctrl-O)。
   それ以外は文字列としてそのまま打たれる。
-- 出力は `$VINK_SHOT_DIR` (既定は `$TMPDIR/vink-shots`) に2枚。ウィンドウ全体と、
+- 出力は `$VINK_SHOT_DIR` (既定は `/tmp/vink-shots`) に2枚。ウィンドウ全体と、
   キャンバスとステータスラインだけを切り出したもの。後者のほうが読みやすい。
+  `$TMPDIR` にしないのは、nix develop が一時ディレクトリに差し替え、抜けると消えるため。
+- `--video` を出力名の前に付けると、打鍵の様子を `<名前>.mp4` に録る (wf-recorder)。
+  中身を確かめるなら `ffmpeg -i x.mp4 -vf "fps=1,scale=320:-1,tile=4x2" -frames:v 1 sheet.png`
+  で1枚に並べると読みやすい。
 - 撮る直前にフォーカスが vink にあるか確かめて、違えば失敗する。これが無いと
   隣のウィンドウを撮って「動いていない」と誤診する。実際にやらかした。
-- **Wayland で niri が動いていることが前提**。ウィンドウの選択と画面の取得に
-  `niri msg` を使う。他のコンポジタならそこだけ読み替える。`wtype` と `wl-clipboard`
-  と pillow は devShell に入れてある。
+- 相手にするコンポジタは2つ。`tools/headless.sh` のヘッドレス sway が動いていればそちら、
+  なければデスクトップの niri (`niri msg`)。他のコンポジタなら `drive.sh` 冒頭の関数群を足す。
+- キーは1回の `wtype` にまとめて送る。`wtype` を起動するたびに sway では最初の1打鍵が落ちる。
 
 書き出した SVG を確かめるほうが確実な場面も多い。`:w /tmp/x.svg` して中身を読む。
 `:enew!` して `:e` で開き直し、`:w` した結果と差分を取れば往復も確かめられる。
+
+#### 画面の無いマシンで (ヘッドレス)
+
+```sh
+nix develop -c cargo build
+nix develop -c tools/headless.sh start     # ヘッドレス sway + vink (lavapipe)
+nix develop -c tools/drive.sh --video out i 6l @space @Escape
+nix develop -c tools/headless.sh stop      # restart で状態をまっさらにして起動し直す
+```
+
+- GPU は lavapipe (mesa の CPU 版 Vulkan) で代える。flake が `VINK_LAVAPIPE_ICD` に ICD を入れ、
+  `headless.sh` が起こす vink にだけ `VK_DRIVER_FILES` として渡す。GPU のあるマシンでは
+  シェル全体に効かせない。
+- mesa は必ず flake.lock の nixpkgs のものを使う。`nix build nixpkgs#mesa` のように別の版を
+  持ってくると glibc が食い違い、ICD の読み込みに失敗してサーフェス生成で落ちる。
+- vink は起動したまま状態を持ち越すので、前回の作図が残る。比べたいときは `restart`。
 
 ### ホストの rustup と混ざらないようにしている
 
@@ -192,6 +217,11 @@ devShell は `CARGO_HOME` を `$XDG_CACHE_HOME/vink/cargo` に振り替える
   供給できないため。外すと `FailedToCreateSurfaceForAnyBackend` で surface生成に失敗する。
 - **このパスはディストリ依存**。既定は Fedora/RHEL 系の `/usr/lib64`。
   Debian/Ubuntu 系なら `/usr/lib/x86_64-linux-gnu` に読み替える。NixOS では不要。
+- ホストに Vulkan ICD の登録 (`/usr/share/vulkan/icd.d` か `/etc/vulkan/icd.d`) が
+  無ければホストのパスは足さない。`/usr/lib64` にはホストの `libc.so.6` もあるので、
+  ホストの glibc が nixpkgs より古いとシェル内のコマンドがすべて
+  `GLIBC_2.xx not found` で落ちる (GPU の無いヘッドレスの VM で実際に起きた)。
+  ICD があってなおかつ glibc が古いホストでは、この問題がまだ残る。そのときは nixGL を検討する。
 - 副作用として cargo が `libcurl.so.4: no version information available` と警告するが
   無害(ネットワーク動作確認済み)。
 - 起動時の `Xlib: extension "GLX" missing` 警告も無害(Wayland/Vulkanで動作する)。
