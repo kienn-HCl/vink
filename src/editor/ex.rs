@@ -9,9 +9,7 @@ use std::path::PathBuf;
 use vello::kurbo::{Point, Size};
 use vello::peniko::Color;
 
-use super::{
-    Action, CommandReturn, DONE, Editor, Error, MIN_SCALE, ModeState, RunResult, TargetPolicy, info,
-};
+use super::{Action, CommandReturn, DONE, Editor, Error, ModeState, RunResult, TargetPolicy, info};
 use crate::cmdline::{self, ArgKind, Vocabulary};
 use crate::document::{Document, Object, StylePatch};
 use crate::history::{Command as EditCommand, CommandKind, History};
@@ -503,14 +501,17 @@ impl Editor {
                 amount.delta = vello::kurbo::Vec2::new(x, y);
             }
             TransformVerb::Scale | TransformVerb::ScaleAtCenter => {
-                // 対話版と同じ下限 (1%) を守る。0 に近い倍率は図形を潰す (§9)。
+                // 0 だけは図形を潰すので受け付けない。負は鏡映として受け付ける (§9)。
                 let percent: f64 = argument
                     .trim_end_matches('%')
                     .trim()
                     .parse()
                     .map_err(|_| bad())?;
-                if percent / 100.0 < MIN_SCALE {
+                if !percent.is_finite() {
                     return Err(bad());
+                }
+                if percent == 0.0 {
+                    return Err("scale must not be 0".into());
                 }
                 amount.scale = vello::kurbo::Vec2::new(percent / 100.0, percent / 100.0);
             }

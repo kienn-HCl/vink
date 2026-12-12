@@ -1209,17 +1209,168 @@ mod basics {
     }
 
     #[test]
-    fn 倍率は0を跨がない() {
+    fn 倍率は0を飛ばして負へ進む() {
+        // ちょうど 0 には止まらず、+1% の次は -1%。0 で図形が潰れないようにする (§9)。
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(96.0, 96.0);
 
-        feed(&mut editor, "S100h");
+        feed(&mut editor, "S99h");
         assert_eq!(editor.transform_label().as_deref(), Some("SCALE 1%, 100%"));
+        feed(&mut editor, "h");
+        assert_eq!(editor.transform_label().as_deref(), Some("SCALE -1%, 100%"));
+        feed(&mut editor, "l");
+        assert_eq!(editor.transform_label().as_deref(), Some("SCALE 1%, 100%"));
+        // 一度に跨いでも 0 のぶん1押し余分に進む: 1 - 300 = -299 → -300、100 - 300 → -201
         feed(&mut editor, "300-");
-        assert_eq!(editor.transform_label().as_deref(), Some("SCALE 1%, 1%"));
+        assert_eq!(
+            editor.transform_label().as_deref(),
+            Some("SCALE -300%, -201%")
+        );
         feed(&mut editor, "<Esc>");
-        assert!(all_finite(editor.document.object_at_z(0).unwrap()));
+        let object = editor.document.object_at_z(0).unwrap();
+        assert!(all_finite(object));
+        assert!(object.bounding_box().width() > 0.0, "潰れていない");
+    }
+
+    /// 角の集合が一致するか (並び順は問わない)。
+    fn same_corners(a: RotatedRect, b: RotatedRect) -> bool {
+        let key = |p: &Point| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64);
+        let (mut a, mut b) = (a.corners().to_vec(), b.corners().to_vec());
+        a.sort_by_key(key);
+        b.sort_by_key(key);
+        a.iter().zip(&b).all(|(p, q)| (*p - *q).hypot() < 1e-6)
+    }
+
+    #[test]
+    fn 負の倍率で反転しても矩形のままでundoで元通り() {
+        let rect = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), 0.5);
+        let mut editor = editor_with_shapes(vec![Shape::Rect(rect)]);
+        editor.cursor = editor.document.object_at_z(0).unwrap().anchor();
+
+        // 100% から 199 押しで -100% (0 を1つ飛ばす)。中心を軸に左右反転。
+        feed(&mut editor, "S199h");
+        assert_eq!(
+            editor.transform_label().as_deref(),
+            Some("SCALE -100%, 100%")
+        );
+        feed(&mut editor, "<Esc>");
+        let Shape::Rect(flipped) = editor.document.object_at_z(0).unwrap().shape else {
+            panic!("反転で矩形がパスへ降格した");
+        };
+        let center = rect.center().to_vec2();
+        let mirror = Affine::translate(center)
+            * Affine::scale_non_uniform(-1.0, 1.0)
+            * Affine::translate(-center);
+        let mut expected = rect;
+        expected.rotation = -rect.rotation;
+        // 鏡に映した矩形は、回転の向きを反転させた矩形と同じ形になる。
+        assert!(same_corners(flipped, expected));
+        assert!(same_corners(
+            flipped,
+            RotatedRect::new(rect.rect, rect.rotation)
+                .transformed(mirror)
+                .unwrap()
+        ));
+
+        feed(&mut editor, "u");
+        assert_eq!(
+            editor.document.object_at_z(0).unwrap().shape,
+            Shape::Rect(rect)
+        );
+    }
+
+    #[test]
+    fn 負の倍率で反転しても楕円のまま() {
+        let ellipse = Ellipse::new(Point::new(200.0, 200.0), Vec2::new(48.0, 24.0), 0.5);
+        let mut editor = editor_with_shapes(vec![Shape::Ellipse(ellipse)]);
+        editor.cursor = editor.document.object_at_z(0).unwrap().anchor();
+
+        feed(&mut editor, "S199h<Esc>");
+        let Shape::Ellipse(flipped) = editor.document.object_at_z(0).unwrap().shape else {
+            panic!("反転で楕円でなくなった");
+        };
+        let (radii, rotation) = flipped.radii_and_rotation();
+        assert!((radii - Vec2::new(48.0, 24.0)).hypot() < 1e-9);
+        // 回転の向きが反転する (半回転ぶんの違いは同じ楕円)。
+        let diff = (rotation + 0.5).rem_euclid(std::f64::consts::PI);
+        assert!(
+            diff < 1e-9 || std::f64::consts::PI - diff < 1e-9,
+            "{rotation}"
+        );
+        assert!((flipped.center() - ellipse.center()).hypot() < 1e-9);
+
+        feed(&mut editor, "u");
+        assert_eq!(
+            editor.document.object_at_z(0).unwrap().shape,
+            Shape::Ellipse(ellipse)
+        );
+    }
+
+    #[test]
+    fn 反転した図形はsvgの往復でも図形のまま() {
+        let rect = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), 0.5);
+        let ellipse = Ellipse::new(Point::new(400.0, 300.0), Vec2::new(48.0, 24.0), 0.3);
+        let mut editor = editor_with_shapes(vec![Shape::Rect(rect), Shape::Ellipse(ellipse)]);
+        editor.cursor = Point::new(40.0, 40.0);
+        feed(&mut editor, "<C-v>G$:scale -100%<CR>"); // 両軸を反転
+        feed(&mut editor, "gv:set gridwidth=8<CR>");
+        editor.cursor = editor.document.object_at_z(0).unwrap().anchor();
+        feed(&mut editor, "S199k<Esc>"); // 矩形を上下にも反転
+
+        let path = std::env::temp_dir().join(format!("vink-mirror-{}.svg", std::process::id()));
+        feed(&mut editor, &format!(":w {}<CR>", path.display()));
+        let svg = std::fs::read_to_string(&path).unwrap();
+        assert!(svg.contains("<rect"), "{svg}");
+        assert!(svg.contains("<ellipse"), "{svg}");
+        assert!(!svg.contains("<path"), "{svg}");
+
+        let reread = crate::svg::read_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let before: Vec<Shape> = editor
+            .document
+            .objects_in_z_order()
+            .map(|o| o.shape.clone())
+            .collect();
+        let after: Vec<Shape> = reread
+            .objects_in_z_order()
+            .map(|o| o.shape.clone())
+            .collect();
+        match (&before[0], &after[0]) {
+            (Shape::Rect(a), Shape::Rect(b)) => assert!(same_corners(*a, *b)),
+            other => panic!("矩形のまま往復しない: {other:?}"),
+        }
+        match (&before[1], &after[1]) {
+            (Shape::Ellipse(a), Shape::Ellipse(b)) => {
+                let ((ra, _), (rb, _)) = (a.radii_and_rotation(), b.radii_and_rotation());
+                assert!((ra - rb).hypot() < 1e-6);
+                assert!((a.center() - b.center()).hypot() < 1e-6);
+            }
+            other => panic!("楕円のまま往復しない: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scaleに0は渡せず負は受け付ける() {
+        let rect = Rect::new(96.0, 96.0, 160.0, 128.0);
+        let mut editor = editor_with_shapes(vec![Shape::rect(rect)]);
+        editor.cursor = Point::new(96.0, 96.0);
+        for zero in [":scale 0<CR>", ":scale 0%<CR>"] {
+            feed(&mut editor, zero);
+            assert!(editor.message().is_some_and(|m| m.is_error), "{zero}");
+        }
+        assert!(!editor.is_modified());
+
+        feed(&mut editor, ":scale -50%<CR>");
+        assert!(editor.message().is_none_or(|m| !m.is_error));
+        let Shape::Rect(scaled) = editor.document.object_at_z(0).unwrap().shape else {
+            panic!("矩形のまま残らない");
+        };
+        assert!((scaled.rect.width() - 32.0).abs() < 1e-9);
+        assert!(
+            (scaled.center() - rect.center()).hypot() < 1e-9,
+            "中心を軸に縮む"
+        );
     }
 
     #[test]

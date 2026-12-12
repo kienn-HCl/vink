@@ -5,11 +5,23 @@
 
 use super::*;
 
-/// 変形の倍率の下限 (§4.1)。1押しぶんの 1%。
+/// 倍率の1押しぶん (§4.1)。1%。
+const SCALE_STEP: f64 = 0.01;
+
+/// 倍率を `delta` だけ動かす。ちょうど 0 には止めず、+1% と -1% のあいだを1押しで飛ぶ。
 ///
-/// 0 を跨がせない。倍率 0 では図形が点や線に潰れ、矩形はパスへ降格し、
-/// そこから先の拡大でも元の形に戻らない (§9)。
-pub(super) const MIN_SCALE: f64 = 0.01;
+/// 倍率 0 では幅か高さが潰れ、矩形はパスへ降格し、そこから拡大し直しても元の形に
+/// 戻らない。負の倍率 (鏡映) は受け付ける (§9)。
+fn step_scale(current: f64, delta: f64) -> f64 {
+    let next = current + delta;
+    // 1% 刻みの足し引きで出る誤差を見込んで、0 の近くに着いたものも 0 とみなす。
+    if next.abs() < SCALE_STEP / 2.0 || next.signum() != current.signum() {
+        // 0 に着いた、または跨いだ。0 のぶん1押し余分に進める。
+        next + SCALE_STEP * delta.signum()
+    } else {
+        next
+    }
+}
 
 /// 変形の実行中だけ存在する状態 (§4.1 の `m` `s` `r` `S` `R`)。
 ///
@@ -160,8 +172,12 @@ impl Editor {
             TransformVerb::Move => amount.delta += Vec2::new(dx, dy) * count * grid,
             TransformVerb::Scale | TransformVerb::ScaleAtCenter => {
                 // hjkl は軸別。1押し 1%。
-                amount.scale.x = (amount.scale.x + dx * count / 100.0).max(MIN_SCALE);
-                amount.scale.y = (amount.scale.y + dy * count / 100.0).max(MIN_SCALE);
+                if dx != 0.0 {
+                    amount.scale.x = step_scale(amount.scale.x, dx * count * SCALE_STEP);
+                }
+                if dy != 0.0 {
+                    amount.scale.y = step_scale(amount.scale.y, dy * count * SCALE_STEP);
+                }
             }
             // h/l で±。1押し 1度。上下は回転に使わない。
             TransformVerb::Rotate | TransformVerb::RotateAtCenter => amount.angle += dx * count,
@@ -180,10 +196,10 @@ impl Editor {
         ) {
             return;
         }
-        let step = sign * f64::from(count.max(1)) / 100.0;
+        let step = sign * f64::from(count.max(1)) * SCALE_STEP;
         let scale = &mut pending.amount.scale;
-        scale.x = (scale.x + step).max(MIN_SCALE);
-        scale.y = (scale.y + step).max(MIN_SCALE);
+        scale.x = step_scale(scale.x, step);
+        scale.y = step_scale(scale.y, step);
         self.refresh_transform_preview();
     }
 

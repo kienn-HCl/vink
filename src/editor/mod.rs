@@ -28,7 +28,7 @@ mod transform;
 use draw::DrawState;
 use edit::{Macros, Register};
 use selection::{TargetPolicy, VisualKind, VisualState};
-use transform::{MIN_SCALE, PendingTransform};
+use transform::PendingTransform;
 
 use ex::BoolOption;
 #[cfg(test)]
