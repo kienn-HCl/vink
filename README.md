@@ -21,8 +21,8 @@ vim的なモーダル操作で描く、キーボード主体のベクターお�
 家を描き(`R` で矩形、`P` で屋根のパス)、`<C-v>` で囲んで `y`、`p` で貼ってから `.` でもう一度貼る。
 `u` / `<C-r>` で行き来したあと、1軒を `<C-v>` で選んで `R15l` で回し、`:w` で SVG に書き出している。
 
-Rust + [vello](https://github.com/linebender/vello) + [winit](https://github.com/rust-windowing/winit) で実装している。
-Linux と Windows の両対応を要件としている。
+Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://github.com/rust-windowing/softbuffer) + [winit](https://github.com/rust-windowing/winit) で実装している。
+描画は CPU で行うので GPU は要らない。Linux と Windows の両対応を要件としている。
 
 ## 現在の状態
 
@@ -176,11 +176,7 @@ nix develop -c cargo test    # テスト (GPU不要)
 nix develop -c cargo build   # ビルド
 ```
 
-Nix を使わない場合は、rustup があれば `rust-toolchain.toml` に書いた版の Rust が自動で入る。winit / wgpu が要求するシステムライブラリは各自で揃える。
-
-> 非NixOSホストでは、GPUドライバ(Vulkan ICD の実体)を nixpkgs 側で供給できない。
-> そのため devShell は、ホストに Vulkan ドライバが登録されていれば、ホストのライブラリパスを `LD_LIBRARY_PATH` に足す。
-> 既定値は Fedora/RHEL 系の `/usr/lib64` で、他のディストリでは `flake.nix` の該当箇所を読み替える。
+Nix を使わない場合は、rustup があれば `rust-toolchain.toml` に書いた版の Rust が自動で入る。Linux では winit / softbuffer が実行時に読む Wayland か X11 のライブラリ (libwayland-client、libxkbcommon、libX11、libxcb など) が要る。
 
 ## ドキュメント
 

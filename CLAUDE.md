@@ -6,6 +6,25 @@
 - 仕様にない判断をしたら vink-spec.md の §9(設計の記録)に追記する。「何を決めたか」と
   「なぜか」だけを簡潔に。経緯は git にあるので書かない。
 
+## 描画バックエンドの移行: vello_cpu + softbuffer(2026-12-12)
+
+M1 で採った vello (wgpu のコンピュート版) を、**vello_cpu で Pixmap に描き、softbuffer で
+winit のウィンドウへ転送する**形に置き換えた。理由と測定は仕様書 §9 の「描画バックエンド」。
+下の M1 の記録は、winit と linebender 系 (kurbo / skrifa) を選んだ理由としては今も有効。
+
+- 上流は 2026-09 にコンピュート版 `vello` を research/ (experimental) へ移し、
+  vello_cpu を最も成熟したものとしている。
+- vink の痛みはすべて wgpu のサーフェス管理から来ていた (GPU が無いと起動できない、
+  Windows の `Suboptimal` で落ちた、サーフェス Lost で panic、lavapipe で 1コマ 100ms 超)。
+  CPU 描画にするとこの層がまるごと無くなる。
+- 移行で触ったのは `src/app.rs` と `src/render/` だけ。描画先は `render/frame.rs` の
+  `Frame` が包んでいて、`Painter` はそこへ `fill` / `stroke` / `glyphs` を積む。
+- 依存クレートは debug でも最適化している (`Cargo.toml` の `[profile.dev.package."*"]`)。
+  外すと vello_cpu が 1コマ 0.5 秒かかり、`cargo run` で触れなくなる。
+- エディタ側 (`editor.rs` など) はまだ `vello::kurbo` / `vello::peniko` で引いている。
+  `Cargo.toml` で `vello_common` を `vello` の名前で見せて受けている。`use` を
+  `kurbo` / `peniko` に直したら、その行を消す。
+
 ## 技術スタック決定: vello + winit(2026-08-02)
 
 §2の判断課題「vello+winit か egui か」は、両方で「ウィンドウを開いて線を1本描く」
@@ -35,12 +54,11 @@
 
 既知のコスト・リスク:
 
-- velloはAPIの破壊的変更が続いている(`render_to_surface` は廃止済み →
-  `render_to_texture` + `TextureBlitter` で手動blit)。バージョンは固定し、
-  更新時は公式 examples/simple を参照する。
+- velloはAPIの破壊的変更が続いている。バージョンは固定する。(この項目は
+  vello_cpu への移行後も同じ。vello_cpu 0.5 も API はまだ動いている)
 - テキスト描画はvello単体ではできない。**M1で決定: skrifa で字形IDと送り幅を引き、
-  `Scene::draw_glyphs` に渡す。フォント (DejaVu Sans Mono) は `assets/` に置いて
-  バイナリに埋め込む。** parley は入れていない — ステータスラインは等幅ASCIIしか
+  描画器のグリフ描画に渡す (今は vello_cpu の `glyph_run`)。フォント (DejaVu Sans Mono) は
+  `assets/` に置いてバイナリに埋め込む。** parley は入れていない — ステータスラインは等幅ASCIIしか
   出さず、整形は送り幅の積算で足りるため。日本語表示や本文組版が必要になったら
   parley を検討する。
 - 開発速度が出なければeguiへ切り替えてよい(仕様§2の退路は維持)。
@@ -108,8 +126,8 @@
 | `src/editor/draw.rs` | ドローモード (§4.2) の作図状態と確定 |
 | `src/editor/ex.rs` | `:` コマンドの登録表 `EX_COMMANDS` と `:set` の設定の登録表、その処理 (§4.4) |
 | `src/editor/tests.rs` | エディタのテスト。打鍵を流して振る舞いを確かめる |
-| `src/render/` | vello シーンの組み立て (§6)。`text.rs` は埋め込みフォント描画 |
-| `src/app.rs` | winit イベントループと vello レンダラの結線 |
+| `src/render/` | 画面の描画 (§6)。`frame.rs` が vello_cpu の描画先、`text.rs` は埋め込みフォント描画、`snapshot.rs` は描画のスナップショットテスト |
+| `src/app.rs` | winit イベントループと、描いたピクセルを softbuffer でウィンドウへ出す結線 |
 | `src/panic_log.rs` | 落ちたときの内容を `vink-panic.log` に残す (§9 の配布) |
 
 拡張の勘所:
@@ -155,7 +173,7 @@
 - **文法の語を増やす** → `command.rs` に variant を足す。オペレータとモーションは
   型で分かれており、パーサ側の変更は不要。
 
-依存を足す前に: vello / winit / skrifa の実際のAPIは
+依存を足す前に: vello_cpu / softbuffer / winit / skrifa の実際のAPIは
 `~/.cache/vink/cargo/registry/src/` 下のソースで確認するのが速い。
 このリポジトリで使っているバージョンは crates.io のドキュメントより新しいことがある。
 
@@ -170,8 +188,15 @@ Nix 本体は、RHEL 系なら EPEL の `nix` `nix-daemon` `nix-system` で入�
 - テスト: `nix develop -c cargo test`
 - lint / fmt: `nix develop -c cargo clippy --all-targets` / `nix develop -c cargo fmt`
 
-テストはGPU不要(パーサ・キーマップ・カーソル移動・フォント読み込み・シーン組み立て)
-なので、CIやヘッドレス環境でもそのまま走る。
+テストはGPU不要(パーサ・キーマップ・カーソル移動・フォント読み込み・描画)
+なので、CIやヘッドレス環境でもそのまま走る。描画は CPU なので、エディタにキーを流して
+描いた絵を `tests/snapshots/` の期待画像と比べるテスト (`src/render/snapshot.rs`) もある。
+見た目を意図して変えたら `VINK_UPDATE_SNAPSHOTS=1 nix develop -c cargo test snapshot` で
+期待画像を描き直し、差分の画像を目で確かめてからコミットする。食い違ったときの実際の絵は
+`target/snapshots/` に出る。
+
+1コマの描画時間は `nix develop -c cargo test --release -- --ignored --nocapture 描画時間` で測れる
+(オブジェクト 1000 個、拡大、細かいグリッド)。
 
 CI (`.github/workflows/ci.yml`) は nix ではなく rustup を使う。Windows で nix が
 使えないので両OSを同じ土俵に乗せている。手元で `cargo clippy --all-targets -- -D warnings`
@@ -208,8 +233,8 @@ nix develop -c tools/drive.sh out i 6l @space R 5l3j @space @Escape
   で1枚に並べると読みやすい。
 - キーは引数1つずつ送り、vink が描き終えて画面が落ち着くのを待ってから次へ進む
   (ヘッドレスの sway では画面を撮り比べて判定する)。字幕は各引数を打ち始めた実際の時刻に出す。
-  時間を決め打ちで流し込むと、lavapipe の描画 (1コマ 100ms 以上) が追いつかず、
-  字幕が画面より何秒も先に進んだ。
+  時間を決め打ちで流し込むと、描画の遅い環境 (GPU 版を lavapipe で動かしていた頃は
+  1コマ 100ms 以上) では描画が追いつかず、字幕が画面より何秒も先に進んだ。
 - 間合いは環境変数で変える。`VINK_KEY_DELAY` (描き終えてから次の引数までの間、既定 300ms)、
   `VINK_CHAR_DELAY` (文字列の1文字ごとの間、既定 60ms)、`VINK_VIDEO_TAIL`
   (最後の状態を見せる秒数、既定 1)。
@@ -229,16 +254,13 @@ nix develop -c tools/drive.sh out i 6l @space R 5l3j @space @Escape
 
 ```sh
 nix develop -c cargo build
-nix develop -c tools/headless.sh start     # ヘッドレス sway + vink (lavapipe)
+nix develop -c tools/headless.sh start     # ヘッドレス sway + vink
 nix develop -c tools/drive.sh --video out i 6l @space @Escape
 nix develop -c tools/headless.sh stop      # restart で状態をまっさらにして起動し直す
 ```
 
-- GPU は lavapipe (mesa の CPU 版 Vulkan) で代える。flake が `VINK_LAVAPIPE_ICD` に ICD を入れ、
-  `headless.sh` が起こす vink にだけ `VK_DRIVER_FILES` として渡す。GPU のあるマシンでは
-  シェル全体に効かせない。
-- mesa は必ず flake.lock の nixpkgs のものを使う。`nix build nixpkgs#mesa` のように別の版を
-  持ってくると glibc が食い違い、ICD の読み込みに失敗してサーフェス生成で落ちる。
+- vink は CPU で描いて共有メモリ (wl_shm) で渡すので、GPU もドライバも要らない。
+  sway は `WLR_RENDERER=pixman` で動かしている。
 - vink は起動したまま状態を持ち越すので、前回の作図が残る。比べたいときは `restart`。
 
 ### ホストの rustup と混ざらないようにしている
@@ -249,18 +271,9 @@ devShell は `CARGO_HOME` を `$XDG_CACHE_HOME/vink/cargo` に振り替える
 `cargo clippy` が devShell ではなく rustup 側の古いツールチェーンで走ってしまう
 (実際に rustc 1.87 が使われ、vello の MSRV 1.88 に引っかかって止まった)。
 
-### 非NixOSホストでのGPU注意
+### 非NixOSホストで
 
-- devShell は `LD_LIBRARY_PATH` に nix のランタイムライブラリ + ホストのライブラリパス
-  を設定する(flake.nix の shellHook)。GPUドライバ(Vulkan ICDの実体)は nixpkgs 側で
-  供給できないため。外すと `FailedToCreateSurfaceForAnyBackend` で surface生成に失敗する。
-- **このパスはディストリ依存**。既定は Fedora/RHEL 系の `/usr/lib64`。
-  Debian/Ubuntu 系なら `/usr/lib/x86_64-linux-gnu` に読み替える。NixOS では不要。
-- ホストに Vulkan ICD の登録 (`/usr/share/vulkan/icd.d` か `/etc/vulkan/icd.d`) が
-  無ければホストのパスは足さない。`/usr/lib64` にはホストの `libc.so.6` もあるので、
-  ホストの glibc が nixpkgs より古いとシェル内のコマンドがすべて
-  `GLIBC_2.xx not found` で落ちる (GPU の無いヘッドレスの VM で実際に起きた)。
-  ICD があってなおかつ glibc が古いホストでは、この問題がまだ残る。そのときは nixGL を検討する。
-- 副作用として cargo が `libcurl.so.4: no version information available` と警告するが
-  無害(ネットワーク動作確認済み)。
-- 起動時の `Xlib: extension "GLX" missing` 警告も無害(Wayland/Vulkanで動作する)。
+- devShell は `LD_LIBRARY_PATH` に nix のランタイムライブラリ (wayland・xkbcommon・X11 系) を
+  入れる (flake.nix の shellHook)。winit と softbuffer はこれらをリンクせず dlopen するため。
+- GPU を使わないので、ホストのライブラリパス (`/usr/lib64` など) は足さない。以前は Vulkan
+  ドライバのために足していて、ホストの glibc が古いとシェル内のコマンドが落ちた。
