@@ -103,6 +103,7 @@ impl Keymap {
         modes.insert(Mode::Normal, ModeMap::from_pairs(NORMAL_MODE)?);
         modes.insert(Mode::Draw, ModeMap::from_pairs(DRAW_MODE)?);
         modes.insert(Mode::Visual, ModeMap::from_pairs(VISUAL_MODE)?);
+        modes.insert(Mode::Transform, ModeMap::from_pairs(TRANSFORM_MODE)?);
         Ok(Self {
             modes,
             empty: ModeMap::default(),
@@ -202,12 +203,24 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("zo", Bind::Simple(SimpleAction::View(ViewAction::ZoomOut))),
     ("zr", Bind::Simple(SimpleAction::Toggle(Display::Ruler))),
     ("zg", Bind::Simple(SimpleAction::Toggle(Display::Grid))),
-    // 変形中だけ意味を持つ。変形していないときは何も起きない。
+];
+
+/// 変形中の割り当て (§4.1)。量の指定と確定だけ。
+///
+/// hjkl はカーソル移動ではなく量の指定になる (`m` は1グリッド、`s` は1%、`r` は1度)。
+/// ここに無い打鍵は、確定の仕方を案内するエラーになる。undo や削除を通すと、
+/// 掴んだ時点のスナップショットが古くなるため (§9)。
+const TRANSFORM_MODE: &[(&str, Bind)] = &[
+    ("h", Bind::Motion(MotionKind::Left)),
+    ("j", Bind::Motion(MotionKind::Down)),
+    ("k", Bind::Motion(MotionKind::Up)),
+    ("l", Bind::Motion(MotionKind::Right)),
     ("+", Bind::Simple(SimpleAction::ScaleUniform { grow: true })),
     (
         "-",
         Bind::Simple(SimpleAction::ScaleUniform { grow: false }),
     ),
+    // 確定。取り消しは確定してから `u` (§9)。
     ("<CR>", Bind::Simple(SimpleAction::ConfirmTransform)),
     ("<Esc>", Bind::Simple(SimpleAction::ConfirmTransform)),
 ];
@@ -257,6 +270,8 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
         Bind::Simple(SimpleAction::Transform(TransformVerb::RotateAtCenter)),
     ),
     ("f", Bind::Simple(SimpleAction::Hint)),
+    // 選択を持ったままコマンドラインへ。`:fill` などが選択集合を対象にする (§4.3)。
+    (":", Bind::Simple(SimpleAction::EnterMode(Mode::Command))),
     ("<Esc>", Bind::Simple(SimpleAction::CancelVisual)),
 ];
 
@@ -348,6 +363,25 @@ mod tests {
         );
         // ノーマルモード専用の割り当ては引けない
         assert_eq!(keymap.mode(Mode::Draw).lookup(&keys("gg")), Lookup::None);
+    }
+
+    #[test]
+    fn 変形中の表は量の指定と確定だけを持つ() {
+        let keymap = Keymap::default();
+        let transform = keymap.mode(Mode::Transform);
+        assert_eq!(
+            transform.lookup(&keys("l")),
+            Lookup::Bound(Bind::Motion(MotionKind::Right))
+        );
+        assert_eq!(
+            transform.lookup(&keys("<Esc>")),
+            Lookup::Bound(Bind::Simple(SimpleAction::ConfirmTransform))
+        );
+        for other in ["u", "x", "d", "w", "r", ":"] {
+            assert_eq!(transform.lookup(&keys(other)), Lookup::None, "{other}");
+        }
+        // ノーマルモードには変形中の割り当てが無い
+        assert_eq!(keymap.mode(Mode::Normal).lookup(&keys("+")), Lookup::None);
     }
 
     #[test]

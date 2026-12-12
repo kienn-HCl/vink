@@ -36,6 +36,7 @@ const TAKES_PATH: &[&str] = &["w", "e", "e!", "background", "source"];
 
 /// `:set` が取る設定の名前。真偽の設定は3つの形をそのまま並べる。
 const OPTIONS: &[&str] = &[
+    "fill=",
     "grid",
     "grid!",
     "gridwidth=",
@@ -43,6 +44,8 @@ const OPTIONS: &[&str] = &[
     "noruler",
     "ruler",
     "ruler!",
+    "stroke=",
+    "strokewidth=",
 ];
 
 /// 補完の候補と、いま何番目を当てているか。

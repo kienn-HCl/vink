@@ -524,7 +524,7 @@ impl Painter {
 
         let size = STATUS_FONT_SIZE * scale;
         let baseline = self.font.centered_baseline(top, height, size);
-        if editor.mode == Mode::Command {
+        if editor.mode() == Mode::Command {
             // 末尾の `_` は入力位置。カーソル点滅は持っていない。
             self.font.draw(
                 scene,
@@ -544,7 +544,7 @@ impl Painter {
             x += self.font.width(text, size);
         };
 
-        put(editor.mode.label(), self.theme.status_mode);
+        put(editor.mode().label(), self.theme.status_mode);
         // 変形中は、いまの量をモードの隣に出す。
         if let Some(label) = editor.transform_label() {
             put(&format!(" {label}"), self.theme.status_mode);
