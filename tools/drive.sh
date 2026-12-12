@@ -18,6 +18,7 @@
 #       $VINK_SHOT_DIR/<名前>_trim.png  キャンバスとステータスラインだけ (pillow があれば)
 #       $VINK_SHOT_DIR/<名前>.mp4       --video のとき。最初の打鍵の前から最後の打鍵のあとまで。
 #                                       打ったキーを右下に字幕で焼き込む (tools/keys_ass.py)
+#       $VINK_SHOT_DIR/<名前>.mkv       同じ内容の可逆版。GIF などへ変換するときの元
 #
 # 相手にするコンポジタ:
 #   - tools/headless.sh で立てたヘッドレスの sway (動いていればこちらを優先)
@@ -123,6 +124,30 @@ print(walk(json.load(sys.stdin)))
   esac
 }
 
+# vink が溜まった打鍵を処理し終え、画面が落ち着くまで待つ。
+# wtype が戻っても、描画が打鍵に追いついているとは限らない (lavapipe では1コマ約 100ms)。
+wait_idle() {
+  case $backend in
+    sway)
+      local prev="" same=0 cur out
+      out=$(output_name)
+      for _ in $(seq 200); do
+        cur=$(grim -o "$out" - | md5sum)
+        if [ "$cur" = "$prev" ]; then
+          same=$((same + 1))
+          [ $same -ge 2 ] && return
+        else
+          same=0
+        fi
+        prev=$cur
+        sleep 0.15
+      done
+      echo "画面が落ち着かないまま進む" >&2
+      ;;
+    niri) sleep 0.5 ;;
+  esac
+}
+
 # 録画する出力の名前。
 output_name() {
   case $backend in
@@ -138,23 +163,34 @@ sleep 0.6
 
 recorder=""
 if $video; then
+  # 可逆 (crf=0) で録る。非可逆だと、画面が大きく変わったあと (グリッドを消すなど) に
+  # 前の絵の残像が薄く残り、GIF にまで引き継がれた。
   # 画面に変化があったときだけフレームが出る (ヘッドレスでは特に)。動かない区間も
   # 動画として残るよう、ffmpeg で一定のフレームレートに均してから書き出す。
   raw="$SHOT_DIR/.$name.raw.mkv"
   rm -f "$raw"
-  wf-recorder -y -o "$(output_name)" -c libx264rgb -f "$raw" > "$SHOT_DIR/.$name.wf.log" 2>&1 &
+  wf-recorder -y -o "$(output_name)" -c libx264rgb -p crf=0 -p preset=ultrafast -f "$raw" > "$SHOT_DIR/.$name.wf.log" 2>&1 &
   recorder=$!
   rec_start=$(date +%s.%N)
   sleep 1.0
 fi
 
-# 全部のキーを1回の wtype にまとめる。wtype は起動のたびに仮想キーボードを作り直し、
-# sway ではそのつど最初の1打鍵が落ちる (i や 6l の 6 が消えた)。先頭に Shift を
-# 空打ちして、落ちる1打鍵をそれに引き受けさせる。キーの間は -s で
-# $VINK_KEY_DELAY ミリ秒 (既定 350) 空ける。
-delay="${VINK_KEY_DELAY:-350}"
-keys=(-k Shift_L -s 300)
+# 1引数ずつ打ち、vink が描き終えて画面が落ち着くのを待ってから次へ進む。
+# vink は1打鍵ごとに描き直し、lavapipe では1コマ 100ms 以上かかる。時間を決め打ちで
+# 流し込むと未処理の打鍵が溜まり、字幕が画面より何秒も先に進んでしまった。
+#
+# 各引数を打ち始めた時刻を記録し、字幕はその時刻に出す (tools/keys_ass.py)。
+#
+# wtype は起動のたびに仮想キーボードを作り直し、sway ではそのつど最初の1打鍵が落ちる
+# (i や 6l の 6 が消えた)。毎回先頭で Shift を空打ちし、落ちる1打鍵をそれに引き受けさせる。
+# 文字列は1文字ずつ $VINK_CHAR_DELAY ミリ秒 (既定 60)、引数のあいだは描き終えてから
+# さらに $VINK_KEY_DELAY ミリ秒 (既定 300) 空ける。
+delay="${VINK_KEY_DELAY:-300}"
+char_delay="${VINK_CHAR_DELAY:-60}"
+times="$SHOT_DIR/.$name.times"
+: > "$times"
 for arg in "$@"; do
+  keys=(-d "$char_delay" -k Shift_L -s 50)
   case "$arg" in
     @*) keys+=(-k "${arg#@}") ;;
     ^?) keys+=(-M ctrl -k "${arg#^}" -m ctrl) ;;
@@ -163,14 +199,15 @@ for arg in "$@"; do
         [ ${#arg} -gt 1 ] && keys+=("${arg#-}") ;;
     *)  keys+=("$arg") ;;
   esac
-  keys+=(-s "$delay")
+  date +%s.%N >> "$times"
+  wtype "${keys[@]}"
+  wait_idle
+  sleep "$(awk "BEGIN { print $delay / 1000 }")"
 done
-keys_start=$(date +%s.%N)
-wtype "${keys[@]}"
 
 if [ -n "$recorder" ]; then
-  # 最後の状態を少し見せてから止める。
-  sleep 1.0
+  # 最後のコマを確実に拾ってから止める。
+  sleep 0.5
   kill -INT "$recorder"
   # 書き出しを終えても、次のフレームが来るまでプロセスが残る。ヘッドレスでは画面が
   # 変わらない限りフレームが来ないので、少し待って残っていれば落とす。
@@ -180,17 +217,25 @@ if [ -n "$recorder" ]; then
   done
   kill -KILL "$recorder" 2>/dev/null || true
   wait "$recorder" 2>/dev/null || true
+  # 画面が変わったときにしかフレームが来ないので、録画は最後の変化の時刻で終わる。
+  # 最後の状態を見せる時間 ($VINK_VIDEO_TAIL 秒、既定 1) は、最後のコマを複製して足す。
   # 打鍵を字幕として焼き込む。送った時刻は wtype の -s から計算で出せるので、
   # vink には何も足さずに済む。
   subs="$SHOT_DIR/.$name.ass"
-  python3 "$(dirname "$0")/keys_ass.py" "$raw" "$subs" "$rec_start" "$keys_start" "$delay" -- "$@"
+  python3 "$(dirname "$0")/keys_ass.py" "$raw" "$subs" "$rec_start" "$times" -- "$@"
   fonts="$(cd "$(dirname "$0")/../assets" && pwd)"
+  # 字幕まで焼いた可逆の .mkv を作り、見る用の .mp4 はそこから作る。GIF などへ
+  # 変換し直すときは .mkv を元にする (非可逆を二度通すと残像が残る)。
   ffmpeg -y -loglevel error -i "$raw" \
-    -vf "fps=30,ass=$subs:fontsdir=$fonts,format=yuv420p" \
-    -c:v libx264 -crf 20 -movflags +faststart "$SHOT_DIR/$name.mp4"
+    -vf "fps=30,tpad=stop_mode=clone:stop_duration=${VINK_VIDEO_TAIL:-1.0},ass=$subs:fontsdir=$fonts" \
+    -c:v libx264rgb -crf 0 -preset ultrafast "$SHOT_DIR/$name.mkv"
+  ffmpeg -y -loglevel error -i "$SHOT_DIR/$name.mkv" -vf format=yuv420p \
+    -c:v libx264 -crf 14 -movflags +faststart "$SHOT_DIR/$name.mp4"
   rm -f "$raw" "$subs" "$SHOT_DIR/.$name.wf.log"
   echo "$SHOT_DIR/$name.mp4"
 fi
+
+rm -f "$times"
 
 # 撮る直前にフォーカスを確かめる。別のウィンドウを撮ると意味がない。
 focused=$(focused_window)
