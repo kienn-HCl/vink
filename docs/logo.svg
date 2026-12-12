@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="280" height="176" viewBox="0 0 280 176">
+  <g id="layer0">
+    <path d="M40,16 L112,16 L136,76 L76,160 L16,76 L40,16" fill="#e76f51" stroke="#e76f51" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M76,88 L76,160" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <ellipse cx="76" cy="88" rx="12" ry="12" fill="#ffffff" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M144,112 L144,160" fill="none" stroke="#e76f51" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <ellipse cx="144" cy="96" rx="4" ry="4" fill="#e76f51" stroke="#e76f51" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M168,160 L168,112 L192,112 L204,124 L204,160" fill="none" stroke="#284b75" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M228,88 L228,160" fill="none" stroke="#284b75" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M264,112 L228,136 L264,160" fill="none" stroke="#284b75" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

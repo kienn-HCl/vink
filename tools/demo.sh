@@ -10,7 +10,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export VINK_SHOT_DIR="${VINK_SHOT_DIR:-/tmp/vink-shots}"
-export VINK_KEY_DELAY="${VINK_KEY_DELAY:-450}"
 
 "$ROOT/tools/headless.sh" restart > /dev/null
 
@@ -26,7 +25,7 @@ export VINK_KEY_DELAY="${VINK_KEY_DELAY:-450}"
 
 mkdir -p "$ROOT/docs"
 # パレットを動画から作ってから GIF にする。既定のパレットだとグリッドの薄い灰色が潰れる。
-ffmpeg -y -loglevel error -i "$VINK_SHOT_DIR/demo.mp4" \
+ffmpeg -y -loglevel error -i "$VINK_SHOT_DIR/demo.mkv" \
   -vf "fps=12,scale=720:-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=none" \
   "$ROOT/docs/demo.gif"
 echo "$ROOT/docs/demo.gif"

@@ -2,19 +2,18 @@
 """drive.sh が送ったキーを、動画に焼き込む ASS 字幕にする。
 
 vim の解説動画によくある「打ったキーが右下に流れる」表示。vink 本体には何も足さず、
-drive.sh が wtype に渡した時刻表 (開始時刻 + 先頭の空打ち 300ms + 1キーごとの間隔) から
-各キーの時刻を計算する。
+drive.sh が記録した「各引数を打ち始めた時刻」に字幕を出す。
 
-使い方: keys_ass.py <動画> <出力.ass> <録画開始> <wtype開始> <間隔ms> -- <キー...>
-  録画開始・wtype開始は `date +%s.%N` の値。キーは drive.sh と同じ記法。
+使い方: keys_ass.py <動画> <出力.ass> <録画開始> <時刻ファイル> -- <キー...>
+  録画開始と時刻ファイルの各行は `date +%s.%N` の値。キーは drive.sh と同じ記法。
 """
 
 import json
 import subprocess
 import sys
 
-# drive.sh が打鍵の前に置く Shift の空打ちと待ち (`-k Shift_L -s 300`)。
-LEAD_IN = 0.3
+# drive.sh が毎回の打鍵の前に置く Shift の空打ちと待ち (`-k Shift_L -s 50`)。
+LEAD_IN = 0.05
 # これだけ打鍵が途切れたら表示を消し、並びも空にする。
 IDLE = 2.0
 # 一度に並べる打鍵の数。
@@ -69,12 +68,12 @@ def video_size(path: str) -> tuple[int, int]:
 def main() -> None:
     args = sys.argv[1:]
     sep = args.index("--")
-    video, out, rec_start, keys_start, delay_ms = args[:sep]
+    video, out, rec_start, times_file = args[:sep]
     keys = args[sep + 1:]
 
-    first = float(keys_start) - float(rec_start) + LEAD_IN
-    step = float(delay_ms) / 1000
-    times = [first + i * step for i in range(len(keys))]
+    with open(times_file, encoding="utf-8") as f:
+        starts = [float(line) for line in f if line.strip()]
+    times = [t - float(rec_start) + LEAD_IN for t in starts]
 
     width, height = video_size(video)
     # 下端のステータスラインに重ならないよう、その上に置く。
