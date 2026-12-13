@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
-use vello::kurbo::{BezPath, Ellipse, Point, Rect, Size, Vec2};
-use vello::peniko::Color;
+use kurbo::{BezPath, Ellipse, Point, Rect, Size, Vec2};
+use peniko::Color;
 
 use crate::document::{Document, Layer, RotatedRect, Shape, Style};
 
@@ -376,7 +376,7 @@ fn escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vello::kurbo::{BezPath, Point};
+    use kurbo::{BezPath, Point};
 
     #[test]
     fn 数値は浮動小数の誤差を落として出す() {

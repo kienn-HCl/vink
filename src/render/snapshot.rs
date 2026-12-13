@@ -1,0 +1,117 @@
+//! 描画のスナップショットテスト。
+//!
+//! エディタにキーを流し、[`Frame`] に描いたピクセルを `tests/snapshots/` の期待画像と比べる。
+//! CPU で描くので GPU もウィンドウも要らず、CI でもそのまま走る。
+//!
+//! 見た目を意図して変えたときは、期待画像を描き直す:
+//!
+//! ```sh
+//! VINK_UPDATE_SNAPSHOTS=1 cargo test snapshot
+//! ```
+//!
+//! 食い違ったときは、実際に描いたものを `target/snapshots/<名前>.png` に残す。
+//!
+//! SIMD の段はアーキテクチャの最低線 ([`Level::baseline`]、x86-64 なら SSE2) に固定する。
+//! 実行時に選ばせると、AVX2 の有無 (FMA で丸めが変わる) で縁の濃淡が変わりうるため。
+//! それでも三角関数などは OS の数学ライブラリに依り、縁の濃淡が 1 段ずれることはありうる。
+//! そこで完全一致ではなく、ずれの大きいピクセルの数で判定する。
+
+use std::fs;
+use std::io::Cursor;
+use std::path::PathBuf;
+
+use kurbo::Size;
+use vello_cpu::{Level, Pixmap};
+
+use super::{Frame, Painter, canvas_area};
+use crate::editor::Editor;
+use crate::input::key::Key;
+
+/// ウィンドウの大きさ。アプリの初期ウィンドウと同じ。
+const WINDOW: Size = Size::new(900.0, 700.0);
+/// この値以下の色の差は、ずれとして数えない。
+const CHANNEL_TOLERANCE: u8 = 3;
+/// ずれの大きいピクセルがこれを超えたら落とす。カーソル1つ (約 70px) が消えれば落ちる大きさ。
+const MAX_DIFFERING_PIXELS: usize = 16;
+
+fn render(keys: &str) -> Pixmap {
+    let painter = Painter::new().expect("フォント読み込み");
+    let mut editor = Editor::default();
+    editor.set_view_area(canvas_area(WINDOW, 1.0), 1.0);
+    for key in Key::parse_seq(keys).expect("キー列の記法") {
+        editor.feed_key(key);
+    }
+    let (width, height) = (WINDOW.width as u16, WINDOW.height as u16);
+    let mut frame = Frame::with_level(width, height, Level::baseline());
+    frame.begin(width, height);
+    painter.draw(&mut frame, &editor, WINDOW, 1.0);
+    frame.render().clone()
+}
+
+fn assert_snapshot(name: &str, keys: &str) {
+    let actual = render(keys);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let expected_path = root.join("tests/snapshots").join(format!("{name}.png"));
+
+    if std::env::var_os("VINK_UPDATE_SNAPSHOTS").is_some() {
+        fs::create_dir_all(expected_path.parent().unwrap()).unwrap();
+        fs::write(&expected_path, actual.into_png().unwrap()).unwrap();
+        return;
+    }
+
+    let expected = fs::read(&expected_path).unwrap_or_else(|_| {
+        panic!(
+            "{} が無い。VINK_UPDATE_SNAPSHOTS=1 で作る",
+            expected_path.display()
+        )
+    });
+    let expected = Pixmap::from_png(Cursor::new(expected)).expect("期待画像を読めない");
+
+    let same_size = (expected.width(), expected.height()) == (actual.width(), actual.height());
+    let differing = if same_size {
+        expected
+            .data()
+            .iter()
+            .zip(actual.data())
+            .filter(|(e, a)| {
+                [(e.r, a.r), (e.g, a.g), (e.b, a.b), (e.a, a.a)]
+                    .iter()
+                    .any(|(e, a)| e.abs_diff(*a) > CHANNEL_TOLERANCE)
+            })
+            .count()
+    } else {
+        usize::MAX
+    };
+
+    if differing > MAX_DIFFERING_PIXELS {
+        let out = root.join("target/snapshots").join(format!("{name}.png"));
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::write(&out, actual.into_png().unwrap()).unwrap();
+        panic!(
+            "{name}: 期待画像と{}食い違う。実際の絵は {}",
+            if same_size {
+                format!(" {differing} ピクセル")
+            } else {
+                "大きさが".to_string()
+            },
+            out.display()
+        );
+    }
+}
+
+/// 線・矩形・楕円を描いて塗り、相対目盛りを出す。図形、塗り、グリッド、カーソル、
+/// 目盛りの数字、ステータスラインの文字がひととおり入る。
+#[test]
+fn 描いて塗って目盛りを出す() {
+    assert_snapshot(
+        "draw",
+        "i6l<Space>R5l3j<Space>E4l4j<Space><Esc>:fill #88aaee<CR>zr",
+    );
+}
+
+/// 拡大した状態でコマンドラインの補完候補を出す。倍率の効いたグリッドと線、
+/// 補完のポップアップ、コマンドラインの文字が入る。
+#[test]
+fn 拡大して補完候補を出す() {
+    assert_snapshot("zoom_complete", "i6l3j<Space><Esc>2zi:set <Tab>");
+}

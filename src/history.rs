@@ -7,7 +7,7 @@
 
 use std::time::SystemTime;
 
-use vello::kurbo::Size;
+use kurbo::Size;
 
 use crate::document::{Document, Object, Placement};
 
@@ -298,7 +298,7 @@ impl History {
 mod tests {
     use super::*;
     use crate::document::{Shape, Style};
-    use vello::kurbo::{BezPath, Point};
+    use kurbo::{BezPath, Point};
 
     fn line_at(x: f64) -> Shape {
         let mut path = BezPath::new();
@@ -407,7 +407,7 @@ mod tests {
         let before = document.object_at_z(0).unwrap().clone();
         // 矩形を潰したような、逆変換では戻せない形に差し替える。
         let mut after = before.clone();
-        after.shape = Shape::rect(vello::kurbo::Rect::new(5.0, 5.0, 5.0, 5.0));
+        after.shape = Shape::rect(kurbo::Rect::new(5.0, 5.0, 5.0, 5.0));
         history.push(
             Command::new(CommandKind::Replace {
                 before: vec![before.clone()],

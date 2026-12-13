@@ -6,8 +6,8 @@
 
 use std::path::PathBuf;
 
-use vello::kurbo::{Point, Size};
-use vello::peniko::Color;
+use kurbo::{Point, Size};
+use peniko::Color;
 
 use super::{Action, CommandReturn, DONE, Editor, Error, ModeState, RunResult, TargetPolicy, info};
 use crate::cmdline::{self, ArgKind, Vocabulary};
@@ -498,7 +498,7 @@ impl Editor {
         match verb {
             TransformVerb::Move => {
                 let (x, y) = parse_pair(argument).ok_or_else(bad)?;
-                amount.delta = vello::kurbo::Vec2::new(x, y);
+                amount.delta = kurbo::Vec2::new(x, y);
             }
             TransformVerb::Scale | TransformVerb::ScaleAtCenter => {
                 // 0 だけは図形を潰すので受け付けない。負は鏡映として受け付ける (§9)。
@@ -513,7 +513,7 @@ impl Editor {
                 if percent == 0.0 {
                     return Err("scale must not be 0".into());
                 }
-                amount.scale = vello::kurbo::Vec2::new(percent / 100.0, percent / 100.0);
+                amount.scale = kurbo::Vec2::new(percent / 100.0, percent / 100.0);
             }
             TransformVerb::Rotate | TransformVerb::RotateAtCenter => {
                 amount.angle = argument.trim().parse().map_err(|_| bad())?;

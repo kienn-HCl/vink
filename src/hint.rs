@@ -4,7 +4,7 @@
 //! `15j` のように数えて動けば足りる (§9)。ヒントは不規則な位置にあるものを
 //! 直接指すための道具。
 
-use vello::kurbo::Point;
+use kurbo::Point;
 
 use crate::document::ObjectId;
 

@@ -1,20 +1,21 @@
 //! 画面表示 (仕様書 §6)。
 //!
-//! エディタの状態から vello の [`Scene`] を組み立てる。描画対象は
+//! エディタの状態を [`Frame`] に描く。描画対象は
 //! グリッド付きキャンバス、オブジェクト、カーソル、相対目盛り、ヒントラベル、
 //! ステータスライン。
 
+mod frame;
 pub mod text;
 
+use kurbo::{Affine, BezPath, Line, Point, Rect, Size, Stroke};
+use peniko::Color;
 use skrifa::raw::ReadError;
-use vello::Scene;
-use vello::kurbo::{Affine, BezPath, Line, Point, Rect, Size, Stroke};
-use vello::peniko::{Color, Fill};
 
 use crate::document::{Shape, Style};
 use crate::editor::Editor;
 use crate::mode::Mode;
 use crate::view::View;
+pub use frame::Frame;
 use text::Font;
 
 /// 埋め込みフォント。詳細と選定理由は [`text`] を参照。
@@ -136,28 +137,22 @@ impl Painter {
         })
     }
 
-    /// エディタの現在状態を `scene` に描く。
+    /// エディタの現在状態を `frame` に積む。ピクセルに落とすのは [`Frame::render`]。
     ///
     /// `window` はウィンドウの物理サイズ、`scale` は DPI 倍率。
-    pub fn draw(&self, scene: &mut Scene, editor: &Editor, window: Size, scale: f64) {
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            self.theme.background,
-            None,
-            &window.to_rect(),
-        );
+    pub fn draw(&self, frame: &mut Frame, editor: &Editor, window: Size, scale: f64) {
+        frame.fill(Affine::IDENTITY, self.theme.background, &window.to_rect());
 
         let status_height = (STATUS_HEIGHT * scale).round();
         // 倍率と位置はエディタ側が持つ (§4.1 の `zz` `zi` `zo`)。
         let view = editor.view;
 
-        self.draw_canvas(scene, editor, view);
-        self.draw_objects(scene, editor, view);
-        self.draw_cursor(scene, editor, view, scale);
-        self.draw_relative_ruler(scene, editor, view, scale);
-        self.draw_hints(scene, editor, view, scale);
-        self.draw_status_line(scene, editor, window, status_height, scale);
+        self.draw_canvas(frame, editor, view);
+        self.draw_objects(frame, editor, view);
+        self.draw_cursor(frame, editor, view, scale);
+        self.draw_relative_ruler(frame, editor, view, scale);
+        self.draw_hints(frame, editor, view, scale);
+        self.draw_status_line(frame, editor, window, status_height, scale);
     }
 
     /// カーソルからの相対目盛り (§6)。`:set ruler` で表示する。
@@ -168,7 +163,7 @@ impl Painter {
     ///
     /// 数値だけではどの線を指すのか分からないので、カーソルから伸びるガイド線と、
     /// 各目盛りに直交する目印線を添えて繋ぐ。
-    fn draw_relative_ruler(&self, scene: &mut Scene, editor: &Editor, view: View, scale: f64) {
+    fn draw_relative_ruler(&self, frame: &mut Frame, editor: &Editor, view: View, scale: f64) {
         if !editor.relative_ruler {
             return;
         }
@@ -189,13 +184,7 @@ impl Painter {
             Line::new((near.x, crisp(origin.y)), (far.x, crisp(origin.y))),
             Line::new((crisp(origin.x), near.y), (crisp(origin.x), far.y)),
         ] {
-            scene.stroke(
-                &stroke,
-                Affine::IDENTITY,
-                self.theme.ruler_guide,
-                None,
-                &line,
-            );
+            frame.stroke(&stroke, Affine::IDENTITY, self.theme.ruler_guide, &line);
         }
 
         let mut steps = RULER_STEP;
@@ -220,7 +209,7 @@ impl Painter {
                 } else {
                     Line::new((p.x - tick, crisp(p.y)), (p.x + tick, crisp(p.y)))
                 };
-                scene.stroke(&stroke, Affine::IDENTITY, self.theme.ruler, None, &mark);
+                frame.stroke(&stroke, Affine::IDENTITY, self.theme.ruler, &mark);
 
                 // 数値は目印のすぐ外側。横の目盛りは上、縦の目盛りは右へ。
                 let text_at = if horizontal {
@@ -229,14 +218,14 @@ impl Painter {
                     Point::new(p.x + tick + gap, p.y + size / 3.0)
                 };
                 self.font
-                    .draw(scene, &label, text_at, size, self.theme.ruler);
+                    .draw(frame, &label, text_at, size, self.theme.ruler);
             }
             steps += RULER_STEP;
         }
     }
 
     /// ヒントのラベル (§6)。図形の上に重ねて描く。
-    fn draw_hints(&self, scene: &mut Scene, editor: &Editor, view: View, scale: f64) {
+    fn draw_hints(&self, frame: &mut Frame, editor: &Editor, view: View, scale: f64) {
         let Some(hints) = editor.hints() else {
             return;
         };
@@ -253,18 +242,12 @@ impl Painter {
                 at.x + width + padding * 3.0,
                 at.y + padding,
             );
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
-                self.theme.hint_background,
-                None,
-                &box_rect,
-            );
+            frame.fill(Affine::IDENTITY, self.theme.hint_background, &box_rect);
             let baseline = self
                 .font
                 .centered_baseline(box_rect.y0, box_rect.height(), size);
             self.font.draw(
-                scene,
+                frame,
                 &hint.label,
                 Point::new(box_rect.x0 + padding, baseline),
                 size,
@@ -278,40 +261,39 @@ impl Painter {
     /// 確定済みの頂点列は確定後と同じ見た目で、最後の頂点からカーソルまでの
     /// 未確定区間 (ラバーバンド) は薄い色で描く。打つ前の線との区別がつかないと、
     /// どこまでが確定したのか画面から読めない。
-    fn draw_objects(&self, scene: &mut Scene, editor: &Editor, view: View) {
+    fn draw_objects(&self, frame: &mut Frame, editor: &Editor, view: View) {
         let transform = view.affine();
         // 変形中の対象はプレビューの姿で返ってくる。ドキュメントは確定まで変わらない。
         for object in editor.visible_objects() {
-            // 矩形と楕円はパスへ均さずそのまま渡す。vello が直接扱える。
+            // 矩形と楕円はパスへ均さずそのまま渡す。均すのは描画先で、そのときの倍率に合わせる。
             match &object.shape {
-                Shape::Path(path) => self.stroke_shape(scene, transform, path, &object.style),
+                Shape::Path(path) => self.stroke_shape(frame, transform, path, &object.style),
                 Shape::Rect(rect) => {
-                    self.stroke_shape(scene, transform * rect.affine(), &rect.rect, &object.style)
+                    self.stroke_shape(frame, transform * rect.affine(), &rect.rect, &object.style)
                 }
                 Shape::Ellipse(ellipse) => {
-                    self.stroke_shape(scene, transform, ellipse, &object.style);
+                    self.stroke_shape(frame, transform, ellipse, &object.style);
                 }
             }
         }
         // 作図中の確定済みは、確定したときと同じスタイルで見せる。
         for shape in editor.drawing_shapes() {
-            self.stroke_shape(scene, transform, &shape.to_path(), &editor.default_style);
+            self.stroke_shape(frame, transform, &shape.to_path(), &editor.default_style);
         }
         // うっすら出す候補。まだ確定していないので薄い色で描く。
         if let Some(shape) = editor.drawing_preview() {
-            scene.stroke(
+            frame.stroke(
                 &Stroke::new(editor.default_style.stroke_width),
                 transform,
                 self.theme.draw_preview,
-                None,
                 &shape.to_path(),
             );
         }
-        self.draw_selection(scene, editor, view);
+        self.draw_selection(frame, editor, view);
     }
 
     /// 選択オブジェクトのハイライト枠、`v` の軌跡、`<C-v>` の選択矩形 (§6, §4.3)。
-    fn draw_selection(&self, scene: &mut Scene, editor: &Editor, view: View) {
+    fn draw_selection(&self, frame: &mut Frame, editor: &Editor, view: View) {
         let transform = view.affine();
         let stroke = Stroke::new(1.0 / view.scale().max(f64::EPSILON));
 
@@ -323,11 +305,10 @@ impl Painter {
             for &point in &trail[1..] {
                 path.line_to(point);
             }
-            scene.stroke(
+            frame.stroke(
                 &Stroke::new(Style::default().stroke_width),
                 transform,
                 self.theme.visual_trail,
-                None,
                 &path,
             );
         }
@@ -337,28 +318,27 @@ impl Painter {
             };
             // 枠は図形に密着させず、線の太さぶん外へ広げて見分けやすくする。
             let bounds = object.bounding_box().inflate(4.0, 4.0);
-            scene.stroke(&stroke, transform, self.theme.selection, None, &bounds);
+            frame.stroke(&stroke, transform, self.theme.selection, &bounds);
         }
         if let Some(rect) = editor.visual_rect() {
-            scene.stroke(&stroke, transform, self.theme.selection, None, &rect);
+            frame.stroke(&stroke, transform, self.theme.selection, &rect);
         }
     }
 
     fn stroke_shape(
         &self,
-        scene: &mut Scene,
+        frame: &mut Frame,
         transform: Affine,
-        shape: &impl vello::kurbo::Shape,
+        shape: &impl kurbo::Shape,
         style: &Style,
     ) {
         if let Some(fill) = style.fill {
-            scene.fill(Fill::NonZero, transform, fill, None, shape);
+            frame.fill(transform, fill, shape);
         }
-        scene.stroke(
+        frame.stroke(
             &Stroke::new(style.stroke_width),
             transform,
             style.stroke,
-            None,
             shape,
         );
     }
@@ -367,7 +347,7 @@ impl Painter {
     ///
     /// 補われる語の真上に置く。当たっている候補は背景を変えて示す。候補が多いときは
     /// 当たっているものが見えるように窓をずらす。
-    fn draw_completion(&self, scene: &mut Scene, editor: &Editor, status_top: f64, scale: f64) {
+    fn draw_completion(&self, frame: &mut Frame, editor: &Editor, status_top: f64, scale: f64) {
         let Some((candidates, at)) = editor.command_candidates() else {
             return;
         };
@@ -401,11 +381,9 @@ impl Painter {
             left + text_width + padding * 2.0,
             status_top,
         );
-        scene.fill(
-            Fill::NonZero,
+        frame.fill(
             Affine::IDENTITY,
             self.theme.completion_background,
-            None,
             &box_rect,
         );
 
@@ -413,11 +391,9 @@ impl Painter {
             let top = box_rect.y0 + row * i as f64;
             let selected = at == Some(first + i);
             if selected {
-                scene.fill(
-                    Fill::NonZero,
+                frame.fill(
                     Affine::IDENTITY,
                     self.theme.completion_selected,
-                    None,
                     &Rect::new(box_rect.x0, top, box_rect.x1, top + row),
                 );
             }
@@ -428,7 +404,7 @@ impl Painter {
             };
             let baseline = self.font.centered_baseline(top, row, size);
             self.font.draw(
-                scene,
+                frame,
                 candidate,
                 Point::new(box_rect.x0 + padding, baseline),
                 size,
@@ -438,18 +414,12 @@ impl Painter {
     }
 
     /// キャンバス面とグリッド (§3.3, §6)。
-    fn draw_canvas(&self, scene: &mut Scene, editor: &Editor, view: View) {
+    fn draw_canvas(&self, frame: &mut Frame, editor: &Editor, view: View) {
         let top_left = view.to_screen(Point::ZERO);
         let canvas = editor.document.canvas;
         let bottom_right = view.to_screen(Point::new(canvas.width, canvas.height));
         let paper = Rect::from_points(top_left, bottom_right);
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            self.theme.paper,
-            None,
-            &paper,
-        );
+        frame.fill(Affine::IDENTITY, self.theme.paper, &paper);
 
         let spacing = editor.grid * view.scale();
         if !editor.show_grid || spacing <= 0.0 {
@@ -478,7 +448,7 @@ impl Painter {
                     let y = crisp(top_left.y + offset);
                     Line::new((paper.x0, y), (paper.x1, y))
                 };
-                scene.stroke(&stroke, Affine::IDENTITY, color, None, &line);
+                frame.stroke(&stroke, Affine::IDENTITY, color, &line);
             }
         };
 
@@ -487,7 +457,7 @@ impl Painter {
     }
 
     /// カーソルの十字マーカー (§6)。
-    fn draw_cursor(&self, scene: &mut Scene, editor: &Editor, view: View, scale: f64) {
+    fn draw_cursor(&self, frame: &mut Frame, editor: &Editor, view: View, scale: f64) {
         let center = view.to_screen(editor.cursor());
         let arm = CURSOR_ARM * scale;
         let stroke = Stroke::new(2.0 * scale);
@@ -495,7 +465,7 @@ impl Painter {
             Line::new((center.x - arm, center.y), (center.x + arm, center.y)),
             Line::new((center.x, center.y - arm), (center.x, center.y + arm)),
         ] {
-            scene.stroke(&stroke, Affine::IDENTITY, self.theme.cursor, None, &line);
+            frame.stroke(&stroke, Affine::IDENTITY, self.theme.cursor, &line);
         }
     }
 
@@ -507,18 +477,16 @@ impl Painter {
     /// コマンドラインモードの間は、入力中の行だけを出す (vim と同じ)。
     fn draw_status_line(
         &self,
-        scene: &mut Scene,
+        frame: &mut Frame,
         editor: &Editor,
         window: Size,
         height: f64,
         scale: f64,
     ) {
         let top = window.height - height;
-        scene.fill(
-            Fill::NonZero,
+        frame.fill(
             Affine::IDENTITY,
             self.theme.status_background,
-            None,
             &Rect::new(0.0, top, window.width, window.height),
         );
 
@@ -527,20 +495,20 @@ impl Painter {
         if editor.mode() == Mode::Command {
             // 末尾の `_` は入力位置。カーソル点滅は持っていない。
             self.font.draw(
-                scene,
+                frame,
                 &format!(":{}_", editor.command_line()),
                 Point::new(STATUS_PADDING * scale, baseline),
                 size,
                 self.theme.status_foreground,
             );
-            self.draw_completion(scene, editor, top, scale);
+            self.draw_completion(frame, editor, top, scale);
             return;
         }
 
         let mut x = STATUS_PADDING * scale;
         let mut put = |text: &str, color: Color| {
             self.font
-                .draw(scene, text, Point::new(x, baseline), size, color);
+                .draw(frame, text, Point::new(x, baseline), size, color);
             x += self.font.width(text, size);
         };
 
@@ -610,8 +578,26 @@ fn zoom_label(zoom: f64) -> Option<String> {
 }
 
 #[cfg(test)]
+mod snapshot;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 描いた結果のうち、紙の色 (白) のピクセルの割合。
+    fn paper_ratio(painter: &Painter, editor: &Editor, window: Size) -> f64 {
+        let (width, height) = (window.width as u16, window.height as u16);
+        let mut frame = Frame::with_level(width, height, vello_cpu::Level::baseline());
+        frame.begin(width, height);
+        painter.draw(&mut frame, editor, window, 1.0);
+        let pixmap = frame.render();
+        let white = pixmap
+            .data()
+            .iter()
+            .filter(|p| (p.r, p.g, p.b) == (0xff, 0xff, 0xff))
+            .count();
+        white as f64 / pixmap.data().len() as f64
+    }
 
     #[test]
     fn ズーム中でも描画できる() {
@@ -623,29 +609,138 @@ mod tests {
             for key in crate::input::key::Key::parse_seq(keys).unwrap() {
                 editor.feed_key(key);
             }
-            let mut scene = Scene::new();
-            painter.draw(&mut scene, &editor, window, 1.0);
             assert!(
-                scene.encoding().n_paths > 0,
-                "{keys} でパスが積まれていない"
+                paper_ratio(&painter, &editor, window) > 0.0,
+                "{keys} のあとに紙が描かれていない"
             );
         }
     }
 
     #[test]
-    fn 描画がパニックせずシーンを埋める() {
+    fn 描画がパニックせず紙を描く() {
         let painter = Painter::new().expect("フォント読み込み");
         let editor = Editor::default();
-        let mut scene = Scene::new();
-        painter.draw(&mut scene, &editor, Size::new(900.0, 700.0), 1.0);
-        assert!(scene.encoding().n_paths > 0, "パスが1つも積まれていない");
+        // 既定のキャンバス (800x600) はウィンドウの大半を占める。グリッド線のぶん白は減る。
+        assert!(paper_ratio(&painter, &editor, Size::new(900.0, 700.0)) > 0.4);
     }
 
     #[test]
     fn 極端に小さいウィンドウでも描画できる() {
         let painter = Painter::new().expect("フォント読み込み");
         let editor = Editor::default();
-        let mut scene = Scene::new();
-        painter.draw(&mut scene, &editor, Size::new(1.0, 1.0), 1.0);
+        paper_ratio(&painter, &editor, Size::new(1.0, 1.0));
+    }
+}
+
+/// 1コマの描画時間を測る。`cargo test --release -- --ignored --nocapture 描画時間` で走らせる。
+///
+/// オブジェクト 1000 個 (パス・塗った矩形・楕円) を読み込み、細かいグリッドにして拡大した
+/// 状態で、組み立て ([`Painter::draw`]) とピクセル化 ([`Frame::render`]) を合わせて測る。
+#[cfg(test)]
+mod bench {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::input::key::Key;
+
+    /// 再現できるよう、乱数ではなく決まった式で散らす。
+    fn document_svg(count: usize) -> String {
+        let mut svg = String::from(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"600\" viewBox=\"0 0 800 600\">\n",
+        );
+        for i in 0..count {
+            let t = i as f64;
+            let x = 20.0 + (t * 37.0) % 700.0;
+            let y = 20.0 + (t * 53.0) % 500.0;
+            let w = 10.0 + (t * 7.0) % 70.0;
+            let h = 10.0 + (t * 11.0) % 70.0;
+            match i % 3 {
+                0 => writeln!(
+                    svg,
+                    "<path d=\"M{x} {y} L{} {} L{} {} L{} {}\" fill=\"none\" stroke=\"#000000\" stroke-width=\"2\"/>",
+                    x + w,
+                    y + h / 2.0,
+                    x + w / 3.0,
+                    y + h,
+                    x - w / 2.0,
+                    y + h / 3.0
+                ),
+                1 => writeln!(
+                    svg,
+                    "<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" fill=\"#88aaee\" stroke=\"#000000\" stroke-width=\"2\"/>"
+                ),
+                _ => writeln!(
+                    svg,
+                    "<ellipse cx=\"{x}\" cy=\"{y}\" rx=\"{}\" ry=\"{}\" fill=\"none\" stroke=\"#cc3333\" stroke-width=\"2\"/>",
+                    w / 2.0,
+                    h / 2.0
+                ),
+            }
+            .unwrap();
+        }
+        svg.push_str("</svg>\n");
+        svg
+    }
+
+    fn measure(label: &str, keys: &str, window: Size) {
+        let path = std::env::temp_dir().join("vink-bench-1000.svg");
+        std::fs::write(&path, document_svg(1000)).unwrap();
+        let painter = Painter::new().unwrap();
+        let mut editor = Editor::default();
+        editor.set_view_area(canvas_area(window, 1.0), 1.0);
+        let keys = format!(":e {}<CR>{keys}", path.display());
+        for key in Key::parse_seq(&keys).unwrap() {
+            editor.feed_key(key);
+        }
+        assert_eq!(
+            editor
+                .document
+                .layers()
+                .iter()
+                .map(|l| l.objects.len())
+                .sum::<usize>(),
+            1000
+        );
+
+        let (width, height) = (window.width as u16, window.height as u16);
+        let mut frame = Frame::new(width, height);
+        let frames = 30;
+        let (mut draw, mut render) = (0.0, 0.0);
+        for _ in 0..frames {
+            let t = Instant::now();
+            frame.begin(width, height);
+            painter.draw(&mut frame, &editor, window, 1.0);
+            let t1 = Instant::now();
+            frame.render();
+            draw += (t1 - t).as_secs_f64();
+            render += t1.elapsed().as_secs_f64();
+        }
+        let ms = |s: f64| s * 1000.0 / f64::from(frames);
+        println!(
+            "{label}: {:.2}ms/コマ (組み立て {:.2}ms + ピクセル化 {:.2}ms)",
+            ms(draw + render),
+            ms(draw),
+            ms(render)
+        );
+    }
+
+    #[test]
+    #[ignore = "計測用。release で手で走らせる"]
+    fn 描画時間() {
+        let window = Size::new(900.0, 700.0);
+        measure("等倍", "", window);
+        measure("gridwidth=4, 3zi", ":set gridwidth=4<CR>3zi", window);
+        measure(
+            "gridwidth=4, 3zi, 相対目盛り",
+            ":set gridwidth=4<CR>3zi:set ruler<CR>",
+            window,
+        );
+        measure("等倍, 1920x1080", "", Size::new(1920.0, 1080.0));
+        measure(
+            "gridwidth=4, 3zi, 1920x1080",
+            ":set gridwidth=4<CR>3zi",
+            Size::new(1920.0, 1080.0),
+        );
     }
 }

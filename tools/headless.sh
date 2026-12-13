@@ -6,8 +6,7 @@
 #   tools/drive.sh out i 6l @space @Escape     # あとは drive.sh で操作して撮る
 #   tools/headless.sh stop      # 両方止める
 #
-# GPU は lavapipe (CPU で動く Vulkan) で代える。flake が VINK_LAVAPIPE_ICD に
-# ICD の場所を入れてくれる。全体には効かせず、このスクリプトで起こす vink だけに渡す。
+# vink は CPU で描いて共有メモリ (wl_shm) で渡すので、GPU もそのドライバも要らない。
 #
 # 状態は $XDG_RUNTIME_DIR/vink-headless/ に置く。env に WAYLAND_DISPLAY と SWAYSOCK が
 # 書いてあり、drive.sh はこれがあればヘッドレスの sway を相手にする。
@@ -23,7 +22,6 @@ start() {
     echo "もう動いている。止めるなら $0 stop" >&2
     exit 1
   fi
-  : "${VINK_LAVAPIPE_ICD:?nix develop の中で動かすこと (VINK_LAVAPIPE_ICD が無い)}"
   local bin="${VINK_BIN:-$ROOT/target/debug/vink}"
   [ -x "$bin" ] || { echo "$bin が無い。先に cargo build" >&2; exit 1; }
 
@@ -57,11 +55,11 @@ EOF
   fi
   printf 'export WAYLAND_DISPLAY=%s\nexport SWAYSOCK=%s\n' "$display" "$sock" > "$STATE/env"
 
-  WAYLAND_DISPLAY="$display" VK_DRIVER_FILES="$VINK_LAVAPIPE_ICD" \
+  WAYLAND_DISPLAY="$display" \
     setsid "$bin" > "$STATE/vink.log" 2>&1 < /dev/null &
   echo $! > "$STATE/vink.pid"
 
-  # ウィンドウが出るまで待つ。lavapipe の初期化 (シェーダのコンパイル) に数秒かかる。
+  # ウィンドウが出るまで待つ。
   for _ in $(seq 100); do
     if SWAYSOCK="$sock" swaymsg -t get_tree 2>/dev/null | grep -q '"name": "vink"'; then
       echo "vink が起動した ($display)。ログは $STATE/vink.log"

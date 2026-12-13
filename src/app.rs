@@ -1,15 +1,17 @@
-//! winit のイベントループと vello レンダラの結線。
+//! winit のイベントループと描画の結線。
 //!
-//! ここはウィンドウシステムと GPU の面倒を見るだけで、編集の意味論は持たない。
+//! ここはウィンドウシステムの面倒を見るだけで、編集の意味論は持たない。
 //! キーは [`crate::input`] に、状態は [`crate::editor`] に、描画は [`crate::render`] に渡す。
+//!
+//! 絵は CPU で [`Frame`] に描き、softbuffer でウィンドウへそのまま転送する。GPU も
+//! サーフェスの構成も持たないので、GPU の無いマシンでも同じ経路で動く (§9 の描画バックエンド)。
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use vello::kurbo::Size;
-use vello::peniko::color::palette;
-use vello::util::{RenderContext, RenderSurface};
-use vello::wgpu::{self, CurrentSurfaceTexture};
-use vello::{AaConfig, Renderer, RendererOptions, Scene};
+use kurbo::Size;
+use softbuffer::{Context, Surface};
+use vello_cpu::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -19,16 +21,19 @@ use winit::window::{Window, WindowId};
 
 use crate::editor::Editor;
 use crate::input::from_winit;
-use crate::render::{self, Painter};
+use crate::render::{self, Frame, Painter};
 
 /// ウィンドウの初期サイズ (論理px)。既定のキャンバス 800x600 とステータスラインが収まる大きさ。
 const INITIAL_WINDOW: LogicalSize<u32> = LogicalSize::new(900, 700);
 
+/// 描画先の一辺の上限 (物理px)。vello_cpu の描画先は u16 で大きさを持つ。
+const MAX_SIDE: u32 = u16::MAX as u32;
+
+type WindowSurface = Surface<Arc<Window>, Arc<Window>>;
+
 enum RenderState {
     Active {
-        surface: Box<RenderSurface<'static>>,
-        /// 最小化などで面積が 0 になっている間は描画を止める。
-        drawable: bool,
+        surface: WindowSurface,
         window: Arc<Window>,
     },
     /// 中断中。再開時に使い回せるようウィンドウだけ保持する。
@@ -36,11 +41,8 @@ enum RenderState {
 }
 
 pub struct App {
-    context: RenderContext,
-    /// wgpu デバイスごとのレンダラ。
-    renderers: Vec<Option<Renderer>>,
     state: RenderState,
-    scene: Scene,
+    frame: Frame,
     painter: Painter,
     editor: Editor,
     modifiers: ModifiersState,
@@ -49,10 +51,9 @@ pub struct App {
 impl App {
     pub fn new(painter: Painter) -> Self {
         Self {
-            context: RenderContext::new(),
-            renderers: Vec::new(),
             state: RenderState::Suspended(None),
-            scene: Scene::new(),
+            // 大きさは最初の描画で合わせる。
+            frame: Frame::new(1, 1),
             painter,
             editor: Editor::default(),
             modifiers: ModifiersState::empty(),
@@ -77,17 +78,23 @@ impl App {
     }
 
     fn render(&mut self) {
-        let RenderState::Active {
-            surface,
-            drawable: true,
-            window,
-        } = &mut self.state
-        else {
+        let RenderState::Active { surface, window } = &mut self.state else {
             return;
         };
 
-        let width = surface.config.width;
-        let height = surface.config.height;
+        let size = window.inner_size();
+        let width = size.width.min(MAX_SIDE);
+        let height = size.height.min(MAX_SIDE);
+        // 最小化などで面積が 0 の間は描かない。
+        let (Some(nz_width), Some(nz_height)) = (NonZeroU32::new(width), NonZeroU32::new(height))
+        else {
+            return;
+        };
+        if let Err(error) = surface.resize(nz_width, nz_height) {
+            eprintln!("描画先の大きさを合わせられない: {error}");
+            return;
+        }
+
         let window_size = Size::new(f64::from(width), f64::from(height));
         let scale = window.scale_factor();
         // 表示領域が変われば可視範囲も変わる。ウィンドウの大きさを知っているのはここだけ
@@ -95,74 +102,33 @@ impl App {
         self.editor
             .set_view_area(render::canvas_area(window_size, scale), scale);
 
-        self.scene.reset();
+        // MAX_SIDE で抑えてあるので u16 に収まる。
+        self.frame.begin(width as u16, height as u16);
         self.painter
-            .draw(&mut self.scene, &self.editor, window_size, scale);
+            .draw(&mut self.frame, &self.editor, window_size, scale);
+        let pixmap = self.frame.render();
 
-        let device_handle = &self.context.devices[surface.dev_id];
-        // vello はサーフェスに直接描けないので、テクスチャに描いてから blit する。
-        self.renderers[surface.dev_id]
-            .as_mut()
-            .expect("レンダラが未初期化")
-            .render_to_texture(
-                &device_handle.device,
-                &device_handle.queue,
-                &self.scene,
-                &surface.target_view,
-                &vello::RenderParams {
-                    base_color: palette::css::BLACK,
-                    width,
-                    height,
-                    antialiasing_method: AaConfig::Msaa16,
-                },
-            )
-            .expect("テクスチャへの描画に失敗");
-
-        // `Suboptimal` は「表示はできるが構成が合っていない」で、テクスチャを伴う。
-        // ここで先にサーフェスを組み直すと、そのテクスチャを掴んだままサーフェスを
-        // 作り直すことになり wgpu の検証に落ちる。描いて present してから組み直す。
-        let (surface_texture, reconfigure) = match surface.surface.get_current_texture() {
-            CurrentSurfaceTexture::Success(texture) => (texture, false),
-            CurrentSurfaceTexture::Suboptimal(texture) => (texture, true),
-            CurrentSurfaceTexture::Outdated => {
-                self.context.configure_surface(surface);
-                window.request_redraw();
+        // 失敗しても次の打鍵で描き直せばよい。落とすほどのことではない。
+        let mut buffer = match surface.buffer_mut() {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                eprintln!("描画先を取得できない: {error}");
                 return;
             }
-            CurrentSurfaceTexture::Occluded | CurrentSurfaceTexture::Timeout => {
-                window.request_redraw();
-                return;
-            }
-            CurrentSurfaceTexture::Lost => panic!("サーフェスが失われた"),
-            CurrentSurfaceTexture::Validation => panic!("サーフェス取得で検証エラー"),
         };
-
-        let mut encoder =
-            device_handle
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Surface Blit"),
-                });
-        surface.blitter.copy(
-            &device_handle.device,
-            &mut encoder,
-            &surface.target_view,
-            &surface_texture
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default()),
-        );
-        device_handle.queue.submit([encoder.finish()]);
-        surface_texture.present();
-        // テクスチャを手放したので、ここなら安全に組み直せる。
-        if reconfigure {
-            self.context.configure_surface(surface);
-            window.request_redraw();
+        copy_to_buffer(pixmap, &mut buffer);
+        if let Err(error) = buffer.present() {
+            eprintln!("表示に失敗: {error}");
         }
-        let device_handle = &self.context.devices[surface.dev_id];
-        device_handle
-            .device
-            .poll(wgpu::PollType::Poll)
-            .expect("デバイスのポーリングに失敗");
+    }
+}
+
+/// 乗算済み RGBA を softbuffer の形式 (`0x00RRGGBB`) に詰め替える。
+///
+/// 背景を不透明で塗っているので、乗算済みでもそのままの値が色になる。
+fn copy_to_buffer(pixmap: &Pixmap, buffer: &mut [u32]) {
+    for (out, pixel) in buffer.iter_mut().zip(pixmap.data()) {
+        *out = u32::from(pixel.r) << 16 | u32::from(pixel.g) << 8 | u32::from(pixel.b);
     }
 }
 
@@ -183,30 +149,10 @@ impl ApplicationHandler for App {
             )
         });
 
-        let size = window.inner_size();
-        let surface = pollster::block_on(self.context.create_surface(
-            window.clone(),
-            size.width,
-            size.height,
-            wgpu::PresentMode::AutoVsync,
-        ))
-        .expect("サーフェスの生成に失敗");
-
-        self.renderers
-            .resize_with(self.context.devices.len(), || None);
-        self.renderers[surface.dev_id].get_or_insert_with(|| {
-            Renderer::new(
-                &self.context.devices[surface.dev_id].device,
-                RendererOptions::default(),
-            )
-            .expect("レンダラの生成に失敗")
-        });
-
-        self.state = RenderState::Active {
-            surface: Box::new(surface),
-            drawable: size.width != 0 && size.height != 0,
-            window,
-        };
+        let context = Context::new(window.clone()).expect("描画先の初期化に失敗");
+        let surface = Surface::new(&context, window.clone()).expect("描画先の生成に失敗");
+        window.request_redraw();
+        self.state = RenderState::Active { surface, window };
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -216,12 +162,7 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let RenderState::Active {
-            surface,
-            drawable,
-            window,
-        } = &mut self.state
-        else {
+        let RenderState::Active { window, .. } = &self.state else {
             return;
         };
         if window.id() != id {
@@ -230,13 +171,7 @@ impl ApplicationHandler for App {
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => {
-                *drawable = size.width != 0 && size.height != 0;
-                if *drawable {
-                    self.context
-                        .resize_surface(surface, size.width, size.height);
-                }
-            }
+            WindowEvent::Resized(_) => window.request_redraw(),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let window = window.clone();
@@ -251,5 +186,29 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.render(),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vello_cpu::color::PremulRgba8;
+
+    #[test]
+    fn ピクセルを_0rgb_に詰め替える() {
+        let mut pixmap = Pixmap::new(2, 1);
+        pixmap.set_pixel(
+            1,
+            0,
+            PremulRgba8 {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+                a: 0xff,
+            },
+        );
+        let mut buffer = [0xdead_beef; 2];
+        copy_to_buffer(&pixmap, &mut buffer);
+        assert_eq!(buffer, [0x0000_0000, 0x0012_3456]);
     }
 }
