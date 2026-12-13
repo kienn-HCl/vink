@@ -1,0 +1,5 @@
+# Windows (MSVC) では C ランタイムを実行ファイルに静的に組み込む。
+# 既定の動的リンクだと VCRUNTIME140.dll を探し、Visual C++ 再頒布可能パッケージの
+# 入っていないマシンでは起動すらできない (v0.1.1 / v0.2.0-rc.1 で実際に起きた)。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
