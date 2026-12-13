@@ -257,6 +257,60 @@ impl Object {
         }
     }
 
+    /// 注目点 (§4.1 の `F`)。図形どうしを繋ぐときに狙う点で、キャンバス座標で返す。
+    ///
+    /// - パス: 各頂点と各線分の中点。頂点を先に並べる (ヒントのラベルは先頭ほど打ちやすい
+    ///   文字になり、繋ぐ先は中点より端点のほうが多いため)。閉じたパスの閉じる辺も数える
+    /// - 矩形: 4つの角、4辺の中点、中心。回転した矩形では回転後の位置
+    /// - 楕円: 四分点4つ (自分の軸の右・下・左・上) と中心。回転した楕円では回転後の位置
+    ///
+    /// 格子からは外れうる。丸めるのは呼び出し側の仕事ではない (着地は丸めない、§3.2)。
+    pub fn snap_points(&self) -> Vec<Point> {
+        match &self.shape {
+            Shape::Path(path) => {
+                let mut vertices: Vec<Point> = Vec::new();
+                let mut midpoints = Vec::new();
+                for segment in path.segments() {
+                    let (start, end) = (segment.start(), segment.end());
+                    for point in [start, end] {
+                        if !vertices.contains(&point) {
+                            vertices.push(point);
+                        }
+                    }
+                    if start != end {
+                        midpoints.push(segment.eval(0.5));
+                    }
+                }
+                vertices.extend(midpoints);
+                vertices
+            }
+            Shape::Rect(rect) => {
+                let corners = rect.corners();
+                let mut points = corners.to_vec();
+                for i in 0..4 {
+                    points.push(corners[i].midpoint(corners[(i + 1) % 4]));
+                }
+                points.push(rect.center());
+                points
+            }
+            Shape::Ellipse(ellipse) => {
+                let (radii, rotation) = ellipse.radii_and_rotation();
+                let center = ellipse.center();
+                let rotate = Affine::rotate(rotation);
+                [
+                    Vec2::new(radii.x, 0.0),
+                    Vec2::new(0.0, radii.y),
+                    Vec2::new(-radii.x, 0.0),
+                    Vec2::new(0.0, -radii.y),
+                ]
+                .into_iter()
+                .map(|offset| center + (rotate * offset.to_point()).to_vec2())
+                .chain([center])
+                .collect()
+            }
+        }
+    }
+
     /// 点から図形までの距離。カーソル直下の判定に使う (§3.2)。
     ///
     /// 線の上に乗っているかを見たいので、塗りの内側かどうかではなく
@@ -791,5 +845,112 @@ mod anchor_tests {
         path.move_to(Point::new(8.0, 16.0));
         path.line_to(Point::new(24.0, 16.0));
         assert_matches_path_start(Shape::Path(path));
+    }
+}
+
+#[cfg(test)]
+mod snap_point_tests {
+    use super::*;
+
+    fn object(shape: Shape) -> Object {
+        Object {
+            id: ObjectId(0),
+            shape,
+            style: Style::default(),
+        }
+    }
+
+    fn close(a: Point, b: Point) -> bool {
+        (a - b).hypot() < 1e-9
+    }
+
+    #[test]
+    fn パスは頂点のあとに各線分の中点() {
+        let mut path = BezPath::new();
+        path.move_to(Point::new(0.0, 0.0));
+        path.line_to(Point::new(16.0, 0.0));
+        path.line_to(Point::new(16.0, 8.0));
+        assert_eq!(
+            object(Shape::Path(path)).snap_points(),
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(16.0, 0.0),
+                Point::new(16.0, 8.0),
+                Point::new(8.0, 0.0),
+                Point::new(16.0, 4.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn 閉じたパスは閉じる辺の中点も数え始点を重ねない() {
+        let mut path = BezPath::new();
+        path.move_to(Point::new(0.0, 0.0));
+        path.line_to(Point::new(16.0, 0.0));
+        path.line_to(Point::new(16.0, 16.0));
+        path.close_path();
+        let points = object(Shape::Path(path)).snap_points();
+        assert_eq!(points.len(), 6, "{points:?}");
+        assert!(points.contains(&Point::new(8.0, 8.0)), "閉じる辺の中点");
+    }
+
+    #[test]
+    fn 矩形は角と辺の中点と中心() {
+        let points = object(Shape::rect(Rect::new(0.0, 0.0, 32.0, 16.0))).snap_points();
+        assert_eq!(
+            points,
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(32.0, 0.0),
+                Point::new(32.0, 16.0),
+                Point::new(0.0, 16.0),
+                Point::new(16.0, 0.0),
+                Point::new(32.0, 8.0),
+                Point::new(16.0, 16.0),
+                Point::new(0.0, 8.0),
+                Point::new(16.0, 8.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn 回転した矩形の注目点は回転後の位置() {
+        let rect = RotatedRect::new(Rect::new(0.0, 0.0, 32.0, 16.0), 0.5);
+        let object = object(Shape::Rect(rect));
+        let points = object.snap_points();
+        for (point, expected) in points.iter().zip(rect.corners()) {
+            assert!(close(*point, expected));
+        }
+        // 角と辺の中点は輪郭の上、中心は回しても動かない
+        for point in &points[..8] {
+            assert!(object.distance_to(*point) < 1e-6, "{point:?}");
+        }
+        assert!(close(points[8], Point::new(16.0, 8.0)));
+    }
+
+    #[test]
+    fn 楕円は四分点と中心で回転に追従する() {
+        for rotation in [0.0_f64, 0.4, -1.1] {
+            let ellipse = Ellipse::new(Point::new(100.0, 80.0), Vec2::new(40.0, 24.0), rotation);
+            let object = object(Shape::Ellipse(ellipse));
+            let points = object.snap_points();
+            assert_eq!(points.len(), 5);
+            for point in &points[..4] {
+                assert!(object.distance_to(*point) < 0.2, "{rotation}: {point:?}");
+            }
+            assert!(close(points[4], Point::new(100.0, 80.0)));
+            // 右の四分点は代表点と同じ (どちらも自分の軸の右端)
+            assert!(close(points[0], object.anchor()), "{rotation}");
+            // 右と左、下と上は中心について対称
+            assert!(close(points[0].midpoint(points[2]), points[4]));
+            assert!(close(points[1].midpoint(points[3]), points[4]));
+        }
+        // 回さなければ下は y が大きい側 (画面の下)
+        let flat = object(Shape::Ellipse(Ellipse::new(
+            Point::new(100.0, 80.0),
+            Vec2::new(40.0, 24.0),
+            0.0,
+        )));
+        assert!(close(flat.snap_points()[1], Point::new(100.0, 104.0)));
     }
 }

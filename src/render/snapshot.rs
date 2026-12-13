@@ -115,3 +115,9 @@ fn 描いて塗って目盛りを出す() {
 fn 拡大して補完候補を出す() {
     assert_snapshot("zoom_complete", "i6l3j<Space><Esc>2zi:set <Tab>");
 }
+
+/// 矩形の注目点にヒントを出す (`F`)。ラベルと、指す点の印が入る。
+#[test]
+fn 注目点のヒントを出す() {
+    assert_snapshot("point_hints", "iR8l5j<Space><Esc>F");
+}

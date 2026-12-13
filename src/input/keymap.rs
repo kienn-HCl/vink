@@ -49,8 +49,20 @@ pub struct ModeMap {
 impl ModeMap {
     /// `(vim風記法, 束縛)` の並びから表を作る。
     pub fn from_pairs(pairs: &[(&str, Bind)]) -> Result<Self, KeymapError> {
+        Self::from_tables(&[pairs])
+    }
+
+    /// 複数の表を重ねて1つの表を作る。共通の表とモード固有の表を合わせるのに使う。
+    ///
+    /// 同じキー列が2つの表に現れたらエラーにする。黙って後勝ちにすると、モード固有の
+    /// 表が共通の移動を気づかないうちに潰してしまう。
+    pub fn from_tables(tables: &[&[(&str, Bind)]]) -> Result<Self, KeymapError> {
         let mut map = Self::default();
-        for (notation, bind) in pairs {
+        for (notation, bind) in tables.iter().copied().flatten() {
+            let keys = Key::parse_seq(notation).map_err(KeymapError::Key)?;
+            if map.binds.contains_key(&keys) {
+                return Err(KeymapError::Duplicate((*notation).to_owned()));
+            }
             map.insert(notation, bind.clone())?;
         }
         Ok(map)
@@ -106,9 +118,17 @@ impl Keymap {
     /// 文字入力そのものを受け取るので、キーマップ表を持たない。
     pub fn build_default() -> Result<Self, KeymapError> {
         let mut modes = HashMap::new();
-        modes.insert(Mode::Normal, ModeMap::from_pairs(NORMAL_MODE)?);
-        modes.insert(Mode::Draw, ModeMap::from_pairs(DRAW_MODE)?);
-        modes.insert(Mode::Visual, ModeMap::from_pairs(VISUAL_MODE)?);
+        // 移動とビュー操作はどのモードでも同じ意味なので、共通の表を各モードに足す (§4.1)。
+        // 変形中だけは hjkl が量の指定になるので足さない。
+        modes.insert(
+            Mode::Normal,
+            ModeMap::from_tables(&[MOVEMENT, NORMAL_MODE])?,
+        );
+        modes.insert(Mode::Draw, ModeMap::from_tables(&[MOVEMENT, DRAW_MODE])?);
+        modes.insert(
+            Mode::Visual,
+            ModeMap::from_tables(&[MOVEMENT, VISUAL_MODE])?,
+        );
         modes.insert(Mode::Transform, ModeMap::from_pairs(TRANSFORM_MODE)?);
         Ok(Self {
             modes,
@@ -136,11 +156,16 @@ impl Default for Keymap {
     }
 }
 
-/// ノーマルモードの割り当て (§4.1)。
+/// どのモードでも同じ意味を持つ移動とビュー操作 (§4.1)。ノーマル・ビジュアル・ドローの
+/// 表に足す。
 ///
-/// 未収録: `a` `o` `c` (ドローモードの他の入り方)。
-/// 意味が確定していない段階で仮の束縛を置くと誤った意味を固定するため、あえて空けている。
-const NORMAL_MODE: &[(&str, Bind)] = &[
+/// モーションはどのモードでも「ただ移動する」だけで副作用を持たない。違いはモードの側に
+/// あり、ビジュアルでは通った経路が選択に積まれ、ドローでは候補がカーソルに追従する。
+/// ヒント (`f`) もジャンプリストもビュー操作もカーソルか表示を動かすだけなので、ここに置く。
+///
+/// ドローモードの大文字は図形の種類 (`P` `R` `E`) に使うので、ここに大文字を足すときは
+/// 衝突しないか確かめる (§9)。衝突すれば構築時に [`KeymapError::Duplicate`] になる。
+const MOVEMENT: &[(&str, Bind)] = &[
     // モーション
     ("h", Bind::Motion(MotionKind::Left)),
     ("j", Bind::Motion(MotionKind::Down)),
@@ -152,6 +177,7 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("G", Bind::Motion(MotionKind::ColumnEnd)),
     ("0", Bind::Motion(MotionKind::LineStart)),
     ("$", Bind::Motion(MotionKind::LineEnd)),
+    ("|", Bind::Motion(MotionKind::ToColumn)),
     // 画面に対する移動。キャンバスではなく見えている範囲で決まる (§4.1)。
     ("H", Bind::Motion(MotionKind::ScreenTop)),
     ("M", Bind::Motion(MotionKind::ScreenMiddleRow)),
@@ -159,6 +185,33 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("g0", Bind::Motion(MotionKind::ScreenLeft)),
     ("gm", Bind::Motion(MotionKind::ScreenMiddleColumn)),
     ("g$", Bind::Motion(MotionKind::ScreenRight)),
+    // オブジェクトへのヒントジャンプ (§4.1)。ビジュアルでは選択への個別追加になる。
+    ("f", Bind::Simple(SimpleAction::Hint)),
+    // カーソル直下のオブジェクトの注目点へのヒントジャンプ (§4.1)。ドローモードで
+    // 既存の図形の角や端点へ繋ぐのに使う。
+    ("F", Bind::Simple(SimpleAction::PointHint)),
+    // ジャンプリスト (§4.1)。
+    (
+        "<C-o>",
+        Bind::Simple(SimpleAction::Jump(JumpDirection::Back)),
+    ),
+    (
+        "<C-i>",
+        Bind::Simple(SimpleAction::Jump(JumpDirection::Forward)),
+    ),
+    // ビュー操作と表示の切り替え。どちらも `z` 接頭辞 (§4.1)。
+    ("zz", Bind::Simple(SimpleAction::View(ViewAction::Center))),
+    ("zi", Bind::Simple(SimpleAction::View(ViewAction::ZoomIn))),
+    ("zo", Bind::Simple(SimpleAction::View(ViewAction::ZoomOut))),
+    ("zr", Bind::Simple(SimpleAction::Toggle(Display::Ruler))),
+    ("zg", Bind::Simple(SimpleAction::Toggle(Display::Grid))),
+];
+
+/// ノーマルモードの割り当て (§4.1)。
+///
+/// 未収録: `a` `o` `c` (ドローモードの他の入り方)。
+/// 意味が確定していない段階で仮の束縛を置くと誤った意味を固定するため、あえて空けている。
+const NORMAL_MODE: &[(&str, Bind)] = &[
     // オペレータ
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
@@ -193,16 +246,6 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("u", Bind::Simple(SimpleAction::Undo)),
     ("<C-r>", Bind::Simple(SimpleAction::Redo)),
     (".", Bind::Simple(SimpleAction::Repeat)),
-    ("f", Bind::Simple(SimpleAction::Hint)),
-    // ジャンプリスト (§4.1)。
-    (
-        "<C-o>",
-        Bind::Simple(SimpleAction::Jump(JumpDirection::Back)),
-    ),
-    (
-        "<C-i>",
-        Bind::Simple(SimpleAction::Jump(JumpDirection::Forward)),
-    ),
     ("q", Bind::Simple(SimpleAction::MacroRecord)),
     ("@", Bind::Simple(SimpleAction::MacroPlay)),
     // モード遷移
@@ -211,12 +254,6 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("v", Bind::Simple(SimpleAction::VisualTouch)),
     ("<C-v>", Bind::Simple(SimpleAction::VisualBlock)),
     ("gv", Bind::Simple(SimpleAction::RestoreSelection)),
-    // ビュー操作と表示の切り替え。どちらも `z` 接頭辞 (§4.1)。
-    ("zz", Bind::Simple(SimpleAction::View(ViewAction::Center))),
-    ("zi", Bind::Simple(SimpleAction::View(ViewAction::ZoomIn))),
-    ("zo", Bind::Simple(SimpleAction::View(ViewAction::ZoomOut))),
-    ("zr", Bind::Simple(SimpleAction::Toggle(Display::Ruler))),
-    ("zg", Bind::Simple(SimpleAction::Toggle(Display::Grid))),
 ];
 
 /// 変形中の割り当て (§4.1)。量の指定と確定だけ。
@@ -241,26 +278,10 @@ const TRANSFORM_MODE: &[(&str, Bind)] = &[
 
 /// ビジュアルモードの割り当て (§4.3)。
 ///
-/// モーションはノーマルモードと同じ。違うのは、通った経路が掠めたオブジェクトが
-/// 選択に積まれること (`v`) と、オペレータが目的語を取らずに即実行されることだけ。
-/// オペレータの即実行はパーサが引き受ける。
+/// モーションは共通の表 ([`MOVEMENT`]) から来る。違うのは、通った経路が掠めた
+/// オブジェクトが選択に積まれること (`v`) と、オペレータが目的語を取らずに即実行される
+/// ことだけ。オペレータの即実行はパーサが引き受ける。
 const VISUAL_MODE: &[(&str, Bind)] = &[
-    ("h", Bind::Motion(MotionKind::Left)),
-    ("j", Bind::Motion(MotionKind::Down)),
-    ("k", Bind::Motion(MotionKind::Up)),
-    ("l", Bind::Motion(MotionKind::Right)),
-    ("w", Bind::Motion(MotionKind::NextObject)),
-    ("b", Bind::Motion(MotionKind::PrevObject)),
-    ("gg", Bind::Motion(MotionKind::ColumnStart)),
-    ("G", Bind::Motion(MotionKind::ColumnEnd)),
-    ("0", Bind::Motion(MotionKind::LineStart)),
-    ("$", Bind::Motion(MotionKind::LineEnd)),
-    ("H", Bind::Motion(MotionKind::ScreenTop)),
-    ("M", Bind::Motion(MotionKind::ScreenMiddleRow)),
-    ("L", Bind::Motion(MotionKind::ScreenBottom)),
-    ("g0", Bind::Motion(MotionKind::ScreenLeft)),
-    ("gm", Bind::Motion(MotionKind::ScreenMiddleColumn)),
-    ("g$", Bind::Motion(MotionKind::ScreenRight)),
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
     (
@@ -283,7 +304,6 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
         "R",
         Bind::Simple(SimpleAction::Transform(TransformVerb::RotateAtCenter)),
     ),
-    ("f", Bind::Simple(SimpleAction::Hint)),
     // 選択を持ったままコマンドラインへ。`:fill` などが選択集合を対象にする (§4.3)。
     (":", Bind::Simple(SimpleAction::EnterMode(Mode::Command))),
     ("<Esc>", Bind::Simple(SimpleAction::CancelVisual)),
@@ -291,18 +311,16 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
 
 /// ドローモードの割り当て (§4.2、頂点方式)。
 ///
-/// hjkl はノーマルモードと同じモーションで、意味も同じ「ただの移動」。
+/// モーションは共通の表 ([`MOVEMENT`]) から来て、意味もノーマルと同じ「ただの移動」。
 /// 線を確定するのは `Space` (頂点を打つ) だけで、移動と編集が分離している。
-/// 縦横の移動を合成してから打てば斜め線になる。
+/// 縦横の移動を合成してから打てば斜め線になる。`w` `b` `f` で既存の図形へ飛んでから
+/// 打てば、その点に繋がる。
 ///
-/// `P` `R` `E` は次に確定するものの種類を変えるだけで、点は置かない。
+/// `P` `R` `E` は次に確定するものの種類を変えるだけで、点は置かない。ドローモードで
+/// 独自に割り当てる大文字は図形の種類に使う (§9)。
 ///
 /// 未収録: `~` または `B` でのベジェ化 (§8)。
 const DRAW_MODE: &[(&str, Bind)] = &[
-    ("h", Bind::Motion(MotionKind::Left)),
-    ("j", Bind::Motion(MotionKind::Down)),
-    ("k", Bind::Motion(MotionKind::Up)),
-    ("l", Bind::Motion(MotionKind::Right)),
     ("<Space>", Bind::Simple(SimpleAction::PlaceVertex)),
     ("<BS>", Bind::Simple(SimpleAction::UndoVertex)),
     ("<CR>", Bind::Simple(SimpleAction::FinishAndContinue)),
@@ -322,6 +340,8 @@ pub enum KeymapError {
     Empty,
     /// 他の割り当てと接頭辞関係にある。
     Ambiguous(String),
+    /// 同じキー列が重ねた表の両方にある。
+    Duplicate(String),
 }
 
 impl std::fmt::Display for KeymapError {
@@ -330,6 +350,7 @@ impl std::fmt::Display for KeymapError {
             Self::Key(e) => write!(f, "キー記法が不正: {e}"),
             Self::Empty => f.write_str("キー列が空"),
             Self::Ambiguous(s) => write!(f, "他の割り当てと接頭辞関係にあり曖昧: {s}"),
+            Self::Duplicate(s) => write!(f, "同じキー列が2つの表にある: {s}"),
         }
     }
 }
@@ -375,8 +396,53 @@ mod tests {
             keymap.mode(Mode::Draw).lookup(&keys("<CR>")),
             Lookup::Bound(Bind::Simple(SimpleAction::FinishAndContinue))
         );
-        // ノーマルモード専用の割り当ては引けない
-        assert_eq!(keymap.mode(Mode::Draw).lookup(&keys("gg")), Lookup::None);
+        // ノーマルモード専用の編集は引けない
+        for other in ["d", "x", "u", "p", "m", "."] {
+            assert_eq!(
+                keymap.mode(Mode::Draw).lookup(&keys(other)),
+                Lookup::None,
+                "{other}"
+            );
+        }
+        // 大文字は図形の種類 (§9)。ノーマルの `P` (ペースト) や `R` (回転) とは別物
+        assert_eq!(
+            keymap.mode(Mode::Draw).lookup(&keys("R")),
+            Lookup::Bound(Bind::Simple(SimpleAction::SetDrawKind(DrawKind::Rect)))
+        );
+    }
+
+    #[test]
+    fn 移動とビュー操作はノーマルとビジュアルとドローで共通() {
+        // モーションはどのモードでも「ただ移動する」(§4.1)。作図中にズームや跳躍が
+        // 黙って無視されないよう、同じ表を各モードに足している。
+        let keymap = Keymap::default();
+        for (notation, _) in MOVEMENT {
+            let expected = keymap.mode(Mode::Normal).lookup(&keys(notation));
+            assert!(matches!(expected, Lookup::Bound(_)), "{notation}");
+            for mode in [Mode::Visual, Mode::Draw] {
+                assert_eq!(
+                    keymap.mode(mode).lookup(&keys(notation)),
+                    expected,
+                    "{mode:?} {notation}"
+                );
+            }
+        }
+        // 変形中は hjkl が量の指定なので、共通の表は足さない
+        assert_eq!(
+            keymap.mode(Mode::Transform).lookup(&keys("zi")),
+            Lookup::None
+        );
+    }
+
+    #[test]
+    fn 重ねた表に同じキー列があれば拒否する() {
+        // モード固有の表が共通の移動を黙って潰さないように。
+        let common: &[(&str, Bind)] = &[("G", Bind::Motion(MotionKind::ColumnEnd))];
+        let mode: &[(&str, Bind)] = &[("G", Bind::Simple(SimpleAction::Repeat))];
+        assert!(matches!(
+            ModeMap::from_tables(&[common, mode]),
+            Err(KeymapError::Duplicate(_))
+        ));
     }
 
     #[test]

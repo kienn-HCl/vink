@@ -9,7 +9,7 @@ use kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
 
 use crate::cmdline::CommandLine;
 use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
-use crate::hint::{self, Hint, HintOutcome, HintState};
+use crate::hint::{HintOutcome, HintState, HintTarget};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
 use crate::input::{
@@ -112,7 +112,7 @@ enum AwaitingRegister {
 enum PendingInput {
     /// `q` / `@` の直後。次の打鍵がレジスタ名になる。
     Register(AwaitingRegister),
-    /// `f` のヒント表示中。打鍵はラベルの入力になる。
+    /// `f` / `F` のヒント表示中。打鍵はラベルの入力になる。
     Hint(HintState),
 }
 
@@ -412,8 +412,14 @@ impl Editor {
         match self.parser.feed(key, mode) {
             Outcome::Action(action) => self.run(action),
             // 変形中の表にない打鍵は黙って捨てず、確定の仕方を案内する。
-            Outcome::Unbound if mode == Mode::Transform => Err(TRANSFORM_IN_PROGRESS.into()),
-            _ => DONE,
+            Outcome::Unbound(_) if mode == Mode::Transform => Err(TRANSFORM_IN_PROGRESS.into()),
+            // 溜めた入力が無いときの ESC は「念のため押す」もので、知らせると煩い。
+            // 溜めた入力があれば ESC はパーサが破棄に使うので、ここに来るのはその場合だけ。
+            Outcome::Unbound(_) if key == Key::special(KeyCode::Esc) => DONE,
+            // 割り当ての無いキーは黙って捨てず知らせる。接頭辞の途中 (`z` だけ) は
+            // `Pending` なので出ない。マクロの再生はここで止まる (vim の beep と同じ)。
+            Outcome::Unbound(keys) => Err(format!("no mapping: {keys}").into()),
+            Outcome::Pending | Outcome::Cancelled => DONE,
         }
     }
 
@@ -499,6 +505,7 @@ impl Editor {
             SimpleAction::Transform(verb) => self.start_transform(verb)?,
             SimpleAction::Repeat => return self.repeat_last_edit(),
             SimpleAction::Hint => return self.start_hint(),
+            SimpleAction::PointHint => return self.start_point_hint(),
             SimpleAction::MacroRecord => return self.toggle_macro_record(),
             SimpleAction::MacroPlay => {
                 self.pending = Some(PendingInput::Register(AwaitingRegister::Play { count }));
@@ -509,7 +516,7 @@ impl Editor {
         DONE
     }
 
-    // --- ヒントジャンプ (§4.1 の `f`) ---
+    // --- ヒントジャンプ (§4.1 の `f` `F`) ---
 
     /// 表示中のヒント。描画に使う。
     pub fn hints(&self) -> Option<&HintState> {
@@ -524,24 +531,37 @@ impl Editor {
     /// グリッド交点は対象にしない。規則的に並んでいるので、相対目盛りを見て
     /// `15j` のように数えて動けば足りる (§9)。
     fn start_hint(&mut self) -> RunResult {
-        let objects: Vec<(ObjectId, Point)> = self
+        let objects: Vec<(Point, HintTarget)> = self
             .document
             .objects_in_z_order()
-            .map(|object| (object.id, object.anchor()))
+            .map(|object| (object.anchor(), HintTarget::Object(object.id)))
             .collect();
         if objects.is_empty() {
             return Err("no objects to jump to".into());
         }
-        let hints = hint::labels(objects.len())
+        self.pending = Some(PendingInput::Hint(HintState::labeled(objects)));
+        DONE
+    }
+
+    /// `F` — カーソル直下のオブジェクトの注目点へのヒントジャンプ (§4.1)。
+    ///
+    /// 小文字の `f` がオブジェクトのあいだを飛ぶのに対し、オブジェクトの中を飛ぶ。
+    /// 図形どうしを角や端点や中心で繋ぐための道具で、ドローモードでも効く。
+    /// 注目点の種類は図形ごとに決まる ([`Object::snap_points`])。
+    fn start_point_hint(&mut self) -> RunResult {
+        let z = self.resolve(TargetPolicy::UnderCursor)?[0];
+        let points: Vec<(Point, HintTarget)> = self
+            .document
+            .object_at_z(z)
+            .map(Object::snap_points)
+            .unwrap_or_default()
             .into_iter()
-            .zip(objects)
-            .map(|(label, (id, at))| Hint {
-                label,
-                at,
-                target: id,
-            })
+            .map(|point| (point, HintTarget::Point(point)))
             .collect();
-        self.pending = Some(PendingInput::Hint(HintState::new(hints)));
+        if points.is_empty() {
+            return Err("no points to jump to".into());
+        }
+        self.pending = Some(PendingInput::Hint(HintState::labeled(points)));
         DONE
     }
 
@@ -559,26 +579,42 @@ impl Editor {
         match state.feed(c) {
             HintOutcome::Pending => self.pending = Some(PendingInput::Hint(state)),
             HintOutcome::NoMatch => return Err("no such hint".into()),
-            HintOutcome::Chosen(id) => self.take_hint(id),
+            HintOutcome::Chosen(target) => self.take_hint(target),
         }
         DONE
     }
 
-    /// 選ばれたオブジェクトへ移る。
+    /// 選ばれたものへ移る。
     ///
-    /// ビジュアルモードでは選択への個別追加になる (§4.3)。
-    fn take_hint(&mut self, id: ObjectId) {
-        if let Some(visual) = self.visual_mut() {
-            if !visual.selection.contains(&id) {
-                visual.selection.push(id);
+    /// `f` で選んだオブジェクトは、ビジュアルモードでは選択への個別追加になる (§4.3)。
+    /// `F` で選んだ点へはどのモードでも飛ぶ。ビジュアルでは動いた経路が普通の
+    /// モーションと同じく選択に効く。
+    fn take_hint(&mut self, target: HintTarget) {
+        let to = match target {
+            HintTarget::Object(id) => {
+                if let Some(visual) = self.visual_mut() {
+                    if !visual.selection.contains(&id) {
+                        visual.selection.push(id);
+                    }
+                    return;
+                }
+                let Some(anchor) = self.document.object_by_id(id).map(Object::anchor) else {
+                    return;
+                };
+                anchor
             }
-            return;
+            HintTarget::Point(point) => point,
+        };
+        // 跳躍の着地は丸めない (§3.2)。格子から外れた角や中点にもぴったり載る。
+        let to = self.clamp_to_canvas(to);
+        if self.mode() == Mode::Visual {
+            self.extend_selection_along(&[to]);
         }
-        if let Some(anchor) = self.document.object_by_id(id).map(Object::anchor) {
-            // ヒントは画面の端から端まで飛ぶので、モーション以上に戻りたくなる (§4.1)。
+        // ヒントは画面の端から端まで飛ぶので、モーション以上に戻りたくなる (§4.1)。
+        if to != self.cursor {
             self.jumps.record(self.cursor);
-            self.cursor = self.clamp_to_canvas(anchor);
         }
+        self.cursor = to;
     }
 
     // --- カーソル移動 (§3.2, §3.3) ---

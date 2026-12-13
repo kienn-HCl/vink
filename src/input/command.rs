@@ -24,14 +24,16 @@ pub enum MotionKind {
     NextObject,
     /// `b` — 前のオブジェクトへ。
     PrevObject,
-    /// `gg` — 現在列(現在のx座標)の上端。
+    /// `gg` — 現在列(現在のx座標)の上端。カウント付きの `{N}gg` はグリッドの N 行目。
     ColumnStart,
-    /// `G` — 現在列(現在のx座標)の下端。
+    /// `G` — 現在列(現在のx座標)の下端。カウント付きの `{N}G` はグリッドの N 行目。
     ColumnEnd,
     /// `0` — 現在行(現在のy座標)の左端。
     LineStart,
     /// `$` — 現在行(現在のy座標)の右端。
     LineEnd,
+    /// `|` — グリッドの N 列目 (vim の桁移動)。カウント無しは 0 列目 (左端)。
+    ToColumn,
     /// `H` — 表示領域の上端。
     ScreenTop,
     /// `M` — 表示領域の中央の行。
@@ -47,28 +49,25 @@ pub enum MotionKind {
 }
 
 impl MotionKind {
-    /// カウントを取らないモーション (端へ飛ぶもの全部) かどうか。
+    /// カウントを適用して確定したモーションにする。`count` は打たれたカウントで、
+    /// 打たれていなければ `None`。
     ///
-    /// これらに前置されたカウントは捨てる。vim の `10gg` や `3H` 相当を
-    /// 導入するかは未定 (§9)。
-    pub fn ignores_count(self) -> bool {
-        !matches!(
-            self,
-            Self::Left | Self::Right | Self::Up | Self::Down | Self::NextObject | Self::PrevObject
-        )
-    }
-
-    /// カウントを適用して確定したモーションにする。
-    pub fn with_count(self, count: u32) -> Motion {
+    /// 相対的に動くもの (hjkl と `w` `b`) はカウントを倍数に取り、無ければ 1。
+    /// `gg` `G` はカウントがあれば N 行目へ、無ければ端へ飛ぶ (vim の `{N}G` と
+    /// `G` の関係)。`|` はカウントを列番号に取る。それ以外の端へ飛ぶもの (`0` `$`
+    /// `H` `M` `L` `g0` `gm` `g$`) はカウントを捨てる (§9)。
+    pub fn with_count(self, count: Option<u32>) -> Motion {
+        let times = count.unwrap_or(1);
         match self {
-            Self::Left => Motion::Left(count),
-            Self::Down => Motion::Down(count),
-            Self::Up => Motion::Up(count),
-            Self::Right => Motion::Right(count),
-            Self::NextObject => Motion::NextObject(count),
-            Self::PrevObject => Motion::PrevObject(count),
-            Self::ColumnStart => Motion::ColumnStart,
-            Self::ColumnEnd => Motion::ColumnEnd,
+            Self::Left => Motion::Left(times),
+            Self::Down => Motion::Down(times),
+            Self::Up => Motion::Up(times),
+            Self::Right => Motion::Right(times),
+            Self::NextObject => Motion::NextObject(times),
+            Self::PrevObject => Motion::PrevObject(times),
+            Self::ColumnStart => count.map_or(Motion::ColumnStart, Motion::Row),
+            Self::ColumnEnd => count.map_or(Motion::ColumnEnd, Motion::Row),
+            Self::ToColumn => Motion::Column(count.unwrap_or(0)),
             Self::LineStart => Motion::LineStart,
             Self::LineEnd => Motion::LineEnd,
             Self::ScreenTop => Motion::ScreenTop,
@@ -94,6 +93,11 @@ pub enum Motion {
     ColumnEnd,
     LineStart,
     LineEnd,
+    /// `{N}gg` / `{N}G` — x を保ったまま、グリッドの N 行目 (y = N × グリッド幅) へ。
+    /// 0 始まりで、`{N}G` は `gg{N}j` と同じ所に着く (§9)。
+    Row(u32),
+    /// `{N}|` — y を保ったまま、グリッドの N 列目 (x = N × グリッド幅) へ。0 始まり。
+    Column(u32),
     ScreenTop,
     ScreenMiddleRow,
     ScreenBottom,
@@ -175,6 +179,8 @@ pub enum SimpleAction {
     Transform(TransformVerb),
     /// `f` — オブジェクトへのヒントジャンプを始める (§4.1)。
     Hint,
+    /// `F` — カーソル直下のオブジェクトの注目点へのヒントジャンプを始める (§4.1)。
+    PointHint,
     /// `gv` — 直前の選択を復元してビジュアルモードへ戻る (§4.3)。
     RestoreSelection,
     /// `zr` `zg` — 表示の切り替え (§4.1)。`:set ruler!` `:set grid!` と同じ。
