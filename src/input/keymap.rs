@@ -187,6 +187,9 @@ const MOVEMENT: &[(&str, Bind)] = &[
     ("g$", Bind::Motion(MotionKind::ScreenRight)),
     // オブジェクトへのヒントジャンプ (§4.1)。ビジュアルでは選択への個別追加になる。
     ("f", Bind::Simple(SimpleAction::Hint)),
+    // カーソル直下のオブジェクトの注目点へのヒントジャンプ (§4.1)。ドローモードで
+    // 既存の図形の角や端点へ繋ぐのに使う。
+    ("F", Bind::Simple(SimpleAction::PointHint)),
     // ジャンプリスト (§4.1)。
     (
         "<C-o>",

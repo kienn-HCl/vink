@@ -1,8 +1,8 @@
-//! ヒントジャンプのラベル生成と状態 (仕様書 §4.1 の `f`)。
+//! ヒントジャンプのラベル生成と状態 (仕様書 §4.1 の `f` と `F`)。
 //!
-//! 対象はオブジェクトのみ。グリッド交点は規則的に並んでいるので、相対目盛りを見て
-//! `15j` のように数えて動けば足りる (§9)。ヒントは不規則な位置にあるものを
-//! 直接指すための道具。
+//! `f` はオブジェクトを、`F` はカーソル直下のオブジェクトの注目点を指す。グリッド交点は
+//! 対象にしない。規則的に並んでいるので、相対目盛りを見て `15j` のように数えて動けば
+//! 足りる (§9)。ヒントは不規則な位置にあるものを直接指すための道具。
 
 use kurbo::Point;
 
@@ -37,14 +37,23 @@ pub fn labels(count: usize) -> Vec<String> {
         .collect()
 }
 
+/// ラベルが指すもの。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HintTarget {
+    /// `f` — オブジェクト。飛ぶ先はその代表点。
+    Object(ObjectId),
+    /// `F` — 注目点。飛ぶ先はその点そのもの。
+    Point(Point),
+}
+
 /// ラベルを付けた候補ひとつ。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hint {
     pub label: String,
     /// ラベルを描く位置 (キャンバス座標)。
     pub at: Point,
-    /// このラベルが指すオブジェクト。
-    pub target: ObjectId,
+    /// このラベルが指すもの。
+    pub target: HintTarget,
 }
 
 /// ヒント表示中の状態。
@@ -61,6 +70,17 @@ impl HintState {
             hints,
             typed: String::new(),
         }
+    }
+
+    /// 候補 (ラベルを描く位置と指すもの) に、並んだ順にラベルを振る。
+    /// 先頭ほど打ちやすい文字になる。
+    pub fn labeled(candidates: Vec<(Point, HintTarget)>) -> Self {
+        let hints = labels(candidates.len())
+            .into_iter()
+            .zip(candidates)
+            .map(|(label, (at, target))| Hint { label, at, target })
+            .collect();
+        Self::new(hints)
     }
 
     /// 1文字受け取る。確定したら対象を返す。
@@ -99,7 +119,7 @@ pub enum HintOutcome {
     /// まだ候補が絞りきれていない。
     Pending,
     /// 対象が決まった。
-    Chosen(ObjectId),
+    Chosen(HintTarget),
     /// どのラベルにも一致しない。
     NoMatch,
 }
@@ -144,7 +164,7 @@ mod tests {
             .map(|(i, label)| Hint {
                 label,
                 at: Point::new(i as f64, 0.0),
-                target: ObjectId(i as u64),
+                target: HintTarget::Object(ObjectId(i as u64)),
             })
             .collect();
         HintState::new(hints)
@@ -153,14 +173,39 @@ mod tests {
     #[test]
     fn 一文字ラベルは一打で確定する() {
         let mut hints = state(3);
-        assert_eq!(hints.feed('s'), HintOutcome::Chosen(ObjectId(1)));
+        assert_eq!(
+            hints.feed('s'),
+            HintOutcome::Chosen(HintTarget::Object(ObjectId(1)))
+        );
     }
 
     #[test]
     fn 二文字ラベルは二打で確定する() {
         let mut hints = state(30);
         assert_eq!(hints.feed('a'), HintOutcome::Pending);
-        assert_eq!(hints.feed('s'), HintOutcome::Chosen(ObjectId(1)));
+        assert_eq!(
+            hints.feed('s'),
+            HintOutcome::Chosen(HintTarget::Object(ObjectId(1)))
+        );
+    }
+
+    #[test]
+    fn 点を指すラベルも同じ規則で振る() {
+        let mut hints = HintState::labeled(vec![
+            (
+                Point::new(0.0, 0.0),
+                HintTarget::Point(Point::new(0.0, 0.0)),
+            ),
+            (
+                Point::new(8.0, 0.0),
+                HintTarget::Point(Point::new(8.0, 0.0)),
+            ),
+        ]);
+        assert_eq!(hints.hints[0].label, "a");
+        assert_eq!(
+            hints.feed('s'),
+            HintOutcome::Chosen(HintTarget::Point(Point::new(8.0, 0.0)))
+        );
     }
 
     #[test]

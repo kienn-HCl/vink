@@ -3409,3 +3409,219 @@ mod absolute_motion_tests {
         assert_eq!(editor.document.object_count(), 0);
     }
 }
+
+#[cfg(test)]
+mod point_hint_tests {
+    //! `F` — カーソル直下のオブジェクトの注目点へのヒントジャンプ (§4.1)。
+    use super::basics::{editor_at, feed};
+    use super::*;
+    use crate::hint::HintTarget;
+    use kurbo::PathEl;
+
+    /// (96, 96) から (160, 128) までの矩形を1つ置き、カーソルを左上の角に載せる。
+    fn editor_with_rect() -> Editor {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "iR8l4j<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        editor
+    }
+
+    /// 出ているラベルのうち、その点を指すもの。
+    fn label_for(editor: &Editor, point: Point) -> String {
+        editor
+            .hints()
+            .expect("ヒントが出ている")
+            .hints
+            .iter()
+            .find(|hint| hint.target == HintTarget::Point(point))
+            .unwrap_or_else(|| panic!("{point:?} にラベルが無い"))
+            .label
+            .clone()
+    }
+
+    #[test]
+    fn 矩形の注目点にラベルが出て選んだ点へ飛ぶ() {
+        let mut editor = editor_with_rect();
+        feed(&mut editor, "F");
+        let hints = editor.hints().unwrap();
+        assert_eq!(hints.hints.len(), 9, "角4つ、辺の中点4つ、中心");
+        // ラベルは指す点そのものに置く
+        assert!(
+            hints
+                .hints
+                .iter()
+                .all(|h| h.target == HintTarget::Point(h.at))
+        );
+
+        let center = label_for(&editor, Point::new(128.0, 112.0));
+        feed(&mut editor, &center);
+        assert!(editor.hints().is_none());
+        assert_eq!(editor.cursor(), Point::new(128.0, 112.0));
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn 対象が無ければfはエラーでヒントを出さない() {
+        let mut editor = editor_with_rect();
+        editor.cursor = Point::new(400.0, 304.0);
+        feed(&mut editor, "F");
+        assert!(editor.hints().is_none());
+        let message = editor.message().unwrap();
+        assert!(message.is_error);
+        assert_eq!(message.text, "no object under the cursor");
+    }
+
+    #[test]
+    fn 回転した矩形では回転後の角へ飛び丸めない() {
+        let mut editor = editor_with_rect();
+        feed(&mut editor, "R30l<Esc>");
+        let object = editor.document.objects_in_z_order().next().unwrap().clone();
+        let Shape::Rect(rect) = object.shape else {
+            panic!("矩形のまま");
+        };
+        let corner = rect.corners()[2];
+        assert_ne!(corner.x % DEFAULT_GRID, 0.0, "前提: 角が格子から外れている");
+
+        editor.cursor = object.anchor();
+        feed(&mut editor, "F");
+        let label = label_for(&editor, corner);
+        feed(&mut editor, &label);
+        assert_eq!(editor.cursor(), corner, "着地は丸めない (§3.2)");
+        // 次の位置モーションで格子へ戻る
+        feed(&mut editor, "l");
+        assert_eq!(editor.cursor().x % DEFAULT_GRID, 0.0);
+    }
+
+    #[test]
+    fn ドローモードでfで飛んだ角へ線を繋げる() {
+        // 図形どうしを繋ぐための道具 (§4.1)。矩形の右下の角から線を引き出す。
+        let mut editor = editor_with_rect();
+        feed(&mut editor, "i");
+        feed(&mut editor, "F");
+        let label = label_for(&editor, Point::new(160.0, 128.0));
+        feed(&mut editor, &label);
+        assert_eq!(editor.mode(), Mode::Draw);
+        // 1本目: 左上の角 → 右下の角
+        feed(&mut editor, "<Space>");
+        // 右下の角から右へ伸ばす
+        feed(&mut editor, "4l<Space><Esc>");
+        let object = editor.document.objects_in_z_order().last().unwrap();
+        let Shape::Path(path) = &object.shape else {
+            panic!("パスになる");
+        };
+        assert_eq!(
+            path.elements(),
+            &[
+                PathEl::MoveTo(Point::new(96.0, 96.0)),
+                PathEl::LineTo(Point::new(160.0, 128.0)),
+                PathEl::LineTo(Point::new(192.0, 128.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn パスは頂点と線分の中点() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "i8l<Space>4j<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "F");
+        let targets: Vec<HintTarget> = editor
+            .hints()
+            .unwrap()
+            .hints
+            .iter()
+            .map(|h| h.target)
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                (96.0, 96.0),
+                (160.0, 96.0),
+                (160.0, 128.0),
+                (128.0, 96.0),
+                (160.0, 112.0)
+            ]
+            .map(|(x, y)| HintTarget::Point(Point::new(x, y)))
+        );
+    }
+
+    #[test]
+    fn 楕円は四分点と中心() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "iE8l4j<Space><Esc>");
+        // 代表点は右の四分点 (160, 112)
+        editor.cursor = Point::new(160.0, 112.0);
+        feed(&mut editor, "F");
+        let targets: Vec<HintTarget> = editor
+            .hints()
+            .unwrap()
+            .hints
+            .iter()
+            .map(|h| h.target)
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                (160.0, 112.0),
+                (128.0, 128.0),
+                (96.0, 112.0),
+                (128.0, 96.0),
+                (128.0, 112.0)
+            ]
+            .map(|(x, y)| HintTarget::Point(Point::new(x, y)))
+        );
+    }
+
+    #[test]
+    fn escで取り消せる() {
+        let mut editor = editor_with_rect();
+        feed(&mut editor, "F<Esc>");
+        assert!(editor.hints().is_none());
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
+    }
+
+    #[test]
+    fn 注目点への跳躍はジャンプリストに積む() {
+        let mut editor = editor_with_rect();
+        feed(&mut editor, "F");
+        let label = label_for(&editor, Point::new(160.0, 128.0));
+        feed(&mut editor, &label);
+        feed(&mut editor, "<C-o>");
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
+    }
+
+    #[test]
+    fn ビジュアルモードでは点へ飛び経路が選択に効く() {
+        // `f` と違い、選択への追加ではなく移動。動いた経路は普通のモーションと同じく
+        // 通過ルールで選択に積まれる。
+        let mut editor = editor_with_rect();
+        // 矩形の中心と右下の角を結ぶ線分の上に、別の線を置く
+        editor.cursor = Point::new(144.0, 112.0);
+        feed(&mut editor, "i2j<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+
+        feed(&mut editor, "v");
+        assert_eq!(editor.selection().len(), 1, "押した時点のカーソル直下");
+        feed(&mut editor, "F");
+        let label = label_for(&editor, Point::new(160.0, 128.0));
+        feed(&mut editor, &label);
+        assert_eq!(editor.cursor(), Point::new(160.0, 128.0));
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection().len(), 2, "経路が掠めた線も入る");
+    }
+
+    #[test]
+    fn 重なっていればカーソルに近いほうの注目点を出す() {
+        // 対象の決め方はカーソル直下と同じ (§9 の許容半径)。
+        let mut editor = editor_with_rect();
+        editor.cursor = Point::new(160.0, 136.0);
+        feed(&mut editor, "i4l<Space><Esc>");
+        editor.cursor = Point::new(160.0, 136.0);
+        feed(&mut editor, "F");
+        assert_eq!(
+            editor.hints().unwrap().hints.len(),
+            3,
+            "線のほう (頂点2つと中点)"
+        );
+    }
+}

@@ -179,6 +179,8 @@ pub enum SimpleAction {
     Transform(TransformVerb),
     /// `f` — オブジェクトへのヒントジャンプを始める (§4.1)。
     Hint,
+    /// `F` — カーソル直下のオブジェクトの注目点へのヒントジャンプを始める (§4.1)。
+    PointHint,
     /// `gv` — 直前の選択を復元してビジュアルモードへ戻る (§4.3)。
     RestoreSelection,
     /// `zr` `zg` — 表示の切り替え (§4.1)。`:set ruler!` `:set grid!` と同じ。

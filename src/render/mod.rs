@@ -7,7 +7,7 @@
 mod frame;
 pub mod text;
 
-use kurbo::{Affine, BezPath, Line, Point, Rect, Size, Stroke};
+use kurbo::{Affine, BezPath, Circle, Line, Point, Rect, Size, Stroke};
 use peniko::Color;
 use skrifa::raw::ReadError;
 
@@ -49,6 +49,9 @@ const COMPLETION_MAX_ROWS: usize = 10;
 const HINT_FONT_SIZE: f64 = 11.0;
 /// ヒントラベルの余白 (論理px)。
 const HINT_PADDING: f64 = 2.0;
+/// ヒントが指す点の印の半径 (論理px)。外側の輪と内側の芯。
+const HINT_MARK_RADIUS: f64 = 3.0;
+const HINT_MARK_CORE: f64 = 1.5;
 
 pub struct Theme {
     /// キャンバスの外側。
@@ -252,6 +255,22 @@ impl Painter {
                 Point::new(box_rect.x0 + padding, baseline),
                 size,
                 self.theme.hint_foreground,
+            );
+        }
+        // ラベルが指す点そのものに印を付ける。ラベルは点の右上にずらして置くので、
+        // 角と辺の中点のように近い点が並ぶ `F` では、どのラベルがどの点か読めなくなる。
+        // ラベルより後に描き、隣のラベルに隠されないようにする。
+        for hint in hints.visible() {
+            let at = view.to_screen(hint.at);
+            frame.fill(
+                Affine::IDENTITY,
+                self.theme.hint_background,
+                &Circle::new(at, HINT_MARK_RADIUS * scale),
+            );
+            frame.fill(
+                Affine::IDENTITY,
+                self.theme.hint_foreground,
+                &Circle::new(at, HINT_MARK_CORE * scale),
             );
         }
     }
