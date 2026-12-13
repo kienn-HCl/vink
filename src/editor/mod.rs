@@ -412,8 +412,14 @@ impl Editor {
         match self.parser.feed(key, mode) {
             Outcome::Action(action) => self.run(action),
             // 変形中の表にない打鍵は黙って捨てず、確定の仕方を案内する。
-            Outcome::Unbound if mode == Mode::Transform => Err(TRANSFORM_IN_PROGRESS.into()),
-            _ => DONE,
+            Outcome::Unbound(_) if mode == Mode::Transform => Err(TRANSFORM_IN_PROGRESS.into()),
+            // 溜めた入力が無いときの ESC は「念のため押す」もので、知らせると煩い。
+            // 溜めた入力があれば ESC はパーサが破棄に使うので、ここに来るのはその場合だけ。
+            Outcome::Unbound(_) if key == Key::special(KeyCode::Esc) => DONE,
+            // 割り当ての無いキーは黙って捨てず知らせる。接頭辞の途中 (`z` だけ) は
+            // `Pending` なので出ない。マクロの再生はここで止まる (vim の beep と同じ)。
+            Outcome::Unbound(keys) => Err(format!("no mapping: {keys}").into()),
+            Outcome::Pending | Outcome::Cancelled => DONE,
         }
     }
 

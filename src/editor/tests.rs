@@ -1631,13 +1631,28 @@ mod basics {
     }
 
     #[test]
-    fn ドローモードにfはない() {
-        // 交点は規則的なので、相対目盛りを見て数えれば足りる (§9)。
-        let mut editor = editor_at(96.0, 96.0);
+    fn ドローモードのfで飛んだ先から線を繋げる() {
+        // モーションはどのモードでも同じ (§4.1)。作図中に `f` で既存の図形へ飛び、
+        // そこで `Space` を打てば、その代表点に線が繋がる。
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 296.0, 304.0);
+        editor.cursor = Point::new(96.0, 96.0);
+
         feed(&mut editor, "i");
         feed(&mut editor, "f");
-        assert!(editor.hints().is_none());
+        let label = editor.hints().unwrap().hints[0].label.clone();
+        feed(&mut editor, &label);
         assert_eq!(editor.mode(), Mode::Draw, "ドローモードのまま");
+        assert_eq!(editor.cursor(), anchor_of(296.0, 304.0));
+        feed(&mut editor, "<Space><Esc>");
+
+        assert_eq!(
+            object_path(&editor, 1),
+            vec![
+                PathEl::MoveTo(Point::new(96.0, 96.0)),
+                PathEl::LineTo(anchor_of(296.0, 304.0)),
+            ]
+        );
     }
 
     // --- モードと暗黙の対象 (§3.2, §4) ---
@@ -3072,5 +3087,215 @@ mod action_tests {
                 })
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod movement_everywhere_tests {
+    //! 移動とビュー操作はノーマル・ビジュアル・ドローで共通 (§4.1)。割り当ての無い
+    //! キーは知らせる (§5)。
+    use super::basics::{editor_at, feed};
+    use super::*;
+    use crate::document::DEFAULT_CANVAS;
+    use kurbo::PathEl;
+
+    /// 回転させて代表点を格子から外した線を (96, 96) 付近に1本置く。
+    fn editor_with_offgrid_line() -> Editor {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "i8l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "R30l<Esc>");
+        editor.cursor = Point::new(400.0, 304.0);
+        editor
+    }
+
+    fn last_path(editor: &Editor) -> Vec<PathEl> {
+        let object = editor.document.objects_in_z_order().last().unwrap();
+        match &object.shape {
+            Shape::Path(path) => path.elements().to_vec(),
+            other => panic!("パスではない: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ドローモードのwで飛んだ代表点に線が繋がる() {
+        // 代表点が格子から外れていても、着地は丸めない (§3.2) ので端点にぴったり繋がる。
+        let mut editor = editor_with_offgrid_line();
+        let anchor = editor
+            .document
+            .objects_in_z_order()
+            .next()
+            .unwrap()
+            .anchor();
+        assert_ne!(
+            anchor.x % DEFAULT_GRID,
+            0.0,
+            "前提: 代表点が格子から外れている"
+        );
+
+        feed(&mut editor, "i");
+        feed(&mut editor, "w");
+        assert_eq!(editor.mode(), Mode::Draw);
+        assert_eq!(editor.cursor(), anchor);
+        feed(&mut editor, "<Space><Esc>");
+
+        assert_eq!(
+            last_path(&editor),
+            vec![
+                PathEl::MoveTo(Point::new(400.0, 304.0)),
+                PathEl::LineTo(anchor),
+            ]
+        );
+    }
+
+    #[test]
+    fn ドローモードのbでも飛べる() {
+        let mut editor = editor_with_offgrid_line();
+        let anchor = editor
+            .document
+            .objects_in_z_order()
+            .next()
+            .unwrap()
+            .anchor();
+        feed(&mut editor, "ib<Space><Esc>");
+        assert_eq!(last_path(&editor).last(), Some(&PathEl::LineTo(anchor)));
+    }
+
+    #[test]
+    fn ドローモードで端へ飛ぶと候補が追従する() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "i");
+        for (keys, to) in [
+            ("gg", Point::new(96.0, 0.0)),
+            ("$", Point::new(800.0, 0.0)),
+            ("G", Point::new(800.0, 600.0)),
+            ("0", Point::new(0.0, 600.0)),
+        ] {
+            feed(&mut editor, keys);
+            assert_eq!(editor.cursor(), to, "{keys}");
+            assert_eq!(editor.mode(), Mode::Draw, "{keys}");
+        }
+        // 移動だけでは何も確定しない (§4.2)
+        assert_eq!(editor.draw().unwrap().points, vec![Point::new(96.0, 96.0)]);
+    }
+
+    #[test]
+    fn ドローモードでズームしても作図は続く() {
+        let mut editor = editor_at(96.0, 96.0);
+        editor.set_view_area(DEFAULT_CANVAS, 1.0);
+        feed(&mut editor, "i3l");
+        feed(&mut editor, "2zi");
+        assert!((editor.view.zoom() - 1.5625).abs() < 1e-9);
+        feed(&mut editor, "zz");
+        feed(&mut editor, "zo");
+        assert!((editor.view.zoom() - 1.25).abs() < 1e-9);
+        assert_eq!(editor.mode(), Mode::Draw);
+        assert!(editor.message().is_none(), "ズームは黙って無視されない");
+        feed(&mut editor, "<Space><Esc>");
+        assert_eq!(
+            last_path(&editor),
+            vec![
+                PathEl::MoveTo(Point::new(96.0, 96.0)),
+                PathEl::LineTo(Point::new(120.0, 96.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn ドローモードでもジャンプリストを辿れる() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "iG");
+        assert_eq!(editor.cursor(), Point::new(96.0, 600.0));
+        feed(&mut editor, "<C-o>");
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
+        feed(&mut editor, "<C-i>");
+        assert_eq!(editor.cursor(), Point::new(96.0, 600.0));
+        assert_eq!(editor.mode(), Mode::Draw);
+    }
+
+    #[test]
+    fn ドローモードの大文字は図形の種類のまま() {
+        // 共通の表は `P` `R` `E` を使わない (§9)。
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "iR4l4j<Space><Esc>");
+        assert!(matches!(
+            editor.document.objects_in_z_order().next().unwrap().shape,
+            Shape::Rect(_)
+        ));
+    }
+
+    #[test]
+    fn ビジュアルモードでもズームと中心化が効く() {
+        let mut editor = editor_with_offgrid_line();
+        editor.set_view_area(DEFAULT_CANVAS, 1.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v");
+        let selected = editor.selection().len();
+        feed(&mut editor, "zi");
+        assert!((editor.view.zoom() - 1.25).abs() < 1e-9);
+        feed(&mut editor, "zz");
+        feed(&mut editor, "zo");
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(
+            editor.selection().len(),
+            selected,
+            "ビュー操作は選択を変えない"
+        );
+    }
+
+    #[test]
+    fn ビジュアルモードでもジャンプリストを辿れる() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "vG<C-o>");
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
+        assert_eq!(editor.mode(), Mode::Visual);
+    }
+
+    #[test]
+    fn 割り当ての無いキーは知らせる() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "zq");
+        let message = editor.message().expect("知らせが出る");
+        assert!(message.is_error);
+        assert_eq!(message.text, "no mapping: zq");
+    }
+
+    #[test]
+    fn 接頭辞の途中では知らせない() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "z");
+        assert!(editor.message().is_none());
+        assert_eq!(editor.parser.pending_display(), "z");
+        // 割り当ての探索中は数字もキーとして引くので、`z3` で確定する
+        feed(&mut editor, "3");
+        assert_eq!(editor.message().unwrap().text, "no mapping: z3");
+    }
+
+    #[test]
+    fn モードごとの表で判定する() {
+        // `x` はノーマルにはあるが、ドローモードには無い。
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "ix");
+        assert_eq!(editor.message().unwrap().text, "no mapping: x");
+        assert_eq!(editor.mode(), Mode::Draw, "モードは変わらない");
+    }
+
+    #[test]
+    fn 何も溜まっていないescは知らせない() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "<Esc>");
+        assert!(editor.message().is_none());
+        feed(&mut editor, "2d<Esc>");
+        assert!(editor.message().is_none());
+    }
+
+    #[test]
+    fn 割り当ての無いキーでマクロの再生は止まる() {
+        // エラーで止まる (§4.1)。vim でも未定義のキーは beep して再生を止める。
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "qalZlq");
+        assert_eq!(editor.cursor(), Point::new(112.0, 96.0));
+        feed(&mut editor, "@a");
+        assert_eq!(editor.cursor(), Point::new(120.0, 96.0), "Z で止まる");
     }
 }

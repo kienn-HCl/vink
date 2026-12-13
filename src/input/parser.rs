@@ -18,7 +18,8 @@ pub enum Outcome {
     /// ESC により未確定の入力を破棄した。
     Cancelled,
     /// どの割り当てにも一致しなかった。溜めていた入力は破棄済み。
-    Unbound,
+    /// 一致しなかったキー列 (カウントも含めて打ったとおり) を添える。
+    Unbound(String),
 }
 
 /// 入力の状態機械。
@@ -108,10 +109,7 @@ impl Parser {
 
         match self.keymap.mode(mode).lookup(&self.keys) {
             Lookup::Prefix => Outcome::Pending,
-            Lookup::None => {
-                self.reset();
-                Outcome::Unbound
-            }
+            Lookup::None => self.unbound(),
             Lookup::Bound(bind) => self.apply(bind, mode),
         }
     }
@@ -156,10 +154,7 @@ impl Parser {
                         });
                     }
                     // 種類の違うオペレータの重ね掛けは意味を持たない。
-                    Some(_) => {
-                        self.reset();
-                        return Outcome::Unbound;
-                    }
+                    Some(_) => return self.unbound(),
                     None => {}
                 }
                 self.operator = Some(operator);
@@ -169,8 +164,7 @@ impl Parser {
             Bind::Simple(action) => {
                 if self.operator.is_some() {
                     // 単発動作はオペレータの目的語にならない。
-                    self.reset();
-                    return Outcome::Unbound;
+                    return self.unbound();
                 }
                 let count = self.effective_count();
                 self.reset();
@@ -179,13 +173,19 @@ impl Parser {
             // 引数まで決まった操作。カウントは取らない。
             Bind::Action(action) => {
                 if self.operator.is_some() {
-                    self.reset();
-                    return Outcome::Unbound;
+                    return self.unbound();
                 }
                 self.reset();
                 Outcome::Action(action)
             }
         }
+    }
+
+    /// 溜めていた入力を捨て、一致しなかったキー列を添えて返す。
+    fn unbound(&mut self) -> Outcome {
+        let keys = std::mem::take(&mut self.display);
+        self.reset();
+        Outcome::Unbound(keys)
     }
 
     /// オペレータ前後のカウントは掛け合わせる (vim の `2d3w` = 6個ぶん と同じ)。
@@ -364,15 +364,27 @@ mod tests {
                 count: 1,
             })
         );
-        assert_eq!(feed_into(&mut parser, "<Esc>"), Outcome::Unbound);
+        assert_eq!(
+            feed_into(&mut parser, "<Esc>"),
+            Outcome::Unbound("<Esc>".into())
+        );
     }
 
     #[test]
     fn 未割り当てのキーで状態が破棄される() {
         let mut parser = Parser::default();
         assert_eq!(feed_into(&mut parser, "3"), Outcome::Pending);
-        assert_eq!(feed_into(&mut parser, "Z"), Outcome::Unbound);
+        assert_eq!(feed_into(&mut parser, "Z"), Outcome::Unbound("3Z".into()));
         assert!(!parser.has_pending());
+    }
+
+    #[test]
+    fn 未割り当ての複数キーは打ったキー列を添える() {
+        // `z` は `zz` などの接頭辞なので待つ。続きが表に無ければそこで確定する。
+        let mut parser = Parser::default();
+        assert_eq!(feed_into(&mut parser, "z"), Outcome::Pending);
+        assert_eq!(feed_into(&mut parser, "q"), Outcome::Unbound("zq".into()));
+        assert_eq!(parser.pending_display(), "");
     }
 
     #[test]
@@ -412,7 +424,7 @@ mod tests {
     #[test]
     fn 種類の違うオペレータの重ね掛けは破棄される() {
         let mut parser = Parser::default();
-        assert_eq!(feed_into(&mut parser, "dy"), Outcome::Unbound);
+        assert_eq!(feed_into(&mut parser, "dy"), Outcome::Unbound("dy".into()));
         assert!(!parser.has_pending());
     }
 }
