@@ -22,6 +22,18 @@ winit のウィンドウへ転送する**形に置き換えた。理由と測定
 - 依存クレートは debug でも最適化している (`Cargo.toml` の `[profile.dev.package."*"]`)。
   外すと vello_cpu が 1コマ 0.5 秒かかり、`cargo run` で触れなくなる。
 
+## スクリプト言語の決定: mlua (Lua 5.4)(2026-12-13)
+
+M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱ビルド)** にした。Rhai と同じ最小実装を
+素振りして比べた。理由は仕様書 §9 の「M10 の設計」。
+
+- 心配していた C のビルドは Windows (MSVC) の CI でそのまま通った。バイナリの増分は +0.6〜0.7MB
+  (Rhai は +3.3MB)、クリーンビルドの増分は数秒。
+- スクリプトへ開くのは `vink.map` `vink.command` `vink.ex` の3つで、境界は `:` コマンドの文字列。
+  内部の型 (`Action` など) は見せない。広げるのは §8 の課題。
+- 結線は `src/editor/script.rs` に閉じている。`&mut Editor` は `Lua::scope` で実行中だけ貸すので
+  `unsafe` は無い。
+
 ## 技術スタック決定: vello + winit(2026-08-02)
 
 §2の判断課題「vello+winit か egui か」は、両方で「ウィンドウを開いて線を1本描く」
@@ -104,8 +116,13 @@ winit のウィンドウへ転送する**形に置き換えた。理由と測定
   繰り返せるようにした。ビジュアルの `.` は選択集合に対して繰り返す。
   重なり順を変えるオペレータ `>` `<` (カウントで段数)。
   反転した矩形に 180° の回転が付かないよう、回転角を (-90°, 90°] に収める。
-- **次は M10 以降。** 仕様書 §7 の「MVP のあと」に M10〜M13 がある。順に、
-  設定と拡張 / グループ / 画像 / テキスト。
+- **M10 (設定と拡張) 完了** — 起動時に Lua の設定ファイル (`VINK_CONFIG`、無ければ
+  `$XDG_CONFIG_HOME/vink/init.lua` か `%APPDATA%\vink\init.lua`) を読む。`vink.map` (右辺は `:` 行か
+  関数)・`vink.command`・`vink.ex`・`print` (ステータスラインへ)。ユーザーコマンド1回は undo 1回・
+  `.` 1回で、ビジュアルの選択はコマンドが終わってから消費する。`:source [file]`。設定例は `docs/init.lua`
+  (テストが読み込むので、書き換えたらテストも通す)。
+- **次は M11 以降。** 仕様書 §7 の「MVP のあと」に M11〜M13 がある。順に、
+  グループ / 画像 / テキスト。
   まだ実装していないものは §1〜§6 の本文にマイルストーン番号を添えてある。
 
 ### モジュール構成
@@ -130,6 +147,7 @@ winit のウィンドウへ転送する**形に置き換えた。理由と測定
 | `src/editor/transform.rs` | 変形 (§4.1 の `m` `s` `r` `S` `R`)。プレビューの重ね描きと確定 |
 | `src/editor/draw.rs` | ドローモード (§4.2) の作図状態と確定 |
 | `src/editor/ex.rs` | `:` コマンドの登録表 `EX_COMMANDS` と `:set` の設定の登録表、その処理 (§4.4) |
+| `src/editor/script.rs` | 設定ファイルと拡張 (§4.5)。Lua の状態 `Script`、`vink.*` の本体、ユーザー定義コマンドの実行、`:source` |
 | `src/editor/tests.rs` | エディタのテスト。打鍵を流して振る舞いを確かめる |
 | `src/render/` | 画面の描画 (§6)。`frame.rs` が vello_cpu の描画先、`text.rs` は埋め込みフォント描画、`snapshot.rs` は描画のスナップショットテスト |
 | `src/app.rs` | winit イベントループと、描いたピクセルを softbuffer でウィンドウへ出す結線 |
@@ -140,9 +158,8 @@ winit のウィンドウへ転送する**形に置き換えた。理由と測定
 - **キー割り当てを増やす** → `keymap.rs` の `NORMAL_MODE` 表に `("記法", Bind::…)` を
   1行足す。移動やビュー操作のようにどのモードでも同じ意味のものは `MOVEMENT` 表に足すと、
   ノーマル・ビジュアル・ドローの全部に入る (同じキー列がモードの表にもあれば構築時にエラー)。
-  ドローモードの大文字は図形の種類に使っているので、`MOVEMENT` に大文字を足すときは避ける。ハードコードせず表から構築しているので、将来の設定ファイル (M10) に
-  移すときも `Key::parse_seq` がそのまま入口になる。引数まで決まった操作 (`:fill #f00` など) は
-  `Bind::Action(Action::Ex(..))` として `Keymap::bind` で足せる。
+  ドローモードの大文字は図形の種類に使っているので、`MOVEMENT` に大文字を足すときは避ける。設定ファイルの `vink.map` は同じ表へ
+  `Keymap::bind` で `Bind::Action(Action::Ex(..))` を足す (`Key::parse_seq` が入口)。
 - **エディタに操作を足す** → 外から頼める操作はすべて `Action` (`command.rs`) を通る。キー・`:`・
   `.`・マクロの再生はどれも `Editor::run` に `Action` を渡す。処理は `RunResult`
   (`Result<Option<String>, Error>`) を返し、エラーは `Err`、知らせは `Ok(Some(..))` にする。
@@ -164,6 +181,12 @@ winit のウィンドウへ転送する**形に置き換えた。理由と測定
   「確定した点の列 + 各点の種類」なので、候補の表示も取り消しも自動的に効く。
 - **ビューの操作を増やす** → `command.rs` の `ViewAction` に variant を足し、`editor/mod.rs` の
   `apply_view` に腕を足す。座標変換は `view.rs` に閉じていて、描画もエディタも同じ式を引く。
+- **スクリプトに関数を足す** → まず「`:` コマンドを足せば `vink.ex` から呼べる」で済まないか考える
+  (境界は `:` の文字列で、内部の型を見せない。§9)。足すなら `editor/script.rs` の `PRELUDE` の
+  `vink = { ... }` に `api("名前")` を1つ足し、`Editor::call_api` に同じ名前の腕を書く。引数は
+  `lua.unpack_multi` で受け、失敗は英字の `Err(String)` で返す (前置きが呼んだ行の位置を付けて
+  Lua のエラーにする)。ホスト関数の中では `&mut self` がそのまま使える。スクリプトの実行中は
+  `script_depth > 0` で、`consume_selection` はこの間何もしない。
 - **`:` コマンドを増やす** → `editor/ex.rs` の `EX_COMMANDS` に名前・引数の種類 (`ArgKind`)・
   処理を1行足す。実行も補完もこの表を引くので、ほかに書き足す所は無い。暗黙の対象を変える
   編集なら `repeatable: true` にすると、成功したときに行ごと `.` の対象として覚える。`:set` の設定は
@@ -187,7 +210,7 @@ winit のウィンドウへ転送する**形に置き換えた。理由と測定
   カウントがそこに入り、モーションを取ったときは 1 になる。処理は `editor/edit.rs` の
   `apply_operator` に腕を足す。
 
-依存を足す前に: vello_cpu / softbuffer / winit / skrifa の実際のAPIは
+依存を足す前に: vello_cpu / softbuffer / winit / skrifa / mlua の実際のAPIは
 `~/.cache/vink/cargo/registry/src/` 下のソースで確認するのが速い。
 このリポジトリで使っているバージョンは crates.io のドキュメントより新しいことがある。
 
@@ -276,6 +299,10 @@ nix develop -c tools/headless.sh stop      # restart で状態をまっさらに
 - vink は CPU で描いて共有メモリ (wl_shm) で渡すので、GPU もドライバも要らない。
   sway は `WLR_RENDERER=pixman` で動かしている。
 - vink は起動したまま状態を持ち越すので、前回の作図が残る。比べたいときは `restart`。
+- 設定ファイルを試すときは `VINK_CONFIG=/path/init.lua nix develop -c tools/headless.sh start`。
+  vink は headless.sh の環境をそのまま引き継ぐ。`restart` にも同じく付ける (付け忘れると
+  `~/.config/vink/init.lua` か設定なしで起動する)。起動時の知らせは最初の打鍵で消えるので、
+  キーを渡さずに `drive.sh 名前` だけで撮る。
 
 ### ホストの rustup と混ざらないようにしている
 
