@@ -338,7 +338,7 @@ impl Default for TransformAmount {
 ///
 /// キー割り当て・`:` コマンド・`.`・マクロの再生は、どれもこの形を通ってエディタに届く。
 /// 引数を持てるので、キーに `:fill #ff0000` のような操作も割り当てられる
-/// ([`crate::input::keymap::Bind::Action`]。設定ファイルからの割り当ては M10)。
+/// ([`crate::input::keymap::Bind::Action`]。設定ファイルの `vink.map` が使う)。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// モーション。カーソルを動かす。変形中は量の指定になる (§4.1)。

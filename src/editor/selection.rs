@@ -141,7 +141,14 @@ impl Editor {
     ///
     /// 消費した選択は `gv` で戻せるように控える (§4.3)。ノーマルから入ったコマンド
     /// ラインもここでノーマルへ戻る。作図中と変形中には何もしない。
+    ///
+    /// スクリプト (M10) の実行中は何もしない。ユーザーコマンドが `vink.ex` で `:fill` と
+    /// `:stroke` を続けて呼ぶと、1つめが選択を消費して2つめがカーソル直下に効いてしまう。
+    /// 最も外側の呼び出しが終わったところで消費する。
     pub(super) fn consume_selection(&mut self) {
+        if self.script_depth > 0 {
+            return;
+        }
         let selection = match std::mem::replace(&mut self.state, ModeState::Normal) {
             ModeState::Visual(visual)
             | ModeState::Command {

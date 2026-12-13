@@ -41,27 +41,3 @@ jobs:
       # そのまま走る。
       - name: テスト
         run: cargo test
-
-  # 素振り (M10 mlua) の比較用。Windows の release バイナリの大きさを分岐元と比べる。
-  # マージしないブランチにだけ置く。
-  spike-size:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: ツールチェーンを揃える
-        run: rustup toolchain install
-      - name: release の大きさ (HEAD と分岐元)
-        shell: bash
-        run: |
-          start=$(date +%s)
-          cargo build --release -q
-          echo "head build: $(( $(date +%s) - start ))s"
-          cp target/release/vink.exe head.exe
-          git checkout -q 7fc04c772ce49580213f04e7b9d7b8a5ffda8b5f
-          cargo clean -q
-          start=$(date +%s)
-          cargo build --release -q
-          echo "base build: $(( $(date +%s) - start ))s"
-          ls -l head.exe target/release/vink.exe

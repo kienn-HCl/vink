@@ -1,13 +1,20 @@
-//! 設定と拡張 (M10 の素振り — mlua / Lua 5.4)。
+//! 設定と拡張 (M10) — 埋め込みの Lua 5.4 (mlua)。
 //!
-//! 設定ファイル (`init.lua`) を読み、スクリプトに次の3つを開く。
+//! 設定ファイル (`init.lua`) を読み、スクリプトに次の3つを開く (§4.4、§9)。境界は `:`
+//! コマンドの文字列で、エディタの内部の型は見せない。
 //!
 //! - `vink.map(mode, lhs, rhs)` — キー割り当て。`rhs` は `:` コマンド1行
-//!   (`Bind::Action(Action::Ex(..))` になる)。`mode` は `"n"` `"v"` `"d"` か、その並び
+//!   (`Bind::Action(Action::Ex(..))` になる) か Lua の関数 (名前の無いユーザーコマンドとして
+//!   登録する)。`mode` は `"n"` `"v"` `"d"` か、その並び
 //! - `vink.command(name, function(args) ... end)` — ユーザー定義の `:` コマンド。
 //!   名前は大文字で始める (vim と同じ。組み込みと衝突しない)
 //! - `vink.ex(line)` — `:` コマンドを1行実行する。[`Editor::run`] を通るので、打鍵から
 //!   実行したのと同じになる。失敗すれば Lua のエラーになる
+//!
+//! `print` はステータスラインに出す (Windows の release にはコンソールが無い)。
+//!
+//! ユーザーコマンド1回は、中で何回編集しても undo 1回・`.` 1回の単位になる。ビジュアルから
+//! 呼べば、中のどの `vink.ex` も同じ選択集合に効く (選択はコマンドが終わってから消費する)。
 //!
 //! ## `&mut Editor` の渡し方
 //!
@@ -26,8 +33,11 @@ use std::time::{Duration, Instant};
 
 use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
 
-use super::{Action, DONE, Editor, Error, ModeState, RunResult};
+use kurbo::Point;
+
+use super::{Action, Editor, Error, RunResult};
 use crate::cmdline::{ArgKind, Vocabulary};
+use crate::history::History;
 use crate::input::key::KeyParseError;
 use crate::input::keymap::{Bind, Keymap, KeymapError};
 use crate::mode::Mode;
@@ -50,7 +60,7 @@ const HOOK_INTERVAL: u32 = 100_000;
 /// ホスト関数は `(true, 値)` か `(false, 理由)` を返し、ここで Lua のエラーへ直す。
 /// Rust 側で直接エラーを投げると呼び出し位置 (`init.lua:3:`) が付かないため、
 /// `error(..., 2)` で呼んだ行を指させる。
-const PRELUDE: &str = r#"
+const PRELUDE: &str = r##"
 local host = ...
 local function api(name)
   return function(...)
@@ -66,7 +76,23 @@ local function api(name)
   end
 end
 vink = { map = api("map"), command = api("command"), ex = api("ex") }
-"#;
+-- 標準の print はコンソールへ書くが、Windows の release にはコンソールが無い。
+-- ステータスラインへ回す。引数は空白で繋ぐ (タブはステータスラインで読めないため)。
+local say = api("print")
+print = function(...)
+  local parts = {}
+  for i = 1, select("#", ...) do
+    parts[i] = tostring((select(i, ...)))
+  end
+  say(table.concat(parts, " "))
+end
+"##;
+
+/// `vink.map` に関数を渡したときの、名前の無いユーザーコマンドの名前の頭。
+///
+/// `<` で始まる名前は `vink.command` では作れない (大文字始まりに限る) ので衝突しない。
+/// 補完にも出さない。`.` が覚えるのはこの名前の `:` 行。
+const ANONYMOUS_PREFIX: &str = "<Lua#";
 
 /// Lua の状態と、スクリプトが足したもの。
 pub(super) struct Script {
@@ -74,7 +100,12 @@ pub(super) struct Script {
     /// 前置きが `vink.*` の呼び先として見るテーブル。
     host: Table,
     /// ユーザー定義の `:` コマンド。名前の順に並ぶので、補完にそのまま出せる。
+    /// `vink.map` に渡した関数も `<Lua#N>` という名前でここに入る。
     commands: BTreeMap<String, Function>,
+    /// 名前の無いユーザーコマンドに振った数。
+    anonymous: u32,
+    /// `print` で出したもの。最も外側の呼び出しが終わったときにステータスラインへ出す。
+    printed: Vec<String>,
 }
 
 /// 今の呼び出しの締め切り。フックが見る。
@@ -109,6 +140,8 @@ impl Script {
             lua,
             host,
             commands: BTreeMap::new(),
+            anonymous: 0,
+            printed: Vec::new(),
         })
     }
 }
@@ -135,11 +168,24 @@ impl Editor {
     /// 起動時に設定ファイルを読む。ファイルが無ければ何もしない (Lua の状態も作らない)。
     ///
     /// 失敗しても起動は止めず、ステータスラインに出す。
+    ///
+    /// 設定が `:resize` などでドキュメントを変えても、それは開いた時点の状態として扱う。
+    /// 履歴に積んだままだと、起動した直後から未保存扱いになり `:q` が拒まれる。
     pub fn load_startup_config(&mut self) {
         let Some(path) = config_path().filter(|path| path.is_file()) else {
             return;
         };
-        let result = self.source_file(&path, true);
+        self.start_with_config(&path);
+    }
+
+    fn start_with_config(&mut self, path: &Path) {
+        let result = self.source_file(path, true);
+        self.history = History::default();
+        self.last_edit = None;
+        // キャンバスの大きさが変わっていれば中央も変わる。
+        let canvas = self.document.canvas;
+        self.cursor = self.clamp_to_grid(Point::new(canvas.width / 2.0, canvas.height / 2.0));
+        self.view.center_on(self.cursor, canvas);
         self.show(result);
     }
 
@@ -181,9 +227,8 @@ impl Editor {
         if self.script.is_none() {
             self.script = Some(Script::new().map_err(script_error)?);
         }
-        self.with_host(|lua| lua.load(source).set_name(format!("@{name}")).exec())
-            .map_err(script_error)?;
-        DONE
+        let result = self.with_host(|lua| lua.load(source).set_name(format!("@{name}")).exec());
+        self.finish_script(result.map(|()| None))
     }
 
     /// 補完の材料。組み込みの登録表に、スクリプトが足したコマンドを加える。
@@ -194,6 +239,7 @@ impl Editor {
                 script
                     .commands
                     .keys()
+                    .filter(|name| !name.starts_with(ANONYMOUS_PREFIX))
                     .map(|name| (name.clone(), ArgKind::Value)),
             );
             vocabulary.commands.sort_by(|a, b| a.0.cmp(&b.0));
@@ -209,6 +255,9 @@ impl Editor {
     /// ユーザー定義の `:` コマンドを実行する。関数には引数の文字列 (無ければ `nil`) を渡す。
     ///
     /// 関数が文字列を返せば知らせとして出し、エラーを投げればエラーとして出す。
+    ///
+    /// 中で何回編集しても、全体で1つの undo 単位にする (マクロの再生と同じ)。入れ子の
+    /// ユーザーコマンドは外側のグループに吸収される。
     pub(super) fn run_user_command(
         &mut self,
         function: Function,
@@ -216,7 +265,9 @@ impl Editor {
         argument: Option<&str>,
     ) -> RunResult {
         let previous_edit = self.last_edit.take();
+        self.history.begin_group();
         let result = self.with_host(|_| function.call::<Value>(argument));
+        self.history.end_group();
         // 中で `.` の対象になる編集をしたなら、行ごと覚える。`.` で `:Accent` 全体を
         // 繰り返すため。何も編集しなかったなら、前に覚えていたものへ戻す。
         // `.` の再生中は `remember_edit` が何もしないので、前のもの (= この行) へ戻る。
@@ -225,13 +276,33 @@ impl Editor {
             (_, false) => self.last_edit = previous_edit,
             (Err(_), true) => {}
         }
-        let value = result.map_err(script_error)?;
-        // 中の `vink.ex` は選択を保ったまま実行してある。ここで消費する (§4.3)。
-        self.consume_selection();
-        Ok(match value {
+        let returned = result.map(|value| match value {
             Value::String(text) => Some(text.to_string_lossy()),
             _ => None,
-        })
+        });
+        let message = self.finish_script(returned)?;
+        // スクリプトの実行中は選択を消費しない ([`Editor::consume_selection`])。最も外側が
+        // 終わったここで消費する (§4.3)。入れ子の内側ではまだ何もしない。
+        self.consume_selection();
+        Ok(message)
+    }
+
+    /// スクリプトの呼び出しを終える。最も外側なら、`print` で出したものを知らせに加える。
+    ///
+    /// 内側 (`vink.ex` から呼ばれたユーザーコマンド) の戻り値は、外側の `vink.ex` の戻り値に
+    /// なるだけで表示しない。エラーのときは `print` の分を捨てる (出せるのは1行なので)。
+    fn finish_script(&mut self, result: mlua::Result<Option<String>>) -> RunResult {
+        if self.script_depth > 0 {
+            return result.map_err(script_error);
+        }
+        let printed = self
+            .script
+            .as_mut()
+            .map(|script| std::mem::take(&mut script.printed))
+            .unwrap_or_default();
+        let returned = result.map_err(script_error)?;
+        let lines: Vec<String> = printed.into_iter().chain(returned).collect();
+        Ok((!lines.is_empty()).then(|| lines.join(" | ")))
     }
 
     /// スクリプトを動かす。そのあいだだけ `vink.*` の呼び先 (ホスト関数) を差す。
@@ -269,9 +340,9 @@ impl Editor {
         let bad = |error: mlua::Error| format!("bad arguments: {}", message_of(&error));
         match name {
             "map" => {
-                let (modes, lhs, rhs): (Value, String, String) =
+                let (modes, lhs, rhs): (Value, String, Value) =
                     lua.unpack_multi(args).map_err(bad)?;
-                self.script_map(modes, &lhs, &rhs)?;
+                self.script_map(modes, &lhs, rhs)?;
                 Ok(Value::Nil)
             }
             "command" => {
@@ -283,16 +354,7 @@ impl Editor {
                 let line: String = lua.unpack_multi(args).map_err(bad)?;
                 let line = line.trim_start();
                 let line = line.strip_prefix(':').unwrap_or(line);
-                // ビジュアルの選択は、ユーザーコマンドが終わるまで消費しない。`:fill` と
-                // `:stroke` を続けて呼ぶと、2つめの対象が無くなってしまうため。
-                let held = self.visual().is_some().then(|| self.state.clone());
-                let result = self.run(Action::Ex(line.to_owned()));
-                if let Some(state) = held
-                    && matches!(self.state, ModeState::Normal)
-                {
-                    self.state = state;
-                }
-                match result {
+                match self.run(Action::Ex(line.to_owned())) {
                     Ok(Some(text)) => Ok(Value::String(
                         lua.create_string(text).map_err(|e| message_of(&e))?,
                     )),
@@ -300,12 +362,18 @@ impl Editor {
                     Err(error) => Err(error.to_string()),
                 }
             }
+            "print" => {
+                let text: String = lua.unpack_multi(args).map_err(bad)?;
+                let script = self.script.as_mut().ok_or("no script state")?;
+                script.printed.push(text);
+                Ok(Value::Nil)
+            }
             _ => Err(format!("unknown function: {name}")),
         }
     }
 
-    /// `vink.map(mode, lhs, rhs)`。モードを全部確かめてから割り当てる。
-    fn script_map(&mut self, modes: Value, lhs: &str, rhs: &str) -> Result<(), String> {
+    /// `vink.map(mode, lhs, rhs)`。モードと右辺を全部確かめてから割り当てる。
+    fn script_map(&mut self, modes: Value, lhs: &str, rhs: Value) -> Result<(), String> {
         let names: Vec<String> = match modes {
             Value::String(name) => vec![name.to_string_lossy()],
             Value::Table(list) => list
@@ -318,14 +386,27 @@ impl Editor {
             .iter()
             .map(|name| parse_mode(name))
             .collect::<Result<Vec<_>, _>>()?;
-        let line = rhs
-            .strip_prefix(':')
-            .ok_or("rhs must be a ':' command line, e.g. \":fill #e76f51\"")?;
-        let line = line.strip_suffix("<CR>").unwrap_or(line);
+        let line = match rhs {
+            Value::String(text) => {
+                let text = text.to_string_lossy();
+                let line = text.strip_prefix(':').ok_or(RHS_USAGE)?;
+                line.strip_suffix("<CR>").unwrap_or(line).to_owned()
+            }
+            // 関数は名前の無いユーザーコマンドにする。キーから見れば `:<Lua#N>` を打つのと
+            // 同じなので、undo・`.`・マクロ・ビジュアルの扱いがユーザーコマンドと揃う。
+            Value::Function(function) => {
+                let script = self.script.as_mut().ok_or("no script state")?;
+                script.anonymous += 1;
+                let name = format!("{ANONYMOUS_PREFIX}{}>", script.anonymous);
+                script.commands.insert(name.clone(), function);
+                name
+            }
+            _ => return Err(RHS_USAGE.into()),
+        };
         for mode in modes {
             self.parser
                 .keymap_mut()
-                .bind(mode, lhs, Bind::Action(Action::Ex(line.to_owned())))
+                .bind(mode, lhs, Bind::Action(Action::Ex(line.clone())))
                 .map_err(describe_keymap_error)?;
         }
         Ok(())
@@ -346,6 +427,8 @@ impl Editor {
         Ok(())
     }
 }
+
+const RHS_USAGE: &str = "rhs must be a ':' command line (e.g. \":fill #e76f51\") or a function";
 
 /// モード名。vim の `:nmap` `:vmap` の頭文字に倣う。ドローモードは `d`。
 fn parse_mode(name: &str) -> Result<Mode, String> {
@@ -466,9 +549,31 @@ end)
         assert_eq!(object.style.fill, Some(ACCENT));
         assert_eq!(object.style.stroke, INK);
         assert_eq!(object.style.stroke_width, 3.0);
-        // 1回の undo で1つずつ戻る (中の `:` コマンドがそれぞれ履歴に積まれる)。
+    }
+
+    #[test]
+    fn ユーザー定義コマンド1回はundo1回で戻る() {
+        let mut editor = configured(&format!(
+            "{ACCENT_COMMAND}\nvink.command(\"Twice\", function() vink.ex(\"Accent\"); vink.ex(\"move 8 0\") end)"
+        ));
+        feed(&mut editor, "i2l<Space><Esc>");
+        let state = |editor: &Editor| {
+            let object = editor.document.objects_in_z_order().next().unwrap();
+            (object.anchor(), object.style.fill, object.style.stroke)
+        };
+        let drawn = state(&editor);
+        // 入れ子のユーザーコマンドも外側の1回にまとまる。
+        feed(&mut editor, ":Twice<CR>");
+        assert_ne!(state(&editor), drawn);
         feed(&mut editor, "u");
-        assert_eq!(fills(&editor), [Some(ACCENT)]);
+        assert_eq!(state(&editor), drawn);
+        feed(&mut editor, "<C-r>");
+        let object = editor.document.objects_in_z_order().next().unwrap();
+        assert_eq!(
+            (object.style.fill, object.style.stroke),
+            (Some(ACCENT), INK)
+        );
+        assert_eq!(object.anchor(), drawn.0 + kurbo::Vec2::new(8.0, 0.0));
     }
 
     #[test]
@@ -498,6 +603,149 @@ end)
             .collect();
         assert_eq!(styles, [(Some(ACCENT), INK), (Some(ACCENT), INK)]);
         assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn ビジュアルで割り当てたキーからでも選択は最後まで保つ() {
+        // 別の実装で、最初の `vink.ex` が選択を消費して2つめ以降がカーソル直下に効いた。
+        // キーの割り当てから呼ぶと `:` を通らず、ビジュアルのまま実行される。
+        let source = format!(
+            r##"{ACCENT_COMMAND}
+vink.map("v", "ga", ":Accent")
+vink.map("v", "gb", function()
+  vink.ex("fill #264653")
+  vink.ex("stroke #e76f51")
+end)
+"##
+        );
+        for (keys, fill, stroke) in [("ga", ACCENT, INK), ("gb", INK, ACCENT)] {
+            let mut editor = configured(&source);
+            two_lines(&mut editor);
+            feed(&mut editor, &format!("v4k{keys}"));
+            assert!(editor.message().is_none(), "{:?}", editor.message());
+            let styles: Vec<(Option<Color>, Color)> = editor
+                .document
+                .objects_in_z_order()
+                .map(|o| (o.style.fill, o.style.stroke))
+                .collect();
+            assert_eq!(
+                styles,
+                [(Some(fill), stroke), (Some(fill), stroke)],
+                "{keys}"
+            );
+            // 終わったら選択を消費してノーマルへ。`gv` で戻せる。
+            assert_eq!(editor.mode(), Mode::Normal);
+            feed(&mut editor, "gv");
+            assert_eq!(editor.visual().unwrap().selection.len(), 2);
+        }
+    }
+
+    #[test]
+    fn 割り当てた関数は名前の無いユーザーコマンドとして動く() {
+        let mut editor = configured(
+            r##"vink.map("n", "ga", function() vink.ex("fill #e76f51"); vink.ex("stroke #264653") end)"##,
+        );
+        two_lines(&mut editor);
+        feed(&mut editor, "ga");
+        // undo は1回、`.` は関数ごと繰り返す。
+        feed(&mut editor, "u");
+        assert_eq!(fills(&editor), [None, None]);
+        feed(&mut editor, "ga4k.");
+        let styles: Vec<(Option<Color>, Color)> = editor
+            .document
+            .objects_in_z_order()
+            .map(|o| (o.style.fill, o.style.stroke))
+            .collect();
+        assert_eq!(styles, [(Some(ACCENT), INK), (Some(ACCENT), INK)]);
+        // 補完には出さない。
+        let vocabulary = editor.vocabulary();
+        assert!(!vocabulary.commands.iter().any(|(n, _)| n.starts_with('<')));
+    }
+
+    #[test]
+    fn 割り当てた関数のエラーもステータスラインに出る() {
+        let mut editor =
+            configured("vink.map(\"n\", \"ga\", function()\n  vink.ex(\"fill #e76f51\")\nend)");
+        feed(&mut editor, "ga");
+        assert_eq!(
+            error_text(&editor),
+            "init.lua:2: vink.ex: no object under the cursor"
+        );
+    }
+
+    #[test]
+    fn printはステータスラインに出る() {
+        let editor = configured(r#"print("loaded", 3, nil)"#);
+        let message = editor.message().unwrap();
+        assert_eq!(
+            (message.text.as_str(), message.is_error),
+            ("loaded 3 nil", false)
+        );
+
+        let mut editor = configured(
+            r#"
+vink.command("Talk", function() print("one"); print("two"); return "done" end)
+vink.command("Fail", function() print("lost"); error("boom") end)
+vink.command("Outer", function() print("outer"); vink.ex("Talk") end)
+"#,
+        );
+        feed(&mut editor, ":Talk<CR>");
+        assert_eq!(editor.message().unwrap().text, "one | two | done");
+        // エラーのときはエラーだけを出す。
+        feed(&mut editor, ":Fail<CR>");
+        assert_eq!(error_text(&editor), "init.lua:3: boom");
+        // 入れ子の内側の print も外側の終わりにまとめて出る。内側の戻り値は出ない。
+        feed(&mut editor, ":Outer<CR>");
+        assert_eq!(editor.message().unwrap().text, "outer | one | two");
+    }
+
+    #[test]
+    fn 起動時の設定による編集は開いた時点の状態になる() {
+        let dir = std::env::temp_dir().join(format!("vink-startup-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("init.lua");
+        std::fs::write(&path, r#"vink.ex("resize 1600x1200")"#).unwrap();
+        let mut editor = Editor::default();
+        editor.start_with_config(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        assert_eq!(editor.document.canvas, kurbo::Size::new(1600.0, 1200.0));
+        // 未保存扱いにせず、undo でも戻らない。カーソルは新しい中央へ。
+        assert!(!editor.is_modified());
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.canvas, kurbo::Size::new(1600.0, 1200.0));
+        assert_eq!(editor.cursor(), Point::new(800.0, 600.0));
+    }
+
+    #[test]
+    fn スクリプトの中でモードを変える操作は巻き戻さない() {
+        let mut editor = configured(r#"vink.command("Fresh", function() vink.ex("enew!") end)"#);
+        two_lines(&mut editor);
+        feed(&mut editor, "v4k:Fresh<CR>");
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(editor.document.object_count(), 0);
+    }
+
+    #[test]
+    fn docsの設定例はそのまま読める() {
+        let mut editor = configured(include_str!("../../docs/init.lua"));
+        let message = editor.message().unwrap();
+        assert_eq!(
+            (message.text.as_str(), message.is_error),
+            ("init.lua loaded", false)
+        );
+        assert_eq!(editor.grid, 10.0);
+        feed(&mut editor, "i2l<Space><Esc>gs");
+        let object = editor.document.objects_in_z_order().next().unwrap();
+        assert_eq!(
+            (object.style.fill, object.style.stroke_width),
+            (Some(Color::from_rgb8(0x2a, 0x9d, 0x8f)), 8.0)
+        );
+        feed(&mut editor, ":Fine 0<CR>");
+        assert_eq!(error_text(&editor), "init.lua:28: usage: :Fine [width]");
+        feed(&mut editor, ":Fine<CR>");
+        assert_eq!(editor.message().unwrap().text, "grid width 4");
     }
 
     #[test]
@@ -563,6 +811,8 @@ vink.command("Raise", function() error("custom failure") end)
         let editor = configured(r#"vink.map("n", "g", ":fill none")"#);
         assert!(error_text(&editor).contains("prefix"));
         let editor = configured(r#"vink.map("n", "ga", "fill none")"#);
+        assert!(error_text(&editor).contains("rhs must be"));
+        let editor = configured(r#"vink.map("n", "ga", 42)"#);
         assert!(error_text(&editor).contains("rhs must be"));
         let editor = configured(r#"vink.command("lower", function() end)"#);
         assert!(error_text(&editor).contains("uppercase"));
