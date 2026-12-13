@@ -1,8 +1,8 @@
 //! モード別キーマップ表 (仕様書 §5)。
 //!
 //! キー割り当てはハードコードせず、`(記法, 束縛)` の表から構築する。設定ファイルで
-//! 差し替え可能な構造にしておく、という §5 の要求はこの形で満たしている
-//! (設定ファイル自体はMVP外 / §8)。
+//! 差し替え可能な構造にしておく、という §5 の要求はこの形で満たしている。
+//! 設定ファイル (M10、`editor/script.rs`) は [`Keymap::bind`] で割り当てを足す。
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,8 +22,7 @@ pub enum Bind {
     Simple(SimpleAction),
     /// 引数まで決まった操作。`:fill #ff0000` のようなものを1つのキーに割り当てる。
     /// オペレータの目的語にはならず、カウントも取らない。既定の表には無く、
-    /// 設定ファイル (M10) から足す入口。
-    #[allow(dead_code, reason = "既定の表は使わない。M10 の設定ファイルから足す")]
+    /// 設定ファイル (M10) の `vink.map` はこれを足す。
     Action(Action),
 }
 
@@ -144,7 +143,6 @@ impl Keymap {
     /// 割り当てを1つ足す。設定ファイル (M10) はここを入口にする。
     ///
     /// 既存の割り当てと接頭辞関係になる (曖昧になる) ものは弾く (§5)。
-    #[allow(dead_code, reason = "M10 の設定ファイルから使う")]
     pub fn bind(&mut self, mode: Mode, notation: &str, bind: Bind) -> Result<(), KeymapError> {
         self.modes.entry(mode).or_default().insert(notation, bind)
     }

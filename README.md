@@ -26,7 +26,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 
 ## 現在の状態
 
-開発初期であり、M9 (配布) まで実装した。
+開発初期であり、M10 (設定と拡張) まで実装した。
 線と図形を描き、オブジェクトを選んで編集や変形をして、SVG として読み書きできる。
 
 - グリッド付きキャンバスの表示
@@ -47,9 +47,10 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - ジャンプリスト (`Ctrl-o` `Ctrl-i`)
 - ステータスライン(モード / カーソル座標 / 表示倍率 / 入力中のキーシーケンス / 直前のコマンドの結果)
 - Linux と Windows のバイナリの配布 (下の「入手」)
+- Lua の設定ファイルによるキー割り当て・既定値・ユーザー定義コマンド (下の「設定ファイル」)
 
-グループ化、曲線、画像、テキスト、設定ファイルはまだ無い。
-次は設定ファイルとスクリプトによる拡張に取りかかり、そのあとグループ、画像、テキストの順に進める。
+グループ化、曲線、画像、テキストはまだ無い。
+次はグループに取りかかり、そのあと画像、テキストの順に進める。
 マイルストーンの全体像と今後の課題は [vink-spec.md](vink-spec.md) の §7 と §8 を参照。
 
 ### 今動くキー
@@ -141,6 +142,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 | `:set grid` / `nogrid` / `grid!` | グリッド線の表示 |
 | `:resize WxH` | キャンバスサイズを変える |
 | `:move X Y` / `:scale N%` / `:rotate N` | 対象を数値指定で変形する。基準点は対象の中心 |
+| `:source [file]` | 設定ファイルを読み直す。`file` を渡せば、そのファイルを今の設定に足して読む |
 
 入力中は `↑` `↓` (または `Ctrl-p` `Ctrl-n`) で履歴を遡れる。
 打ちかけの文字列を接頭辞として絞り込む。
@@ -169,6 +171,42 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 `:e` で読み込める SVG は素直なものに限られる。
 CSS による指定、`<use>` の展開、`transform` の連鎖、`<text>` や `<image>` には対応せず、読み取れない要素は飛ばす。
 これは vink が図形を `<rect>` `<ellipse>` のまま往復させるために読み込みを自前で書いているためで、理由は [vink-spec.md](vink-spec.md) の §9「SVG 入出力」にある。
+
+## 設定ファイル
+
+起動時に Lua (5.4) の設定ファイルを読む。
+置き場所は Linux などなら `~/.config/vink/init.lua` (`$XDG_CONFIG_HOME` があれば `$XDG_CONFIG_HOME/vink/init.lua`)、Windows なら `%APPDATA%\vink\init.lua`。
+環境変数 `VINK_CONFIG` で別のファイルを指せる。
+書き換えたら `:source` で読み直せる。
+
+```lua
+-- 既定値は `:` コマンドで決める
+vink.ex("set strokewidth=3")
+
+-- `:` コマンド1行をキーに割り当てる。モードは "n" (ノーマル) "v" (ビジュアル) "i" (ドロー。"d" も可)
+vink.map({ "n", "v" }, "ga", ":fill #e76f51")
+
+-- ユーザー定義の `:` コマンド。名前は大文字で始める
+vink.command("Accent", function(args)
+  vink.ex("fill #2a9d8f")
+  vink.ex("stroke #264653 " .. (args or "4"))
+end)
+
+-- 関数を直接キーに割り当ててもよい
+vink.map("n", "gs", function() vink.ex("Accent 8") end)
+```
+
+スクリプトから使えるのは `vink.map` `vink.command` `vink.ex` の3つ。
+エディタへは `:` コマンドの文字列を通して頼む。
+もっと長い例は [docs/init.lua](docs/init.lua) にある。
+
+- `:Accent` は `Tab` で補完に出る。中で何回 `:` コマンドを呼んでも `u` 1回で戻り、`.` で丸ごと繰り返せる。
+- ビジュアルモードで選んでから実行すると、中のどの `vink.ex` も同じ選択に効く。
+- `print(...)` や、コマンドの関数が返した文字列はステータスラインに出る。
+- 設定のエラーで起動が止まることはない。ステータスラインに `init.lua:3: vink.ex: bad color: nope` のようにファイル名と行番号付きで出る。
+  構文エラーがあるとファイル全体が効かない。実行時エラーなら、その行の手前までは効いている。
+- スクリプトからファイルや OS には直接触れない (`io` `os` `require` は無い)。保存や読み込みは `vink.ex("w out.svg")` のように `:` コマンドを通す。
+  1回の実行は2秒までで、終わらないループは止められる。
 
 ## 入手
 

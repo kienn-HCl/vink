@@ -50,12 +50,15 @@ pub struct App {
 
 impl App {
     pub fn new(painter: Painter) -> Self {
+        let mut editor = Editor::default();
+        // 設定ファイル (M10)。失敗しても起動は止めず、ステータスラインに出す。
+        editor.load_startup_config();
         Self {
             state: RenderState::Suspended(None),
             // 大きさは最初の描画で合わせる。
             frame: Frame::new(1, 1),
             painter,
-            editor: Editor::default(),
+            editor,
             modifiers: ModifiersState::empty(),
         }
     }

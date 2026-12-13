@@ -22,6 +22,7 @@ use crate::view::View;
 mod draw;
 mod edit;
 mod ex;
+mod script;
 mod selection;
 mod transform;
 
@@ -33,6 +34,7 @@ use transform::PendingTransform;
 use ex::BoolOption;
 #[cfg(test)]
 pub use ex::vocabulary;
+use script::Script;
 
 /// グリッド幅の既定値 (§3.3)。`:set gridwidth=N` で変更する。
 pub const DEFAULT_GRID: f64 = 8.0;
@@ -228,6 +230,10 @@ pub struct Editor {
     command_line: CommandLine,
     message: Option<Message>,
     quit: bool,
+    /// 設定と拡張のスクリプト (M10)。設定ファイルを読むまで作らない。
+    script: Option<Script>,
+    /// スクリプトの呼び出しの入れ子の深さ。ユーザー定義コマンドが自分を呼ぶ無限再帰を止める。
+    script_depth: u32,
 }
 
 impl Default for Editor {
@@ -255,6 +261,8 @@ impl Default for Editor {
             command_line: CommandLine::default(),
             message: None,
             quit: false,
+            script: None,
+            script_depth: 0,
         };
         // キャンバス中央から始める。仕様に定めがないので暫定 (§9)。
         editor.cursor = editor.clamp_to_grid(cursor);
