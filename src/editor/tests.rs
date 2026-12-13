@@ -2400,6 +2400,138 @@ mod basics {
 }
 
 #[cfg(test)]
+mod ex_repeat_tests {
+    //! `:` 系の編集の `.` (§4.1)。対象は再生のたびに解決し直す。
+    use super::basics::feed;
+    use super::*;
+
+    const GREEN: Color = Color::from_rgb8(0, 255, 0);
+
+    /// 縦に並べた矩形 `count` 個。z順は上から。カーソルは先頭の代表点 (左上の角)。
+    fn editor_with_rects(count: usize) -> Editor {
+        let mut editor = Editor::default();
+        let mut layer = crate::document::Layer::new("layer0");
+        for i in 0..count {
+            let y = 96.0 + 80.0 * i as f64;
+            let shape = Shape::rect(Rect::new(96.0, y, 160.0, y + 32.0));
+            layer
+                .objects
+                .push(editor.document.new_object(shape, Style::default()));
+        }
+        editor.document.replace_layers(vec![layer]);
+        editor.cursor = Point::new(96.0, 96.0);
+        editor
+    }
+
+    fn fill_at(editor: &Editor, z: usize) -> Option<Color> {
+        editor.document.object_at_z(z).unwrap().style.fill
+    }
+
+    #[test]
+    fn ドットでfillを塗り回せる() {
+        let mut editor = editor_with_rects(3);
+        feed(&mut editor, ":fill #00ff00<CR>");
+        assert_eq!(fill_at(&editor, 0), Some(GREEN));
+        assert_eq!(fill_at(&editor, 1), None);
+
+        feed(&mut editor, "w.w.");
+        assert!(editor.message().is_none_or(|m| !m.is_error));
+        for z in 0..3 {
+            assert_eq!(fill_at(&editor, z), Some(GREEN), "{z} 番目");
+        }
+        // 1回の `.` は1つの undo 単位
+        feed(&mut editor, "u");
+        assert_eq!(fill_at(&editor, 2), None);
+        assert_eq!(fill_at(&editor, 1), Some(GREEN));
+    }
+
+    #[test]
+    fn ドットでstrokeを線幅ごと繰り返す() {
+        let mut editor = editor_with_rects(2);
+        feed(&mut editor, ":stroke #00ff00 5<CR>w.");
+        let style = editor.document.object_at_z(1).unwrap().style;
+        assert_eq!(style.stroke, GREEN);
+        assert_eq!(style.stroke_width, 5.0);
+    }
+
+    #[test]
+    fn ドットでscaleとrotateを繰り返す() {
+        let mut editor = editor_with_rects(2);
+        // 拡大した1つ目からはカーソルが外れるので、2つ目へは直接移る
+        feed(&mut editor, ":scale 200<CR>");
+        editor.cursor = Point::new(96.0, 176.0);
+        feed(&mut editor, ".");
+        let b = editor.document.object_at_z(1).unwrap().bounding_box();
+        assert!((b.width() - 128.0).abs() < 1e-6, "{b:?}");
+
+        let mut editor = editor_with_rects(2);
+        feed(&mut editor, ":rotate 30<CR>w.");
+        let Shape::Rect(rect) = editor.document.object_at_z(1).unwrap().shape else {
+            panic!("矩形のまま回る");
+        };
+        assert!((rect.rotation - 30f64.to_radians()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ビジュアルから実行したfillもドットではカーソル直下に効く() {
+        let mut editor = editor_with_rects(3);
+        // 上の2つを選んで塗る
+        feed(&mut editor, "vw:fill #00ff00<CR>");
+        assert_eq!(fill_at(&editor, 0), Some(GREEN));
+        assert_eq!(fill_at(&editor, 1), Some(GREEN));
+        // ノーマルで `.` を押すと、そのときのカーソル直下が対象になる
+        feed(&mut editor, "w.");
+        assert_eq!(fill_at(&editor, 2), Some(GREEN));
+    }
+
+    #[test]
+    fn ドットで繰り返すfillは対象が無ければエラーで何も変えない() {
+        let mut editor = editor_with_rects(1);
+        feed(&mut editor, ":fill #00ff00<CR>");
+        editor.cursor = Point::new(400.0, 400.0);
+        feed(&mut editor, ".");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+    }
+
+    #[test]
+    fn 設定や保存はドットの対象にならない() {
+        // ドキュメントの中身を変えないものは覚えない (vim がヤンクを覚えないのと同じ)。
+        let mut editor = editor_with_rects(3);
+        feed(&mut editor, ":fill #00ff00<CR>");
+        let path = std::env::temp_dir().join(format!("vink-ex-repeat-{}.svg", std::process::id()));
+        feed(&mut editor, ":set fill=#ff0000<CR>");
+        feed(&mut editor, ":set gridwidth=8<CR>");
+        feed(&mut editor, &format!(":w {}<CR>", path.display()));
+        let _ = std::fs::remove_file(&path);
+        feed(&mut editor, "w.");
+        assert_eq!(
+            fill_at(&editor, 1),
+            Some(GREEN),
+            "直前の編集は :fill のまま"
+        );
+    }
+
+    #[test]
+    fn 失敗したコマンドは直前の編集を置き換えない() {
+        let mut editor = editor_with_rects(2);
+        feed(&mut editor, ":fill #00ff00<CR>");
+        feed(&mut editor, ":fill #zzz<CR>");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        feed(&mut editor, "w.");
+        assert_eq!(fill_at(&editor, 1), Some(GREEN));
+    }
+
+    #[test]
+    fn resizeはドットの対象にならない() {
+        let mut editor = editor_with_rects(2);
+        feed(&mut editor, "dd:resize 400x300<CR>");
+        // 残った1つ (元の2番目) へ移って `.` を押すと `dd` が繰り返される
+        feed(&mut editor, "w.");
+        assert_eq!(editor.document.object_count(), 0);
+    }
+}
+
+#[cfg(test)]
 mod display_option_tests {
     use super::basics::feed;
     use super::*;

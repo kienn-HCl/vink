@@ -22,6 +22,13 @@ pub struct ExCommand {
     pub name: &'static str,
     /// 引数の種類。補完が候補を選ぶのに使う。
     pub arg: ArgKind,
+    /// 暗黙の対象 (§3.2) を変える編集か。成功したら `.` の対象として覚える (§4.1)。
+    ///
+    /// `.` は対象を解決し直すので、別の図形へ移って押せばそちらに効く。`:set` (ペン) や
+    /// `:w` `:e` はドキュメントの中身を変えないので覚えない (vim がヤンクを `.` の対象に
+    /// しないのと同じ)。`:resize` は対象を取らず、繰り返しても同じ大きさになるだけなので
+    /// これも覚えない。
+    repeatable: bool,
     /// 処理。引数は名前の後ろの文字列 (前後の空白を除いたもの、無ければ `None`)。
     run: fn(&mut Editor, Option<&str>) -> RunResult,
 }
@@ -33,83 +40,99 @@ pub const EX_COMMANDS: &[ExCommand] = &[
     ExCommand {
         name: "w",
         arg: ArgKind::Path,
+        repeatable: false,
         run: |editor, arg| editor.write(arg),
     },
     ExCommand {
         name: "wq",
         arg: ArgKind::Path,
+        repeatable: false,
         run: |editor, arg| editor.write_and_quit(arg),
     },
     // `:x` は `:wq` の別名 (§4.4)。
     ExCommand {
         name: "x",
         arg: ArgKind::Path,
+        repeatable: false,
         run: |editor, arg| editor.write_and_quit(arg),
     },
     ExCommand {
         name: "q",
         arg: ArgKind::None,
+        repeatable: false,
         run: |editor, _| editor.request_quit(false),
     },
     ExCommand {
         name: "q!",
         arg: ArgKind::None,
+        repeatable: false,
         run: |editor, _| editor.request_quit(true),
     },
     ExCommand {
         name: "e",
         arg: ArgKind::Path,
+        repeatable: false,
         run: |editor, arg| editor.edit_file(arg, false),
     },
     ExCommand {
         name: "e!",
         arg: ArgKind::Path,
+        repeatable: false,
         run: |editor, arg| editor.edit_file(arg, true),
     },
     ExCommand {
         name: "enew",
         arg: ArgKind::None,
+        repeatable: false,
         run: |editor, _| editor.new_document(false),
     },
     ExCommand {
         name: "enew!",
         arg: ArgKind::None,
+        repeatable: false,
         run: |editor, _| editor.new_document(true),
     },
     ExCommand {
         name: "set",
         arg: ArgKind::Setting,
+        repeatable: false,
         run: |editor, arg| editor.set_option(arg),
     },
     ExCommand {
         name: "fill",
         arg: ArgKind::Value,
+        repeatable: true,
         run: |editor, arg| editor.set_fill(arg),
     },
     ExCommand {
         name: "stroke",
         arg: ArgKind::Value,
+        repeatable: true,
         run: |editor, arg| editor.set_stroke(arg),
     },
     ExCommand {
         name: "resize",
         arg: ArgKind::Value,
+        repeatable: false,
         run: |editor, arg| editor.resize_canvas(arg),
     },
     // 数値指定の変形。基準点は対話版の大文字と同じく対象自身の中心。
     ExCommand {
         name: "move",
         arg: ArgKind::Value,
+        repeatable: true,
         run: |editor, arg| editor.command_transform(TransformVerb::Move, arg),
     },
     ExCommand {
         name: "scale",
         arg: ArgKind::Value,
+        repeatable: true,
         run: |editor, arg| editor.command_transform(TransformVerb::ScaleAtCenter, arg),
     },
     ExCommand {
         name: "rotate",
         arg: ArgKind::Value,
+        repeatable: true,
         run: |editor, arg| editor.command_transform(TransformVerb::RotateAtCenter, arg),
     },
 ];
@@ -282,7 +305,13 @@ impl Editor {
             .iter()
             .find(|command| command.name == name)
             .ok_or_else(|| Error::from(format!("unknown command: {name}")))?;
-        (command.run)(self, argument)
+        let result = (command.run)(self, argument)?;
+        if command.repeatable {
+            // 行ごと覚え、`.` で読み直す。`:move` などは変形として覚えた量を上書きするが、
+            // 同じ行を読めば同じ量になる。
+            self.remember_edit(Action::Ex(line.to_owned()));
+        }
+        Ok(result)
     }
 
     /// `:w [file]` — 書き出す。

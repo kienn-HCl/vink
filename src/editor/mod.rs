@@ -203,7 +203,8 @@ pub struct Editor {
     ///
     /// キー列ではなく確定した操作を覚える。対象は再生時に解決し直すので、別の
     /// オブジェクトへ移ってから `.` を押せばそちらに効く。変形は確定したときの量を
-    /// 持った [`Action::TransformBy`] として覚える。
+    /// 持った [`Action::TransformBy`] として覚える。`:fill` などの `:` コマンドは行のまま
+    /// [`Action::Ex`] として覚える (登録表の `repeatable`)。
     last_edit: Option<Action>,
     /// `.` の再生中。再生した編集で `last_edit` を上書きしないための目印。
     repeating: bool,
