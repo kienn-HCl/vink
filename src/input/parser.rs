@@ -56,6 +56,11 @@ impl Parser {
         }
     }
 
+    /// キーマップ。設定ファイル (M10) が割り当てを足し、読み直しで差し戻す。
+    pub fn keymap_mut(&mut self) -> &mut Keymap {
+        &mut self.keymap
+    }
+
     /// 入力中のキーシーケンス。ステータスラインの showcmd に出す (§6)。
     pub fn pending_display(&self) -> &str {
         &self.display

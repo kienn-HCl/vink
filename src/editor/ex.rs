@@ -92,6 +92,13 @@ pub const EX_COMMANDS: &[ExCommand] = &[
         repeatable: false,
         run: |editor, _| editor.new_document(true),
     },
+    // 設定ファイルを読み直す (M10)。引数があればそのファイルを今の状態に足して読む。
+    ExCommand {
+        name: "source",
+        arg: ArgKind::Path,
+        repeatable: false,
+        run: |editor, arg| editor.source(arg),
+    },
     ExCommand {
         name: "set",
         arg: ArgKind::Setting,
@@ -192,9 +199,11 @@ pub fn vocabulary() -> Vocabulary {
     }
     settings.extend(VALUE_SETTINGS.iter().map(|s| format!("{}=", s.name)));
     settings.sort();
-    let mut commands: Vec<(&'static str, ArgKind)> =
-        EX_COMMANDS.iter().map(|c| (c.name, c.arg)).collect();
-    commands.sort_by_key(|(name, _)| *name);
+    let mut commands: Vec<(String, ArgKind)> = EX_COMMANDS
+        .iter()
+        .map(|c| (c.name.to_owned(), c.arg))
+        .collect();
+    commands.sort_by(|a, b| a.0.cmp(&b.0));
     Vocabulary { commands, settings }
 }
 
@@ -279,11 +288,11 @@ impl Editor {
             // 補完。同じキーを続けて押すと候補を順に送る。
             (KeyCode::Tab, _) => {
                 self.command_line
-                    .complete(true, &vocabulary(), &cmdline::read_dir);
+                    .complete(true, &self.vocabulary(), &cmdline::read_dir);
             }
             (KeyCode::BackTab, _) => {
                 self.command_line
-                    .complete(false, &vocabulary(), &cmdline::read_dir);
+                    .complete(false, &self.vocabulary(), &cmdline::read_dir);
             }
             (KeyCode::Char(c), false) => self.command_line.push(c),
             _ => {}
@@ -301,10 +310,13 @@ impl Editor {
         if name.is_empty() {
             return DONE;
         }
-        let command = EX_COMMANDS
-            .iter()
-            .find(|command| command.name == name)
-            .ok_or_else(|| Error::from(format!("unknown command: {name}")))?;
+        let Some(command) = EX_COMMANDS.iter().find(|command| command.name == name) else {
+            // 組み込みに無ければ設定ファイルで足したコマンド (M10)。
+            return match self.user_command(name) {
+                Some(function) => self.run_user_command(function, line, argument),
+                None => Err(format!("unknown command: {name}").into()),
+            };
+        };
         let result = (command.run)(self, argument)?;
         if command.repeatable {
             // 行ごと覚え、`.` で読み直す。`:move` などは変形として覚えた量を上書きするが、
