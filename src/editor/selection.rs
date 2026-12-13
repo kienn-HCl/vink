@@ -253,6 +253,10 @@ impl Editor {
             Motion::ColumnEnd => single(Point::new(from.x, canvas.height)),
             Motion::LineStart => single(Point::new(0.0, from.y)),
             Motion::LineEnd => single(Point::new(canvas.width, from.y)),
+            // グリッドの N 行目 / N 列目 (§4.1)。0 始まりなので `{N}G` は `gg{N}j` と同じ所。
+            // キャンバスの外を指したら端の交点で止まる。
+            Motion::Row(n) => single(Point::new(from.x, step(n))),
+            Motion::Column(n) => single(Point::new(step(n), from.y)),
             // 画面に対する移動 (§4.1)。キャンバスではなく見えている範囲で決まるので、
             // ズームしていなければ `gg` / `G` と同じ所に着く。
             Motion::ScreenTop => single(Point::new(from.x, self.view.visible().y0)),

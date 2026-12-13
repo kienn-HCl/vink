@@ -117,12 +117,7 @@ impl Parser {
     fn apply(&mut self, bind: Bind, mode: Mode) -> Outcome {
         match bind {
             Bind::Motion(kind) => {
-                let count = if kind.ignores_count() {
-                    1
-                } else {
-                    self.effective_count()
-                };
-                let motion = kind.with_count(count);
+                let motion = kind.with_count(self.typed_count());
                 let action = match self.operator {
                     Some(operator) => Action::Operate {
                         operator,
@@ -186,6 +181,13 @@ impl Parser {
         let keys = std::mem::take(&mut self.display);
         self.reset();
         Outcome::Unbound(keys)
+    }
+
+    /// 打たれたカウント。どこにも打たれていなければ `None`。
+    ///
+    /// `gg` と `{N}gg` のように、カウントの有無で意味が変わるモーションに渡す。
+    fn typed_count(&self) -> Option<u32> {
+        (self.count1.is_some() || self.count2.is_some()).then(|| self.effective_count())
     }
 
     /// オペレータ前後のカウントは掛け合わせる (vim の `2d3w` = 6個ぶん と同じ)。
@@ -273,8 +275,36 @@ mod tests {
 
     #[test]
     fn カウントを取らないモーションはカウントを無視する() {
-        assert_eq!(motion("10gg"), Motion::ColumnStart);
         assert_eq!(motion("5$"), Motion::LineEnd);
+        assert_eq!(motion("3H"), Motion::ScreenTop);
+        assert_eq!(motion("2g0"), Motion::ScreenLeft);
+    }
+
+    #[test]
+    fn カウント付きのggと大文字gは行番号になる() {
+        // vim の `{N}G` `{N}gg` と同じく、どちらも N 行目へ (§9)。
+        assert_eq!(motion("10gg"), Motion::Row(10));
+        assert_eq!(motion("10G"), Motion::Row(10));
+        // カウントが無ければ端
+        assert_eq!(motion("gg"), Motion::ColumnStart);
+        assert_eq!(motion("G"), Motion::ColumnEnd);
+    }
+
+    #[test]
+    fn 縦棒は列番号を取る() {
+        assert_eq!(motion("12|"), Motion::Column(12));
+        assert_eq!(motion("|"), Motion::Column(0), "カウント無しは左端");
+    }
+
+    #[test]
+    fn オペレータ前後のカウントは行番号でも掛け合わされる() {
+        assert_eq!(
+            feed("2d3G"),
+            Outcome::Action(Action::Operate {
+                operator: Operator::Delete,
+                target: Target::Motion(Motion::Row(6)),
+            })
+        );
     }
 
     #[test]

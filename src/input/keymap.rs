@@ -177,6 +177,7 @@ const MOVEMENT: &[(&str, Bind)] = &[
     ("G", Bind::Motion(MotionKind::ColumnEnd)),
     ("0", Bind::Motion(MotionKind::LineStart)),
     ("$", Bind::Motion(MotionKind::LineEnd)),
+    ("|", Bind::Motion(MotionKind::ToColumn)),
     // 画面に対する移動。キャンバスではなく見えている範囲で決まる (§4.1)。
     ("H", Bind::Motion(MotionKind::ScreenTop)),
     ("M", Bind::Motion(MotionKind::ScreenMiddleRow)),

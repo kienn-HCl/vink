@@ -3299,3 +3299,113 @@ mod movement_everywhere_tests {
         assert_eq!(editor.cursor(), Point::new(120.0, 96.0), "Z で止まる");
     }
 }
+
+#[cfg(test)]
+mod absolute_motion_tests {
+    //! 絶対位置へのモーション `{N}gg` `{N}G` `{N}|` (§4.1)。
+    use super::basics::{editor_at, feed};
+    use super::*;
+
+    #[test]
+    fn カウント付きの大文字gはグリッドのn行目へ行きxを保つ() {
+        let mut editor = editor_at(96.0, 304.0);
+        feed(&mut editor, "10G");
+        assert_eq!(editor.cursor(), Point::new(96.0, 80.0));
+        feed(&mut editor, "3gg");
+        assert_eq!(editor.cursor(), Point::new(96.0, 24.0));
+    }
+
+    #[test]
+    fn 行番号は0始まりでggからのjと同じ所に着く() {
+        // `{N}G` ≡ `gg{N}j`。上端にいるときの相対目盛りの N がそのまま行番号になる。
+        let mut a = editor_at(96.0, 304.0);
+        feed(&mut a, "15G");
+        let mut b = editor_at(96.0, 304.0);
+        feed(&mut b, "gg15j");
+        assert_eq!(a.cursor(), b.cursor());
+    }
+
+    #[test]
+    fn 行番号はグリッド幅に追従する() {
+        let mut editor = editor_at(96.0, 304.0);
+        feed(&mut editor, ":set gridwidth=16<CR>");
+        feed(&mut editor, "5G");
+        assert_eq!(editor.cursor(), Point::new(96.0, 80.0));
+    }
+
+    #[test]
+    fn キャンバスの外を指したら端で止まる() {
+        let mut editor = editor_at(96.0, 304.0);
+        feed(&mut editor, "9999G");
+        assert_eq!(editor.cursor(), Point::new(96.0, 600.0));
+        feed(&mut editor, "9999|");
+        assert_eq!(editor.cursor(), Point::new(800.0, 600.0));
+    }
+
+    #[test]
+    fn カウント無しのggと大文字gは今のまま端へ行く() {
+        let mut editor = editor_at(96.0, 304.0);
+        feed(&mut editor, "gg");
+        assert_eq!(editor.cursor(), Point::new(96.0, 0.0));
+        feed(&mut editor, "G");
+        assert_eq!(editor.cursor(), Point::new(96.0, 600.0));
+    }
+
+    #[test]
+    fn 縦棒はグリッドのn列目へ行きyを保つ() {
+        let mut editor = editor_at(96.0, 304.0);
+        feed(&mut editor, "20|");
+        assert_eq!(editor.cursor(), Point::new(160.0, 304.0));
+        feed(&mut editor, "|");
+        assert_eq!(
+            editor.cursor(),
+            Point::new(0.0, 304.0),
+            "カウント無しは左端"
+        );
+    }
+
+    #[test]
+    fn 格子から外れていても交点に載る() {
+        // 位置モーションなので、跳躍で格子から外れていても交点へ戻る (§3.2)。
+        let mut editor = editor_at(99.5, 301.25);
+        feed(&mut editor, "4G");
+        assert_eq!(editor.cursor(), Point::new(96.0, 32.0));
+        feed(&mut editor, "4|");
+        assert_eq!(editor.cursor(), Point::new(32.0, 32.0));
+    }
+
+    #[test]
+    fn 絶対位置への移動はジャンプリストに積む() {
+        let mut editor = editor_at(96.0, 304.0);
+        feed(&mut editor, "10G");
+        feed(&mut editor, "20|");
+        feed(&mut editor, "<C-o>");
+        assert_eq!(editor.cursor(), Point::new(96.0, 80.0));
+        feed(&mut editor, "<C-o>");
+        assert_eq!(editor.cursor(), Point::new(96.0, 304.0));
+    }
+
+    #[test]
+    fn ドローモードとビジュアルモードでも効く() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "i20|5G<Space><Esc>");
+        let object = editor.document.objects_in_z_order().next().unwrap();
+        assert_eq!(object.anchor(), Point::new(96.0, 96.0));
+        assert_eq!(editor.cursor(), Point::new(160.0, 40.0));
+
+        // ビジュアルでは通った経路が選択に積まれる
+        editor.cursor = Point::new(0.0, 64.0);
+        feed(&mut editor, "v30|");
+        assert_eq!(editor.selection().len(), 1);
+    }
+
+    #[test]
+    fn オペレータの目的語にも取れる() {
+        // 通過ルール (§4.1)。`d5G` は 5 行目までの縦の線分が掠めたものを消す。
+        let mut editor = editor_at(96.0, 160.0);
+        feed(&mut editor, "i4l<Space><Esc>");
+        editor.cursor = Point::new(104.0, 400.0);
+        feed(&mut editor, "d5G");
+        assert_eq!(editor.document.object_count(), 0);
+    }
+}
