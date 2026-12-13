@@ -697,5 +697,21 @@ assert(dofile == nil and loadfile == nil)
                 std::hint::black_box(editor);
             },
         );
+        // 呼び出し1回あたりの重さ。スコープとホスト関数を毎回作るので、その分も入る。
+        let mut editor = configured(&small);
+        feed(&mut editor, "i2l<Space><Esc>");
+        let builtin = Instant::now();
+        for _ in 0..RUNS {
+            editor.run(Action::Ex("fill #e76f51".into())).unwrap();
+        }
+        println!(":fill を直接: {:?}", builtin.elapsed() / RUNS);
+        let user = Instant::now();
+        for _ in 0..RUNS {
+            editor.run(Action::Ex("Accent".into())).unwrap();
+        }
+        println!(
+            ":Accent (中で :fill と :stroke): {:?}",
+            user.elapsed() / RUNS
+        );
     }
 }
