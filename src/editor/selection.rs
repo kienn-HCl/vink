@@ -142,6 +142,12 @@ impl Editor {
     /// 消費した選択は `gv` で戻せるように控える (§4.3)。ノーマルから入ったコマンド
     /// ラインもここでノーマルへ戻る。作図中と変形中には何もしない。
     pub(super) fn consume_selection(&mut self) {
+        // ユーザーコマンドの中では後回しにする。中で `:fill` と `:stroke` を続けて呼ぶと、
+        // 最初の1つが選択を消費して2つ目がカーソル直下に効いてしまう。コマンドを抜けるときに
+        // まとめて消費する (M10)。
+        if self.scripting.in_command() {
+            return;
+        }
         let selection = match std::mem::replace(&mut self.state, ModeState::Normal) {
             ModeState::Visual(visual)
             | ModeState::Command {

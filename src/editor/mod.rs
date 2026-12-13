@@ -22,11 +22,13 @@ use crate::view::View;
 mod draw;
 mod edit;
 mod ex;
+mod script;
 mod selection;
 mod transform;
 
 use draw::DrawState;
 use edit::{Macros, Register};
+use script::Scripting;
 use selection::{TargetPolicy, VisualKind, VisualState};
 use transform::PendingTransform;
 
@@ -228,6 +230,8 @@ pub struct Editor {
     command_line: CommandLine,
     message: Option<Message>,
     quit: bool,
+    /// 設定と拡張のスクリプト (M10)。ユーザー定義の `:` コマンドもここ。
+    scripting: Scripting,
 }
 
 impl Default for Editor {
@@ -255,6 +259,7 @@ impl Default for Editor {
             command_line: CommandLine::default(),
             message: None,
             quit: false,
+            scripting: Scripting::default(),
         };
         // キャンバス中央から始める。仕様に定めがないので暫定 (§9)。
         editor.cursor = editor.clamp_to_grid(cursor);

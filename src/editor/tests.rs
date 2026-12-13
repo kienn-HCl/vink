@@ -3588,13 +3588,18 @@ mod action_tests {
     fn 実装していないコマンドは補完に出ない() {
         // 以前は補完の表と実行の match が別にあり、source や background が
         // 補完で出てくるのに実行すると unknown command になった。
-        for stem in ["so", "back", "noback"] {
+        for stem in ["back", "noback"] {
             let mut editor = Editor::default();
             feed(&mut editor, &format!(":{stem}<Tab>"));
             assert_eq!(editor.command_line(), stem, "{stem} が補われた");
             assert!(editor.command_candidates().is_none());
         }
-        let names: Vec<&str> = vocabulary().commands.iter().map(|(n, _)| *n).collect();
+        let vocabulary = vocabulary();
+        let names: Vec<&str> = vocabulary
+            .commands
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
         let registered: Vec<&str> = ex::EX_COMMANDS.iter().map(|c| c.name).collect();
         for name in &names {
             assert!(registered.contains(name), "{name}");

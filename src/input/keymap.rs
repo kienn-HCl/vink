@@ -23,7 +23,6 @@ pub enum Bind {
     /// 引数まで決まった操作。`:fill #ff0000` のようなものを1つのキーに割り当てる。
     /// オペレータの目的語にはならず、カウントも取らない。既定の表には無く、
     /// 設定ファイル (M10) から足す入口。
-    #[allow(dead_code, reason = "既定の表は使わない。M10 の設定ファイルから足す")]
     Action(Action),
 }
 
@@ -144,7 +143,6 @@ impl Keymap {
     /// 割り当てを1つ足す。設定ファイル (M10) はここを入口にする。
     ///
     /// 既存の割り当てと接頭辞関係になる (曖昧になる) ものは弾く (§5)。
-    #[allow(dead_code, reason = "M10 の設定ファイルから使う")]
     pub fn bind(&mut self, mode: Mode, notation: &str, bind: Bind) -> Result<(), KeymapError> {
         self.modes.entry(mode).or_default().insert(notation, bind)
     }

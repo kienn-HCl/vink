@@ -55,7 +55,11 @@ impl App {
             // 大きさは最初の描画で合わせる。
             frame: Frame::new(1, 1),
             painter,
-            editor: Editor::default(),
+            editor: {
+                let mut editor = Editor::default();
+                editor.load_startup_config();
+                editor
+            },
             modifiers: ModifiersState::empty(),
         }
     }

@@ -135,6 +135,13 @@ pub const EX_COMMANDS: &[ExCommand] = &[
         repeatable: true,
         run: |editor, arg| editor.command_transform(TransformVerb::RotateAtCenter, arg),
     },
+    // 設定を読み直す (M10)。ファイルを省くと設定ファイル。
+    ExCommand {
+        name: "source",
+        arg: ArgKind::Path,
+        repeatable: false,
+        run: |editor, arg| editor.source(arg),
+    },
 ];
 
 /// `:set` の値を取る設定 (`name=value`)。
@@ -192,9 +199,11 @@ pub fn vocabulary() -> Vocabulary {
     }
     settings.extend(VALUE_SETTINGS.iter().map(|s| format!("{}=", s.name)));
     settings.sort();
-    let mut commands: Vec<(&'static str, ArgKind)> =
-        EX_COMMANDS.iter().map(|c| (c.name, c.arg)).collect();
-    commands.sort_by_key(|(name, _)| *name);
+    let mut commands: Vec<(String, ArgKind)> = EX_COMMANDS
+        .iter()
+        .map(|c| (c.name.to_owned(), c.arg))
+        .collect();
+    commands.sort_by(|a, b| a.0.cmp(&b.0));
     Vocabulary { commands, settings }
 }
 
@@ -246,6 +255,18 @@ impl Editor {
         }
     }
 
+    /// 補完の材料。組み込みの表に、スクリプトが足したユーザーコマンドを加える (M10)。
+    pub(super) fn vocabulary(&self) -> Vocabulary {
+        let mut vocabulary = vocabulary();
+        vocabulary.commands.extend(
+            self.scripting
+                .command_names()
+                .map(|name| (name.to_owned(), ArgKind::Value)),
+        );
+        vocabulary.commands.sort_by(|a, b| a.0.cmp(&b.0));
+        vocabulary
+    }
+
     pub(super) fn feed_command_line(&mut self, key: Key) -> RunResult {
         match (key.code, key.ctrl) {
             (KeyCode::Esc, _) => {
@@ -278,12 +299,14 @@ impl Editor {
             (KeyCode::Down, _) | (KeyCode::Char('n'), true) => self.command_line.browse(false),
             // 補完。同じキーを続けて押すと候補を順に送る。
             (KeyCode::Tab, _) => {
+                let vocabulary = self.vocabulary();
                 self.command_line
-                    .complete(true, &vocabulary(), &cmdline::read_dir);
+                    .complete(true, &vocabulary, &cmdline::read_dir);
             }
             (KeyCode::BackTab, _) => {
+                let vocabulary = self.vocabulary();
                 self.command_line
-                    .complete(false, &vocabulary(), &cmdline::read_dir);
+                    .complete(false, &vocabulary, &cmdline::read_dir);
             }
             (KeyCode::Char(c), false) => self.command_line.push(c),
             _ => {}
@@ -301,14 +324,38 @@ impl Editor {
         if name.is_empty() {
             return DONE;
         }
-        let command = EX_COMMANDS
-            .iter()
-            .find(|command| command.name == name)
-            .ok_or_else(|| Error::from(format!("unknown command: {name}")))?;
+        let Some(command) = EX_COMMANDS.iter().find(|command| command.name == name) else {
+            return self.execute_user_command(line, name, argument);
+        };
         let result = (command.run)(self, argument)?;
         if command.repeatable {
             // 行ごと覚え、`.` で読み直す。`:move` などは変形として覚えた量を上書きするが、
             // 同じ行を読めば同じ量になる。
+            self.remember_edit(Action::Ex(line.to_owned()));
+        }
+        Ok(result)
+    }
+
+    /// スクリプトが足した `:` コマンドを実行する (M10)。
+    ///
+    /// 中で編集が起きたら、行ごと `.` の対象として覚える。中の `:fill` などがそれぞれ
+    /// 覚えた分は捨てる。`.` で繰り返すのはユーザーコマンド全体であってほしいので。
+    fn execute_user_command(
+        &mut self,
+        line: &str,
+        name: &str,
+        argument: Option<&str>,
+    ) -> RunResult {
+        let command = self
+            .scripting
+            .find(name)
+            .ok_or_else(|| Error::from(format!("unknown command: {name}")))?;
+        let previous = self.last_edit.take();
+        let result = self.call_user_command(&command, argument);
+        let edited = self.last_edit.is_some();
+        self.last_edit = previous;
+        let result = result?;
+        if edited {
             self.remember_edit(Action::Ex(line.to_owned()));
         }
         Ok(result)

@@ -24,7 +24,7 @@ pub enum ArgKind {
 #[derive(Debug, Clone, Default)]
 pub struct Vocabulary {
     /// コマンド名と引数の種類。名前の順に並べる。
-    pub commands: Vec<(&'static str, ArgKind)>,
+    pub commands: Vec<(String, ArgKind)>,
     /// `:set` の候補。真偽の設定は3つの形、値を取る設定は `name=` の形で並べる。
     pub settings: Vec<String>,
 }
@@ -180,9 +180,12 @@ impl CommandLine {
         let (prefix, stem) = (prefix.to_owned(), stem.to_owned());
         let candidates = match command_of(&prefix) {
             // 最初の語はコマンド名。
-            None => matching(vocabulary.commands.iter().map(|(name, _)| *name), &stem),
+            None => matching(
+                vocabulary.commands.iter().map(|(name, _)| name.as_str()),
+                &stem,
+            ),
             // 引数は、そのコマンドが何を取るかで候補を変える。
-            Some(name) => match vocabulary.commands.iter().find(|(n, _)| *n == name) {
+            Some(name) => match vocabulary.commands.iter().find(|(n, _)| n == name) {
                 Some((_, ArgKind::Setting)) => {
                     matching(vocabulary.settings.iter().map(String::as_str), &stem)
                 }
