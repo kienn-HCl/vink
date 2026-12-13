@@ -5,7 +5,7 @@
 //!
 //! - `vink.map(mode, lhs, rhs)` — キー割り当て。`rhs` は `:` コマンド1行
 //!   (`Bind::Action(Action::Ex(..))` になる) か Lua の関数 (名前の無いユーザーコマンドとして
-//!   登録する)。`mode` は `"n"` `"v"` `"d"` か、その並び
+//!   登録する)。`mode` は `"n"` `"v"` `"i"` (`"d"` も可) か、その並び
 //! - `vink.command(name, function(args) ... end)` — ユーザー定義の `:` コマンド。
 //!   名前は大文字で始める (vim と同じ。組み込みと衝突しない)
 //! - `vink.ex(line)` — `:` コマンドを1行実行する。[`Editor::run`] を通るので、打鍵から
@@ -430,13 +430,18 @@ impl Editor {
 
 const RHS_USAGE: &str = "rhs must be a ':' command line (e.g. \":fill #e76f51\") or a function";
 
-/// モード名。vim の `:nmap` `:vmap` の頭文字に倣う。ドローモードは `d`。
+/// モード名。vim の `:nmap` `:vmap` の頭文字に倣う。
+///
+/// ドローモードは `i` と `d` の両方を受ける。`i` で入るモードで、vim/Neovim の利用者は
+/// 挿入モードを `"i"` と書く。`d` は vink での名前 (draw) から。
 fn parse_mode(name: &str) -> Result<Mode, String> {
     match name {
         "n" | "normal" => Ok(Mode::Normal),
         "v" | "visual" => Ok(Mode::Visual),
-        "d" | "draw" => Ok(Mode::Draw),
-        other => Err(format!("unknown mode: {other} (use \"n\", \"v\" or \"d\")")),
+        "i" | "d" | "draw" => Ok(Mode::Draw),
+        other => Err(format!(
+            "unknown mode: {other} (use \"n\", \"v\", \"i\" or \"d\")"
+        )),
     }
 }
 
@@ -749,6 +754,22 @@ vink.command("Outer", function() print("outer"); vink.ex("Talk") end)
     }
 
     #[test]
+    fn ドローモードはiでもdでも指せる() {
+        for mode in ["i", "d", "draw"] {
+            let mut editor = configured(&format!(
+                r##"vink.map("{mode}", "ga", ":set fill=#e76f51")"##
+            ));
+            assert!(editor.message().is_none(), "{mode}: {:?}", editor.message());
+            // 作図中に割り当てを打ち、ペンを変えてから確定する。
+            feed(&mut editor, "i2lga<Space><Esc>");
+            assert_eq!(fills(&editor), [Some(ACCENT)], "{mode}");
+            // ノーマルには割り当たっていない。
+            feed(&mut editor, "ga");
+            assert_eq!(error_text(&editor), "no mapping: ga", "{mode}");
+        }
+    }
+
+    #[test]
     fn ユーザー定義コマンドは補完に出る() {
         let editor = configured(ACCENT_COMMAND);
         let vocabulary = editor.vocabulary();
@@ -806,7 +827,7 @@ vink.command("Raise", function() error("custom failure") end)
         let editor = configured(r#"vink.map("x", "ga", ":fill none")"#);
         assert_eq!(
             error_text(&editor),
-            "init.lua:1: vink.map: unknown mode: x (use \"n\", \"v\" or \"d\")"
+            "init.lua:1: vink.map: unknown mode: x (use \"n\", \"v\", \"i\" or \"d\")"
         );
         let editor = configured(r#"vink.map("n", "g", ":fill none")"#);
         assert!(error_text(&editor).contains("prefix"));

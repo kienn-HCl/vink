@@ -8,7 +8,7 @@
 vink.ex("set strokewidth=3")
 vink.ex("set gridwidth=10")
 
--- `:` コマンド1行をキーに割り当てる。モードは "n" (ノーマル) "v" (ビジュアル) "d" (ドロー)。
+-- `:` コマンド1行をキーに割り当てる。モードは "n" (ノーマル) "v" (ビジュアル) "i" (ドロー。"d" も可)。
 vink.map({ "n", "v" }, "ga", ":fill #e76f51")
 vink.map({ "n", "v" }, "gn", ":fill none")
 
