@@ -404,6 +404,22 @@ pub struct Placement {
     pub object: Object,
 }
 
+/// 同じ親の中での並び替えで、1つのオブジェクトがどこからどこへ移ったか
+/// (§4.1 の `>` `<`)。
+///
+/// 動いたものそれぞれについて、移動前と移動後の位置を持つ。動かなかったものの相対順は
+/// 変わらないので、動いたものを抜いてから行き先の昇順に差し込めば移動後の並びに、
+/// 移動前の位置へ差し込めば元の並びに戻る ([`crate::history::CommandKind::Reorder`])。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reposition {
+    pub id: ObjectId,
+    /// 並び替えの起きた親。今はレイヤーの番号で、レイヤーをまたいでは動かさない。
+    /// M11 でドキュメントが木になったらグループを指す。
+    pub parent: usize,
+    pub from: usize,
+    pub to: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Layer {
     pub name: String,

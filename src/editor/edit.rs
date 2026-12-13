@@ -34,20 +34,103 @@ pub(super) const MACRO_MAX_DEPTH: u32 = 32;
 
 impl Editor {
     /// オペレータを実行する。対象が無ければエラーにし、選択もモードもそのまま残す。
-    pub(super) fn apply_operator(&mut self, operator: Operator, target: Target) -> RunResult {
+    ///
+    /// `count` は目的語が使わなかったカウント ([`Action::Operate`])。`>` `<` の段数になる。
+    pub(super) fn apply_operator(
+        &mut self,
+        operator: Operator,
+        target: Target,
+        count: u32,
+    ) -> RunResult {
         let targets = self.resolve_target(target)?;
         // 対象が決まった時点で選択は役目を終える。vim と同じく、オペレータの実行で
         // 選択は消費され、ノーマルへ戻る。選び直しは `gv` で復元する (§4.3)。
         self.consume_selection();
+        // ヤンクはドキュメントを変えないので `.` の対象にしない (vim と同じ)。
+        if operator != Operator::Yank {
+            self.remember_edit(Action::Operate {
+                operator,
+                target,
+                count,
+            });
+        }
         match operator {
             Operator::Delete => {
-                // ヤンクはドキュメントを変えないので `.` の対象にしない (vim と同じ)。
-                self.remember_edit(Action::Operate { operator, target });
                 self.delete_at(&targets);
                 DONE
             }
             Operator::Yank => self.yank_at(&targets),
+            Operator::BringForward => self.restack(&targets, true, count),
+            Operator::SendBackward => self.restack(&targets, false, count),
         }
+    }
+
+    /// `>` / `<` — 対象を重なり順で `steps` 段だけ前 / 後ろへ動かす (§4.1)。
+    ///
+    /// 並び替えは同じ親 (今はレイヤー) の中だけで行い、レイヤーはまたがない。端を越えたら
+    /// そこで止まる。対象どうしは追い越さないので、複数を動かしても互いの前後は保たれ、
+    /// 先に端で止まったものの手前で次が止まる。1つも動かなければ履歴に積まない
+    /// (積むと未保存扱いになる / §9)。
+    pub(super) fn restack(&mut self, targets: &[ZIndex], forward: bool, steps: u32) -> RunResult {
+        let steps = usize::try_from(steps.max(1)).unwrap_or(usize::MAX);
+        // 親ごとに (並び順, ID) を集める。
+        let mut by_parent: Vec<(usize, Vec<(usize, ObjectId)>)> = Vec::new();
+        for placement in self.placements_at(targets) {
+            let entry = (placement.index, placement.object.id);
+            match by_parent
+                .iter_mut()
+                .find(|(parent, _)| *parent == placement.layer)
+            {
+                Some((_, members)) => members.push(entry),
+                None => by_parent.push((placement.layer, vec![entry])),
+            }
+        }
+        let mut moves = Vec::new();
+        for (parent, mut members) in by_parent {
+            let len = self.document.layers()[parent].objects.len();
+            if forward {
+                // 前にいるものから動かし、動いた先の1つ手前を次の上限にする。
+                members.sort_unstable_by_key(|&(index, _)| std::cmp::Reverse(index));
+                let mut limit = len - 1;
+                for (from, id) in members {
+                    let to = from.saturating_add(steps).min(limit);
+                    moves.push(Reposition {
+                        id,
+                        parent,
+                        from,
+                        to,
+                    });
+                    limit = to.saturating_sub(1);
+                }
+            } else {
+                members.sort_unstable_by_key(|&(index, _)| index);
+                let mut floor = 0;
+                for (from, id) in members {
+                    let to = from.saturating_sub(steps).max(floor);
+                    moves.push(Reposition {
+                        id,
+                        parent,
+                        from,
+                        to,
+                    });
+                    floor = to + 1;
+                }
+            }
+        }
+        // 動かなかった対象は、動いていないほかのものと同じく相対順を保つので、持たなくてよい。
+        moves.retain(|m| m.from != m.to);
+        if moves.is_empty() {
+            return info(if forward {
+                "already at the front"
+            } else {
+                "already at the back"
+            });
+        }
+        self.history.push(
+            EditCommand::new(CommandKind::Reorder(moves)),
+            &mut self.document,
+        );
+        DONE
     }
 
     pub(super) fn placements_at(&self, targets: &[ZIndex]) -> Vec<Placement> {

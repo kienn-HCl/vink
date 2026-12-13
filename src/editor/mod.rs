@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
 
 use crate::cmdline::CommandLine;
-use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
+use crate::document::{Document, Object, ObjectId, Placement, Reposition, Shape, Style, ZIndex};
 use crate::hint::{HintOutcome, HintState, HintTarget};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
@@ -444,7 +444,11 @@ impl Editor {
                 DONE
             }
             Action::Simple { action, count } => self.apply_simple(action, count),
-            Action::Operate { operator, target } => self.apply_operator(operator, target),
+            Action::Operate {
+                operator,
+                target,
+                count,
+            } => self.apply_operator(operator, target, count),
             Action::TransformBy { verb, amount } => self.transform_by(verb, amount),
             Action::Ex(line) => self.execute(&line),
             Action::PlayMacro { register, count } => self.play_macro(register, count),
