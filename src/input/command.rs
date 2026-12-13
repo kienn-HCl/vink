@@ -126,6 +126,10 @@ pub enum Operator {
     Delete,
     /// `y` — ヤンク。
     Yank,
+    /// `>` — 重なり順で前面へ。カウントで段数 (`3>>` で3つ前へ)。
+    BringForward,
+    /// `<` — 重なり順で背面へ。
+    SendBackward,
 }
 
 /// 押した瞬間に暗黙の対象を掴んで変形を始める動詞 (§4.1)。
@@ -340,7 +344,15 @@ pub enum Action {
     /// モーション。カーソルを動かす。変形中は量の指定になる (§4.1)。
     Move(Motion),
     /// オペレータ + 目的語。
-    Operate { operator: Operator, target: Target },
+    ///
+    /// `count` は目的語が使わなかったカウント。モーションを目的語に取ったときは
+    /// モーションが消費するので 1 になる (`2d3w` は `NextObject(6)`)。目的語を省いた形
+    /// (`3>>`、ビジュアルの `3>`) ではここに入り、`>` `<` が段数として使う。`d` `y` は使わない。
+    Operate {
+        operator: Operator,
+        target: Target,
+        count: u32,
+    },
     /// 引数を取らない単発の動作。`count` は前置されたカウント (無指定なら 1)。
     /// `25+` の 25 や `3zi` の 3 がここに入る。
     Simple { action: SimpleAction, count: u32 },

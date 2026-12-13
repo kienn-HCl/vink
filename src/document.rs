@@ -128,7 +128,11 @@ impl RotatedRect {
     /// 鏡映 (負の倍率) は矩形のまま保てる。矩形は自分の横軸で折り返しても同じ形なので、
     /// 縦の列の向きだけが逆になった行列も「回転 + 正の幅と高さ」で表せる。回転は横の列の
     /// 向きから、幅と高さは2つの列の長さから決まるので、縦の列の向きは結果に効かない。
-    /// 代表点 (左上だった角) は別の角へ移るが、形は同じ (§9)。
+    ///
+    /// 回転角は (-90°, 90°] に収める ([`normalize_half_turn`])。回していない矩形を左右に
+    /// 反転すると横の列が逆を向き、そのままでは 180° の回転が付く。見た目は同じなのに
+    /// SVG に `rotate(180 ...)` が出て、代表点 (回転を適用した左上の角) も反対の角へ移る。
+    /// 収めておけば、反転した軸平行な矩形は軸平行な矩形のままで、代表点も見た目の左上になる。
     pub fn transformed(self, affine: Affine) -> Option<Self> {
         let [a, b, c, d, _, _] = affine.as_coeffs();
         let (sin, cos) = self.rotation.sin_cos();
@@ -145,8 +149,25 @@ impl RotatedRect {
         let size = Size::new(self.rect.width() * len0, self.rect.height() * len1);
         Some(Self {
             rect: Rect::from_center_size(affine * self.center(), size),
-            rotation: col0.y.atan2(col0.x),
+            rotation: normalize_half_turn(col0.y.atan2(col0.x)),
         })
+    }
+}
+
+/// 回転角 (ラジアン、`atan2` の値域) を (-90°, 90°] に収める。
+///
+/// 矩形も楕円も中心まわりに 180° 回すと同じ形になるので、半回転ぶん足し引きしても形は
+/// 変わらない。ちょうど ±90° は計算誤差でどちらにも転ぶので、わずかに +90° 側へ寄せて
+/// 同じ形が同じ値になるようにする。
+fn normalize_half_turn(angle: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    const EPSILON: f64 = 1e-9;
+    if angle > FRAC_PI_2 + EPSILON {
+        angle - PI
+    } else if angle <= -FRAC_PI_2 + EPSILON {
+        angle + PI
+    } else {
+        angle
     }
 }
 
@@ -402,6 +423,22 @@ pub struct Placement {
     pub layer: usize,
     pub index: usize,
     pub object: Object,
+}
+
+/// 同じ親の中での並び替えで、1つのオブジェクトがどこからどこへ移ったか
+/// (§4.1 の `>` `<`)。
+///
+/// 動いたものそれぞれについて、移動前と移動後の位置を持つ。動かなかったものの相対順は
+/// 変わらないので、動いたものを抜いてから行き先の昇順に差し込めば移動後の並びに、
+/// 移動前の位置へ差し込めば元の並びに戻る ([`crate::history::CommandKind::Reorder`])。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reposition {
+    pub id: ObjectId,
+    /// 並び替えの起きた親。今はレイヤーの番号で、レイヤーをまたいでは動かさない。
+    /// M11 でドキュメントが木になったらグループを指す。
+    pub parent: usize,
+    pub from: usize,
+    pub to: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -694,6 +731,7 @@ mod tests {
 #[cfg(test)]
 mod rotated_rect_tests {
     use super::*;
+    use std::f64::consts::FRAC_PI_2;
 
     fn rect() -> RotatedRect {
         RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), 0.0)
@@ -753,6 +791,70 @@ mod rotated_rect_tests {
             }
             assert!(flipped.rect.width() > 0.0 && flipped.rect.height() > 0.0);
         }
+    }
+
+    #[test]
+    fn 回していない矩形を反転しても回転は付かない() {
+        let r = rect();
+        let about_center = |sx: f64, sy: f64| {
+            Affine::translate(r.center().to_vec2())
+                * Affine::scale_non_uniform(sx, sy)
+                * Affine::translate(-r.center().to_vec2())
+        };
+        // 左右、上下、両方 (= 180° 回転)。どれも元と同じ場所に同じ矩形ができる。
+        for (sx, sy) in [(-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+            let flipped = r.transformed(about_center(sx, sy)).unwrap();
+            assert!(flipped.rotation.abs() < 1e-12, "({sx},{sy}): {flipped:?}");
+            assert!((flipped.rect.x0 - r.rect.x0).abs() < 1e-9, "{flipped:?}");
+            assert!((flipped.rect.y0 - r.rect.y0).abs() < 1e-9, "{flipped:?}");
+            assert!((flipped.rect.width() - r.rect.width()).abs() < 1e-9);
+            assert!((flipped.rect.height() - r.rect.height()).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn 反転した矩形の回転は逆向きの角度になる() {
+        // 鏡映した矩形は「回転の向きを逆にした同じ矩形」。半回転ぶんずれた表し方にしない。
+        for rotation in [0.5_f64, -1.2, 1.4] {
+            let r = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), rotation);
+            let flip = Affine::translate(r.center().to_vec2())
+                * Affine::scale_non_uniform(-1.0, 1.0)
+                * Affine::translate(-r.center().to_vec2());
+            let flipped = r.transformed(flip).unwrap();
+            assert!((flipped.rotation + rotation).abs() < 1e-9, "{flipped:?}");
+            assert!((flipped.rect.x0 - r.rect.x0).abs() < 1e-9);
+            assert!((flipped.rect.y0 - r.rect.y0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn 回転角は半回転の範囲に収まる() {
+        let r = rect();
+        for degrees in [
+            -270.0_f64, -180.0, -135.0, -90.0, 0.0, 90.0, 135.0, 180.0, 270.0,
+        ] {
+            let turned = r
+                .transformed(Affine::rotate_about(degrees.to_radians(), r.center()))
+                .unwrap();
+            let rotation = turned.rotation.to_degrees();
+            assert!(
+                rotation > -90.0 && rotation <= 90.0 + 1e-6,
+                "{degrees}: {rotation}"
+            );
+            // 収めても形は同じ
+            let expected = RotatedRect::new(r.rect, degrees.to_radians());
+            let key = |p: &Point| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64);
+            let (mut a, mut b) = (turned.corners().to_vec(), expected.corners().to_vec());
+            a.sort_by_key(key);
+            b.sort_by_key(key);
+            for (p, q) in a.iter().zip(&b) {
+                assert!((*p - *q).hypot() < 1e-6, "{degrees}: {p:?} / {q:?}");
+            }
+        }
+        // ちょうど ±90° は同じ値になる
+        let plus = r.transformed(Affine::rotate_about(FRAC_PI_2, r.center()));
+        let minus = r.transformed(Affine::rotate_about(-FRAC_PI_2, r.center()));
+        assert!((plus.unwrap().rotation - minus.unwrap().rotation).abs() < 1e-6);
     }
 
     #[test]

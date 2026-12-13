@@ -215,6 +215,9 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     // オペレータ
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
+    // 重なり順。vim のインデント (`>>` `<<`) からの類推で、カウントは段数 (§4.1)。
+    (">", Bind::Operator(Operator::BringForward)),
+    ("<lt>", Bind::Operator(Operator::SendBackward)),
     // 変形動詞。目的語を取らず、押した瞬間に暗黙の対象を掴む (§4.1)。
     (
         "m",
@@ -284,6 +287,10 @@ const TRANSFORM_MODE: &[(&str, Bind)] = &[
 const VISUAL_MODE: &[(&str, Bind)] = &[
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
+    (">", Bind::Operator(Operator::BringForward)),
+    ("<lt>", Bind::Operator(Operator::SendBackward)),
+    // 直前の編集を選択集合へ繰り返す (§4.3)。
+    (".", Bind::Simple(SimpleAction::Repeat)),
     (
         "m",
         Bind::Simple(SimpleAction::Transform(TransformVerb::Move)),

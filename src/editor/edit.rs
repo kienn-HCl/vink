@@ -32,22 +32,131 @@ pub(super) struct Macros {
 /// 自己再帰を書けてしまうため、際限なく潜らせない。
 pub(super) const MACRO_MAX_DEPTH: u32 = 32;
 
+/// ビジュアルで `.` を押したとき、直前の編集を選択集合へ向け直す (§4.3)。
+///
+/// 目的語は暗黙の対象 ([`TargetPolicy::Implicit`] の流れ) に置き換える。`dw` を繰り返しても
+/// 線分が掠めるものではなく選択集合が消え、`x` (カーソル直下だけ) も選択集合を消す。
+/// 変形と `:` コマンドはもともと暗黙の対象を取るのでそのまま。ペーストは対象を取らない。
+fn aimed_at_selection(edit: Action) -> Action {
+    match edit {
+        Action::Operate {
+            operator, count, ..
+        } => Action::Operate {
+            operator,
+            target: Target::Implicit,
+            count,
+        },
+        Action::Simple {
+            action: SimpleAction::DeleteUnderCursor,
+            ..
+        } => Action::Operate {
+            operator: Operator::Delete,
+            target: Target::Implicit,
+            count: 1,
+        },
+        other => other,
+    }
+}
+
 impl Editor {
     /// オペレータを実行する。対象が無ければエラーにし、選択もモードもそのまま残す。
-    pub(super) fn apply_operator(&mut self, operator: Operator, target: Target) -> RunResult {
+    ///
+    /// `count` は目的語が使わなかったカウント ([`Action::Operate`])。`>` `<` の段数になる。
+    pub(super) fn apply_operator(
+        &mut self,
+        operator: Operator,
+        target: Target,
+        count: u32,
+    ) -> RunResult {
         let targets = self.resolve_target(target)?;
         // 対象が決まった時点で選択は役目を終える。vim と同じく、オペレータの実行で
         // 選択は消費され、ノーマルへ戻る。選び直しは `gv` で復元する (§4.3)。
         self.consume_selection();
+        // ヤンクはドキュメントを変えないので `.` の対象にしない (vim と同じ)。
+        if operator != Operator::Yank {
+            self.remember_edit(Action::Operate {
+                operator,
+                target,
+                count,
+            });
+        }
         match operator {
             Operator::Delete => {
-                // ヤンクはドキュメントを変えないので `.` の対象にしない (vim と同じ)。
-                self.remember_edit(Action::Operate { operator, target });
                 self.delete_at(&targets);
                 DONE
             }
             Operator::Yank => self.yank_at(&targets),
+            Operator::BringForward => self.restack(&targets, true, count),
+            Operator::SendBackward => self.restack(&targets, false, count),
         }
+    }
+
+    /// `>` / `<` — 対象を重なり順で `steps` 段だけ前 / 後ろへ動かす (§4.1)。
+    ///
+    /// 並び替えは同じ親 (今はレイヤー) の中だけで行い、レイヤーはまたがない。端を越えたら
+    /// そこで止まる。対象どうしは追い越さないので、複数を動かしても互いの前後は保たれ、
+    /// 先に端で止まったものの手前で次が止まる。1つも動かなければ履歴に積まない
+    /// (積むと未保存扱いになる / §9)。
+    pub(super) fn restack(&mut self, targets: &[ZIndex], forward: bool, steps: u32) -> RunResult {
+        let steps = usize::try_from(steps.max(1)).unwrap_or(usize::MAX);
+        // 親ごとに (並び順, ID) を集める。
+        let mut by_parent: Vec<(usize, Vec<(usize, ObjectId)>)> = Vec::new();
+        for placement in self.placements_at(targets) {
+            let entry = (placement.index, placement.object.id);
+            match by_parent
+                .iter_mut()
+                .find(|(parent, _)| *parent == placement.layer)
+            {
+                Some((_, members)) => members.push(entry),
+                None => by_parent.push((placement.layer, vec![entry])),
+            }
+        }
+        let mut moves = Vec::new();
+        for (parent, mut members) in by_parent {
+            let len = self.document.layers()[parent].objects.len();
+            if forward {
+                // 前にいるものから動かし、動いた先の1つ手前を次の上限にする。
+                members.sort_unstable_by_key(|&(index, _)| std::cmp::Reverse(index));
+                let mut limit = len - 1;
+                for (from, id) in members {
+                    let to = from.saturating_add(steps).min(limit);
+                    moves.push(Reposition {
+                        id,
+                        parent,
+                        from,
+                        to,
+                    });
+                    limit = to.saturating_sub(1);
+                }
+            } else {
+                members.sort_unstable_by_key(|&(index, _)| index);
+                let mut floor = 0;
+                for (from, id) in members {
+                    let to = from.saturating_sub(steps).max(floor);
+                    moves.push(Reposition {
+                        id,
+                        parent,
+                        from,
+                        to,
+                    });
+                    floor = to + 1;
+                }
+            }
+        }
+        // 動かなかった対象は、動いていないほかのものと同じく相対順を保つので、持たなくてよい。
+        moves.retain(|m| m.from != m.to);
+        if moves.is_empty() {
+            return info(if forward {
+                "already at the front"
+            } else {
+                "already at the back"
+            });
+        }
+        self.history.push(
+            EditCommand::new(CommandKind::Reorder(moves)),
+            &mut self.document,
+        );
+        DONE
     }
 
     pub(super) fn placements_at(&self, targets: &[ZIndex]) -> Vec<Placement> {
@@ -204,13 +313,27 @@ impl Editor {
     }
 
     /// `.` — 直前の編集を、いまのカーソル位置/選択に対して繰り返す。
+    ///
+    /// ビジュアルから押したときは選択集合に対して繰り返し (目的語を暗黙の対象へ向け直す)、
+    /// 成功したら選択を消費してノーマルへ戻る。ほかのビジュアルでの操作と同じく、失敗したら
+    /// ビジュアルと選択はそのまま残る (§4.3)。
     pub(super) fn repeat_last_edit(&mut self) -> RunResult {
         let Some(edit) = self.last_edit.clone() else {
             return Err("nothing to repeat".into());
         };
+        let in_visual = self.mode() == Mode::Visual;
+        let edit = if in_visual {
+            aimed_at_selection(edit)
+        } else {
+            edit
+        };
         self.repeating = true;
         let result = self.run(edit);
         self.repeating = false;
+        // 対象を取らない編集 (ペースト) は選択に触れないので、ここで終える。
+        if in_visual && result.is_ok() {
+            self.consume_selection();
+        }
         result
     }
 

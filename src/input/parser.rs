@@ -122,6 +122,7 @@ impl Parser {
                     Some(operator) => Action::Operate {
                         operator,
                         target: Target::Motion(motion),
+                        count: 1,
                     },
                     None => Action::Move(motion),
                 };
@@ -132,20 +133,25 @@ impl Parser {
                 // ビジュアルモードでは選択が既にできているので、オペレータは
                 // 目的語を待たずにその場で実行される (§4.3)。
                 if mode == Mode::Visual {
+                    let count = self.effective_count();
                     self.reset();
                     return Outcome::Action(Action::Operate {
                         operator,
                         target: Target::Implicit,
+                        count,
                     });
                 }
                 match self.operator {
                     // 同じオペレータを重ねると目的語を省略した形になり、暗黙の対象
                     // (ノーマルモードではカーソル直下) を採る。vim の `dd` と同型 (§3.2)。
+                    // カウントは目的語が使わないので、そのまま操作に渡す (`3>>`)。
                     Some(pending) if pending == operator => {
+                        let count = self.effective_count();
                         self.reset();
                         return Outcome::Action(Action::Operate {
                             operator,
                             target: Target::Implicit,
+                            count,
                         });
                     }
                     // 種類の違うオペレータの重ね掛けは意味を持たない。
@@ -303,6 +309,7 @@ mod tests {
             Outcome::Action(Action::Operate {
                 operator: Operator::Delete,
                 target: Target::Motion(Motion::Row(6)),
+                count: 1,
             })
         );
     }
@@ -314,6 +321,7 @@ mod tests {
             Outcome::Action(Action::Operate {
                 operator: Operator::Delete,
                 target: Target::Motion(Motion::NextObject(1)),
+                count: 1,
             })
         );
     }
@@ -325,6 +333,7 @@ mod tests {
             Outcome::Action(Action::Operate {
                 operator: Operator::Delete,
                 target: Target::Motion(Motion::NextObject(6)),
+                count: 1,
             })
         );
         assert_eq!(
@@ -332,6 +341,7 @@ mod tests {
             Outcome::Action(Action::Operate {
                 operator: Operator::Yank,
                 target: Target::Motion(Motion::Down(3)),
+                count: 1,
             })
         );
     }
@@ -440,6 +450,7 @@ mod tests {
             Outcome::Action(Action::Operate {
                 operator: Operator::Delete,
                 target: Target::Implicit,
+                count: 1,
             })
         );
         assert_eq!(
@@ -447,6 +458,42 @@ mod tests {
             Outcome::Action(Action::Operate {
                 operator: Operator::Yank,
                 target: Target::Implicit,
+                count: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn 目的語を省いた形ではカウントが操作に渡る() {
+        // `3>>` は3段前へ。目的語がカウントを使わないので操作が受け取る (§4.1)。
+        assert_eq!(
+            feed("3>>"),
+            Outcome::Action(Action::Operate {
+                operator: Operator::BringForward,
+                target: Target::Implicit,
+                count: 3,
+            })
+        );
+        // モーションを取ればカウントはモーションが使う
+        assert_eq!(
+            feed("2<lt>3w"),
+            Outcome::Action(Action::Operate {
+                operator: Operator::SendBackward,
+                target: Target::Motion(Motion::NextObject(6)),
+                count: 1,
+            })
+        );
+        // ビジュアルでは選択が目的語なので、カウントは操作に渡る
+        let mut parser = Parser::default();
+        for key in Key::parse_seq("2").unwrap() {
+            parser.feed(key, Mode::Visual);
+        }
+        assert_eq!(
+            parser.feed(Key::char('>'), Mode::Visual),
+            Outcome::Action(Action::Operate {
+                operator: Operator::BringForward,
+                target: Target::Implicit,
+                count: 2,
             })
         );
     }

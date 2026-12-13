@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
 
 use crate::cmdline::CommandLine;
-use crate::document::{Document, Object, ObjectId, Placement, Shape, Style, ZIndex};
+use crate::document::{Document, Object, ObjectId, Placement, Reposition, Shape, Style, ZIndex};
 use crate::hint::{HintOutcome, HintState, HintTarget};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
@@ -203,7 +203,8 @@ pub struct Editor {
     ///
     /// キー列ではなく確定した操作を覚える。対象は再生時に解決し直すので、別の
     /// オブジェクトへ移ってから `.` を押せばそちらに効く。変形は確定したときの量を
-    /// 持った [`Action::TransformBy`] として覚える。
+    /// 持った [`Action::TransformBy`] として覚える。`:fill` などの `:` コマンドは行のまま
+    /// [`Action::Ex`] として覚える (登録表の `repeatable`)。
     last_edit: Option<Action>,
     /// `.` の再生中。再生した編集で `last_edit` を上書きしないための目印。
     repeating: bool,
@@ -443,7 +444,11 @@ impl Editor {
                 DONE
             }
             Action::Simple { action, count } => self.apply_simple(action, count),
-            Action::Operate { operator, target } => self.apply_operator(operator, target),
+            Action::Operate {
+                operator,
+                target,
+                count,
+            } => self.apply_operator(operator, target, count),
             Action::TransformBy { verb, amount } => self.transform_by(verb, amount),
             Action::Ex(line) => self.execute(&line),
             Action::PlayMacro { register, count } => self.play_macro(register, count),

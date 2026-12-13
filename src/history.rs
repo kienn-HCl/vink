@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use kurbo::Size;
 
-use crate::document::{Document, Object, Placement};
+use crate::document::{Document, Object, Placement, Reposition};
 
 /// 編集の単位 (§3.1)。適用と逆適用ができる。
 #[allow(dead_code, reason = "timestamp を読むのは履歴リプレイ (§8) から")]
@@ -33,6 +33,7 @@ impl Command {
             CommandKind::Insert(placements) => insert_all(document, placements),
             CommandKind::Delete(placements) => remove_all(document, placements),
             CommandKind::Replace { after, .. } => replace_all(document, after),
+            CommandKind::Reorder(moves) => reorder_all(document, moves, |m| m.to),
             CommandKind::Resize { to, .. } => document.set_canvas(*to),
             CommandKind::Group(commands) => {
                 for command in commands {
@@ -47,6 +48,7 @@ impl Command {
             CommandKind::Insert(placements) => remove_all(document, placements),
             CommandKind::Delete(placements) => insert_all(document, placements),
             CommandKind::Replace { before, .. } => replace_all(document, before),
+            CommandKind::Reorder(moves) => reorder_all(document, moves, |m| m.from),
             CommandKind::Resize { from, .. } => document.set_canvas(*from),
             CommandKind::Group(commands) => {
                 // 積んだ順の逆から戻す。
@@ -75,6 +77,11 @@ pub enum CommandKind {
         before: Vec<Object>,
         after: Vec<Object>,
     },
+    /// 同じ親の中での並び替え (§4.1 の `>` `<`)。z順が変わる。
+    ///
+    /// `Insert` / `Delete` と同じく居場所 (親と並び順) を持ち、逆適用で移動前の位置へ
+    /// 差し戻すので、元の並びに必ず戻る。中身は変えない。
+    Reorder(Vec<Reposition>),
     /// キャンバスサイズの変更 (§4.4 の `:resize`)。
     Resize { from: Size, to: Size },
     /// 複数の編集をまとめて1つの undo 単位にしたもの (§3.1)。
@@ -105,6 +112,31 @@ fn remove_all(document: &mut Document, placements: &[Placement]) {
     sorted.sort_by_key(|p| (p.layer, p.index));
     for placement in sorted.into_iter().rev() {
         document.take_by_id(placement.object.id);
+    }
+}
+
+/// 動いたものを抜き、`index` が返す位置の昇順に差し戻す。
+///
+/// 抜いた残りは相対順を保っているので、昇順に差し込めば各自がちょうどその位置に着く。
+fn reorder_all(
+    document: &mut Document,
+    moves: &[Reposition],
+    index: impl Fn(&Reposition) -> usize,
+) {
+    let mut taken: Vec<Placement> = moves
+        .iter()
+        .filter_map(|m| {
+            let object = document.take_by_id(m.id)?.object;
+            Some(Placement {
+                layer: m.parent,
+                index: index(m),
+                object,
+            })
+        })
+        .collect();
+    taken.sort_by_key(|p| (p.layer, p.index));
+    for placement in &taken {
+        document.insert_placement(placement);
     }
 }
 
@@ -297,7 +329,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{Shape, Style};
+    use crate::document::{Reposition, Shape, Style};
     use kurbo::{BezPath, Point};
 
     fn line_at(x: f64) -> Shape {
@@ -342,6 +374,37 @@ mod tests {
         assert!(history.redo(&mut document));
         assert!(history.redo(&mut document));
         assert_eq!(xs(&document), vec![0.0, 100.0]);
+    }
+
+    #[test]
+    fn 並び替えをundoすると元の並びへ戻る() {
+        let (mut history, mut document) = (History::default(), Document::default());
+        for x in [0.0, 100.0, 200.0, 300.0, 400.0] {
+            add(&mut history, &mut document, x);
+        }
+        let id = |z: usize, document: &Document| document.object_at_z(z).unwrap().id;
+        // 0番目を3つ前へ、4番目を2つ後ろへ。動かないものの相対順は保たれる。
+        let moves = vec![
+            Reposition {
+                id: id(0, &document),
+                parent: 0,
+                from: 0,
+                to: 3,
+            },
+            Reposition {
+                id: id(4, &document),
+                parent: 0,
+                from: 4,
+                to: 1,
+            },
+        ];
+        history.push(Command::new(CommandKind::Reorder(moves)), &mut document);
+        assert_eq!(xs(&document), vec![100.0, 400.0, 200.0, 0.0, 300.0]);
+
+        assert!(history.undo(&mut document));
+        assert_eq!(xs(&document), vec![0.0, 100.0, 200.0, 300.0, 400.0]);
+        assert!(history.redo(&mut document));
+        assert_eq!(xs(&document), vec![100.0, 400.0, 200.0, 0.0, 300.0]);
     }
 
     #[test]
