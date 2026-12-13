@@ -32,6 +32,32 @@ pub(super) struct Macros {
 /// 自己再帰を書けてしまうため、際限なく潜らせない。
 pub(super) const MACRO_MAX_DEPTH: u32 = 32;
 
+/// ビジュアルで `.` を押したとき、直前の編集を選択集合へ向け直す (§4.3)。
+///
+/// 目的語は暗黙の対象 ([`TargetPolicy::Implicit`] の流れ) に置き換える。`dw` を繰り返しても
+/// 線分が掠めるものではなく選択集合が消え、`x` (カーソル直下だけ) も選択集合を消す。
+/// 変形と `:` コマンドはもともと暗黙の対象を取るのでそのまま。ペーストは対象を取らない。
+fn aimed_at_selection(edit: Action) -> Action {
+    match edit {
+        Action::Operate {
+            operator, count, ..
+        } => Action::Operate {
+            operator,
+            target: Target::Implicit,
+            count,
+        },
+        Action::Simple {
+            action: SimpleAction::DeleteUnderCursor,
+            ..
+        } => Action::Operate {
+            operator: Operator::Delete,
+            target: Target::Implicit,
+            count: 1,
+        },
+        other => other,
+    }
+}
+
 impl Editor {
     /// オペレータを実行する。対象が無ければエラーにし、選択もモードもそのまま残す。
     ///
@@ -287,13 +313,27 @@ impl Editor {
     }
 
     /// `.` — 直前の編集を、いまのカーソル位置/選択に対して繰り返す。
+    ///
+    /// ビジュアルから押したときは選択集合に対して繰り返し (目的語を暗黙の対象へ向け直す)、
+    /// 成功したら選択を消費してノーマルへ戻る。ほかのビジュアルでの操作と同じく、失敗したら
+    /// ビジュアルと選択はそのまま残る (§4.3)。
     pub(super) fn repeat_last_edit(&mut self) -> RunResult {
         let Some(edit) = self.last_edit.clone() else {
             return Err("nothing to repeat".into());
         };
+        let in_visual = self.mode() == Mode::Visual;
+        let edit = if in_visual {
+            aimed_at_selection(edit)
+        } else {
+            edit
+        };
         self.repeating = true;
         let result = self.run(edit);
         self.repeating = false;
+        // 対象を取らない編集 (ペースト) は選択に触れないので、ここで終える。
+        if in_visual && result.is_ok() {
+            self.consume_selection();
+        }
         result
     }
 

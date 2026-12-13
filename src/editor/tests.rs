@@ -2853,6 +2853,161 @@ mod flip_tests {
 }
 
 #[cfg(test)]
+mod visual_repeat_tests {
+    //! ビジュアルの `.` (§4.3)。直前の編集を選択集合に対して繰り返す。
+    use super::basics::feed;
+    use super::*;
+
+    const GREEN: Color = Color::from_rgb8(0, 255, 0);
+
+    /// 縦に並べた矩形 `count` 個 (ID 0, 1, …)。i 番目の代表点は (96, 96 + 80i)。
+    fn editor_with_rects(count: usize) -> Editor {
+        let mut editor = Editor::default();
+        let mut layer = crate::document::Layer::new("layer0");
+        for i in 0..count {
+            let y = 96.0 + 80.0 * i as f64;
+            let shape = Shape::rect(Rect::new(96.0, y, 160.0, y + 32.0));
+            layer
+                .objects
+                .push(editor.document.new_object(shape, Style::default()));
+        }
+        editor.document.replace_layers(vec![layer]);
+        editor
+    }
+
+    fn on(editor: &mut Editor, i: usize) {
+        editor.cursor = Point::new(96.0, 96.0 + 80.0 * i as f64);
+    }
+
+    fn ids(editor: &Editor) -> Vec<u64> {
+        editor
+            .document
+            .objects_in_z_order()
+            .map(|o| o.id.0)
+            .collect()
+    }
+
+    fn fill_of(editor: &Editor, id: u64) -> Option<Color> {
+        editor
+            .document
+            .object_by_id(ObjectId(id))
+            .unwrap()
+            .style
+            .fill
+    }
+
+    #[test]
+    fn 選択集合にfillを繰り返して選択を消費する() {
+        let mut editor = editor_with_rects(4);
+        on(&mut editor, 0);
+        feed(&mut editor, ":fill #00ff00<CR>");
+        on(&mut editor, 1);
+        feed(&mut editor, "vw.");
+        assert_eq!(editor.mode(), Mode::Normal, "成功したらノーマルへ戻る");
+        assert!(editor.selection().is_empty());
+        assert_eq!(fill_of(&editor, 1), Some(GREEN));
+        assert_eq!(fill_of(&editor, 2), Some(GREEN));
+        assert_eq!(fill_of(&editor, 3), None);
+        // 消費した選択は gv で戻せる
+        feed(&mut editor, "gv");
+        assert_eq!(editor.selection(), &[ObjectId(1), ObjectId(2)]);
+    }
+
+    #[test]
+    fn モーションを取った削除も選択集合に対して繰り返す() {
+        // `dw` は 0 と 1 を消す。ビジュアルの `.` は線分ではなく選択集合 (3 だけ) を消す。
+        let mut editor = editor_with_rects(5);
+        on(&mut editor, 0);
+        feed(&mut editor, "dw");
+        assert_eq!(ids(&editor), vec![2, 3, 4]);
+        on(&mut editor, 3);
+        feed(&mut editor, "v.");
+        assert_eq!(ids(&editor), vec![2, 4]);
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn xも選択集合を消す() {
+        let mut editor = editor_with_rects(4);
+        on(&mut editor, 0);
+        feed(&mut editor, "x");
+        on(&mut editor, 1);
+        feed(&mut editor, "vw.");
+        assert_eq!(ids(&editor), vec![3]);
+        // 1回の `.` は1つの undo 単位
+        feed(&mut editor, "u");
+        assert_eq!(ids(&editor), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn 段数ごと重なり順の変更を繰り返す() {
+        let mut editor = editor_with_rects(5);
+        on(&mut editor, 4);
+        feed(&mut editor, "2<lt><lt>");
+        assert_eq!(ids(&editor), vec![0, 1, 4, 2, 3]);
+        // 2 と 3 (z順で末尾の2つ) を選んで2段後ろへ
+        on(&mut editor, 2);
+        feed(&mut editor, "v10j.");
+        assert_eq!(ids(&editor), vec![0, 2, 3, 1, 4]);
+    }
+
+    #[test]
+    fn 変形を選択集合に繰り返す() {
+        let mut editor = editor_with_rects(3);
+        on(&mut editor, 0);
+        feed(&mut editor, "m2l<Esc>");
+        on(&mut editor, 1);
+        feed(&mut editor, "vw.");
+        let xs: Vec<f64> = editor
+            .document
+            .objects_in_z_order()
+            .map(|o| o.bounding_box().x0)
+            .collect();
+        assert_eq!(xs, vec![112.0, 112.0, 112.0]);
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn 選択が空ならエラーでビジュアルのまま残る() {
+        let mut editor = editor_with_rects(2);
+        on(&mut editor, 0);
+        feed(&mut editor, ":fill #00ff00<CR>");
+        // 何も囲まない矩形選択
+        editor.cursor = Point::new(400.0, 400.0);
+        feed(&mut editor, "<C-v>l.");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(fill_of(&editor, 1), None, "カーソル直下にも落ちない");
+    }
+
+    #[test]
+    fn 繰り返す編集がなければエラーでビジュアルのまま残る() {
+        let mut editor = editor_with_rects(2);
+        on(&mut editor, 0);
+        feed(&mut editor, "v.");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection(), &[ObjectId(0)]);
+    }
+
+    #[test]
+    fn ペーストはカーソル位置へ貼って選択を終える() {
+        // ペーストは対象を取らないので、選択に関係なくカーソル位置へ貼る。
+        let mut editor = editor_with_rects(2);
+        on(&mut editor, 0);
+        feed(&mut editor, "yy");
+        editor.cursor = Point::new(400.0, 96.0);
+        feed(&mut editor, "P");
+        on(&mut editor, 1);
+        feed(&mut editor, "v.");
+        assert_eq!(editor.document.object_count(), 4);
+        assert_eq!(editor.mode(), Mode::Normal);
+        let last = editor.document.object_at_z(3).unwrap().anchor();
+        assert_eq!(last, Point::new(96.0, 176.0));
+    }
+}
+
+#[cfg(test)]
 mod display_option_tests {
     use super::basics::feed;
     use super::*;

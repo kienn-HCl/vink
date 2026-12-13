@@ -289,6 +289,8 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
     ("y", Bind::Operator(Operator::Yank)),
     (">", Bind::Operator(Operator::BringForward)),
     ("<lt>", Bind::Operator(Operator::SendBackward)),
+    // 直前の編集を選択集合へ繰り返す (§4.3)。
+    (".", Bind::Simple(SimpleAction::Repeat)),
     (
         "m",
         Bind::Simple(SimpleAction::Transform(TransformVerb::Move)),
