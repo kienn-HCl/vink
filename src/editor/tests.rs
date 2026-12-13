@@ -2735,6 +2735,124 @@ mod restack_tests {
 }
 
 #[cfg(test)]
+mod flip_tests {
+    //! 反転 (負の倍率) で矩形と楕円に余計な回転が付かないこと (§9 の「鏡映では降格しない」)。
+    use super::basics::feed;
+    use super::*;
+    use crate::document::RotatedRect;
+
+    const RECT: Rect = Rect::new(80.0, 80.0, 160.0, 120.0);
+
+    fn editor_with(shape: Shape) -> Editor {
+        let mut editor = Editor::default();
+        let mut layer = crate::document::Layer::new("layer0");
+        layer
+            .objects
+            .push(editor.document.new_object(shape, Style::default()));
+        editor.document.replace_layers(vec![layer]);
+        editor.cursor = editor.document.object_at_z(0).unwrap().anchor();
+        editor
+    }
+
+    fn rect_of(editor: &Editor) -> RotatedRect {
+        match editor.document.object_at_z(0).unwrap().shape {
+            Shape::Rect(rect) => rect,
+            ref other => panic!("矩形のまま残らない: {other:?}"),
+        }
+    }
+
+    fn near(a: Point, b: Point) -> bool {
+        (a - b).hypot() < 1e-6
+    }
+
+    #[test]
+    fn 左右に反転した軸平行な矩形は回転を持たない() {
+        let mut editor = editor_with(Shape::rect(RECT));
+        feed(&mut editor, "S199h<Esc>");
+        let flipped = rect_of(&editor);
+        assert!(flipped.rotation.abs() < 1e-12, "{flipped:?}");
+        assert!((flipped.rect.width() - 80.0).abs() < 1e-6, "{flipped:?}");
+        // 代表点は見た目の左上の角。反対の角 (右下) へ移らない。
+        let anchor = editor.document.object_at_z(0).unwrap().anchor();
+        assert!(near(anchor, Point::new(80.0, 80.0)), "{anchor:?}");
+        // `w` もそこへ着く
+        feed(&mut editor, "gg0w");
+        assert!(near(editor.cursor(), Point::new(80.0, 80.0)));
+
+        let svg = crate::svg::to_svg(&editor.document);
+        assert!(!svg.contains("transform"), "{svg}");
+    }
+
+    #[test]
+    fn 上下や両軸の反転でも回転を持たない() {
+        for keys in ["S199k<Esc>", ":scale -100<CR>"] {
+            let mut editor = editor_with(Shape::rect(RECT));
+            feed(&mut editor, keys);
+            let flipped = rect_of(&editor);
+            assert!(flipped.rotation.abs() < 1e-12, "{keys}: {flipped:?}");
+            assert!(
+                near(flipped.rect.origin(), RECT.origin()),
+                "{keys}: {flipped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 回した矩形の反転は逆向きの回転になる() {
+        let rect = RotatedRect::new(RECT, 0.5);
+        let mut editor = editor_with(Shape::Rect(rect));
+        feed(&mut editor, "S199h<Esc>");
+        let flipped = rect_of(&editor);
+        assert!((flipped.rotation + 0.5).abs() < 1e-9, "{flipped:?}");
+        // 代表点は「逆向きに回した同じ矩形」の左上の角
+        let expected = RotatedRect::new(RECT, -0.5);
+        let anchor = editor.document.object_at_z(0).unwrap().anchor();
+        assert!(
+            (anchor - expected.affine() * RECT.origin()).hypot() < 1e-3,
+            "{anchor:?}"
+        );
+    }
+
+    #[test]
+    fn 反転した矩形はundoで元に戻りsvgの往復で回転を持たない() {
+        let mut editor = editor_with(Shape::rect(RECT));
+        feed(&mut editor, "S199h<Esc>");
+        let flipped = rect_of(&editor);
+
+        let reread = crate::svg::from_svg(&crate::svg::to_svg(&editor.document)).unwrap();
+        let Shape::Rect(back) = reread.object_at_z(0).unwrap().shape else {
+            panic!("矩形のまま往復しない");
+        };
+        assert_eq!(back.rotation, 0.0);
+        assert!(near(back.rect.origin(), flipped.rect.origin()));
+        assert!((back.rect.width() - flipped.rect.width()).abs() < 1e-6);
+
+        feed(&mut editor, "u");
+        assert_eq!(
+            editor.document.object_at_z(0).unwrap().shape,
+            Shape::rect(RECT)
+        );
+    }
+
+    #[test]
+    fn 反転した軸平行な楕円も回転を持たず代表点は右端のまま() {
+        let ellipse = Ellipse::new(Point::new(200.0, 200.0), Vec2::new(48.0, 24.0), 0.0);
+        let mut editor = editor_with(Shape::Ellipse(ellipse));
+        feed(&mut editor, "S199h<Esc>");
+        let Shape::Ellipse(flipped) = editor.document.object_at_z(0).unwrap().shape else {
+            panic!("楕円のまま残らない");
+        };
+        let (radii, rotation) = flipped.radii_and_rotation();
+        assert!(rotation.abs() < 1e-12, "{rotation}");
+        assert!((radii.x - 48.0).abs() < 1e-6);
+        let anchor = editor.document.object_at_z(0).unwrap().anchor();
+        assert!(near(anchor, Point::new(248.0, 200.0)), "{anchor:?}");
+        let svg = crate::svg::to_svg(&editor.document);
+        assert!(!svg.contains("transform"), "{svg}");
+    }
+}
+
+#[cfg(test)]
 mod display_option_tests {
     use super::basics::feed;
     use super::*;
