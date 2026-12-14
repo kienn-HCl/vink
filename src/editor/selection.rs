@@ -101,18 +101,15 @@ impl Editor {
                     from = to;
                 }
                 found
-                    .into_iter()
-                    .filter_map(|z| self.document.object_at_z(z).map(|object| object.id))
-                    .collect()
             }
             VisualKind::Block => {
                 // 矩形は動かすたびに引き直すので、選択も毎回作り直す。
                 let cursor = path.last().copied().unwrap_or(self.cursor);
                 let rect = Rect::from_points(anchor, cursor);
                 self.document
-                    .objects_in_z_order()
-                    .filter(|object| object.is_within(rect))
-                    .map(|object| object.id)
+                    .leaves()
+                    .filter(|leaf| leaf.is_within(rect))
+                    .map(|leaf| leaf.id())
                     .collect()
             }
         };
@@ -175,7 +172,7 @@ impl Editor {
             .last_selection
             .iter()
             .copied()
-            .filter(|&id| self.document.object_by_id(id).is_some())
+            .filter(|&id| self.document.contains(id))
             .collect();
         if restored.is_empty() {
             return Err("no previous selection".into());
@@ -202,42 +199,31 @@ impl Editor {
         self.grid
     }
 
-    /// カーソル直下のオブジェクト。複数あればカーソルに近いほう、
+    /// カーソル直下のオブジェクト (木の葉)。複数あればカーソルに近いほう、
     /// 同距離なら z順で上のものを採る。
-    pub(super) fn object_under_cursor(&self) -> Option<ZIndex> {
+    pub(super) fn object_under_cursor(&self) -> Option<ObjectId> {
         let radius = self.hit_radius();
-        let mut best: Option<(ZIndex, f64)> = None;
-        for (z, object) in self.document.objects_in_z_order().enumerate() {
+        let mut best: Option<(ObjectId, f64)> = None;
+        for leaf in self.document.leaves() {
+            // 図形ではなくカーソルのほうをオブジェクトの座標系へ移して測る (§9)。グループの
+            // 変換は剛体なので、許容半径も外接矩形による粗い判定もそのまま使える。
+            let cursor = leaf.to_local(self.cursor);
             // まず外接矩形で粗く判定し、通ったものだけ正確に測る。輪郭までの距離は
             // 図形をパスへ均してから測るので、遠くのオブジェクトまで律儀に計算すると
             // 打鍵ごとに効いてくる。
-            if !bounds_near(object.bounding_box(), point_bounds(self.cursor), radius) {
+            if !bounds_near(leaf.object.bounding_box(), point_bounds(cursor), radius) {
                 continue;
             }
-            let distance = object.distance_to(self.cursor);
+            let distance = leaf.object.distance_to(cursor);
             if distance > radius {
                 continue;
             }
             // `<=` にしてあるので、同距離なら後ろ (z順で上) が勝つ。
             if best.is_none_or(|(_, best_distance)| distance <= best_distance) {
-                best = Some((z, distance));
+                best = Some((leaf.id(), distance));
             }
         }
-        best.map(|(z, _)| z)
-    }
-
-    /// `w` / `b` を1つぶん進めた先。`from` は起点となるオブジェクト (無ければ `None`)。
-    pub(super) fn step_object(&self, from: Option<ZIndex>, forward: bool) -> Option<ZIndex> {
-        let len = self.document.object_count();
-        if len == 0 {
-            return None;
-        }
-        let next = if forward {
-            from.map_or(0, |z| z + 1).min(len - 1)
-        } else {
-            from.unwrap_or(len).saturating_sub(1)
-        };
-        (Some(next) != from).then_some(next)
+        best.map(|(id, _)| id)
     }
 
     /// モーションが辿る経路。カーソルからの中継点を順に並べる。
@@ -279,14 +265,18 @@ impl Editor {
                 let mut points = Vec::new();
                 let mut at = self.object_under_cursor();
                 for _ in 0..count.max(1) {
-                    let Some(z) = self.step_object(at, forward) else {
+                    // 辿るのは葉だけ (§9)。カーソルがどれにも乗っていなければ、`w` は先頭から、
+                    // `b` は末尾から数える。端まで来たらそこで止まる。
+                    let step = if forward {
+                        self.document.next_leaf(at)
+                    } else {
+                        self.document.prev_leaf(at)
+                    };
+                    let Some(leaf) = step else {
                         break;
                     };
-                    let Some(object) = self.document.object_at_z(z) else {
-                        break;
-                    };
-                    points.push(self.clamp_to_canvas(object.anchor()));
-                    at = Some(z);
+                    points.push(self.clamp_to_canvas(leaf.anchor()));
+                    at = Some(leaf.id());
                 }
                 points
             }
@@ -294,18 +284,20 @@ impl Editor {
     }
 
     /// 線分が掠めたオブジェクト (§4.1 の通過ルール)。
-    pub(super) fn objects_along(&self, from: Point, to: Point) -> Vec<ZIndex> {
-        let line = Line::new(from, to);
+    pub(super) fn objects_along(&self, from: Point, to: Point) -> Vec<ObjectId> {
         let radius = self.hit_radius();
-        let span = Rect::from_points(from, to);
         self.document
-            .objects_in_z_order()
-            .enumerate()
-            .filter(|(_, object)| {
-                bounds_near(object.bounding_box(), span, radius)
-                    && object.distance_to_line(line) <= radius
+            .leaves()
+            .filter(|leaf| {
+                // カーソルの線分をオブジェクトの座標系へ移して測る (§9)。
+                let line = Line::new(leaf.to_local(from), leaf.to_local(to));
+                bounds_near(
+                    leaf.object.bounding_box(),
+                    Rect::from_points(line.p0, line.p1),
+                    radius,
+                ) && leaf.object.distance_to_line(line) <= radius
             })
-            .map(|(z, _)| z)
+            .map(|leaf| leaf.id())
             .collect()
     }
 
@@ -313,13 +305,13 @@ impl Editor {
     ///
     /// カーソルが辿る経路を線分の列とみなし、掠めたオブジェクトすべてを対象にする。
     /// `v` + 同じモーション + オペレータ と同じ結果になる。
-    pub(super) fn motion_targets(&self, motion: Motion) -> Vec<ZIndex> {
+    pub(super) fn motion_targets(&self, motion: Motion) -> Vec<ObjectId> {
         let mut found = Vec::new();
         let mut from = self.cursor;
         for to in self.motion_path(motion) {
-            for z in self.objects_along(from, to) {
-                if !found.contains(&z) {
-                    found.push(z);
+            for id in self.objects_along(from, to) {
+                if !found.contains(&id) {
+                    found.push(id);
                 }
             }
             from = to;
@@ -327,19 +319,17 @@ impl Editor {
         found
     }
 
-    /// オペレータの目的語を z順の位置で返す。見つからなければエラーの文言。
+    /// オペレータの目的語を返す。見つからなければエラーの文言。
     ///
     /// 結果は z順に整えて返す。ヤンクした並びがそのままレジスタの並びになるため。
-    pub(super) fn resolve_target(&self, target: Target) -> Result<Vec<ZIndex>, Error> {
+    pub(super) fn resolve_target(&self, target: Target) -> Result<Vec<ObjectId>, Error> {
         match target {
             Target::Motion(motion) => {
-                let mut targets = self.motion_targets(motion);
+                let targets = self.motion_targets(motion);
                 if targets.is_empty() {
                     return Err("no object along the motion".into());
                 }
-                targets.sort_unstable();
-                targets.dedup();
-                Ok(targets)
+                Ok(self.document.in_z_order(&targets))
             }
             Target::Implicit => self.resolve(TargetPolicy::Implicit),
         }
@@ -348,18 +338,15 @@ impl Editor {
     /// 操作が宣言した決め方で対象を求める (§3.2)。見つからなければエラー。
     ///
     /// エラーのときは何も変えていないので、呼び出し側は `?` でそのまま返せばよい。
-    pub(super) fn resolve(&self, policy: TargetPolicy) -> Result<Vec<ZIndex>, Error> {
+    pub(super) fn resolve(&self, policy: TargetPolicy) -> Result<Vec<ObjectId>, Error> {
         let selection = match (policy, self.visual()) {
             (TargetPolicy::Implicit, Some(visual)) => Some(&visual.selection),
             _ => None,
         };
-        let mut targets: Vec<ZIndex> = match selection {
+        let targets: Vec<ObjectId> = match selection {
             // 選択が空でもカーソル直下には落ちない。`<C-v>` で何も囲まずに `d` を
-            // 押して、カーソル直下が消えてしまわないように (§9)。
-            Some(selection) => selection
-                .iter()
-                .filter_map(|&id| self.document.z_of(id))
-                .collect(),
+            // 押して、カーソル直下が消えてしまわないように (§9)。消えたものは落とす。
+            Some(selection) => self.document.in_z_order(selection),
             None => self.object_under_cursor().into_iter().collect(),
         };
         if targets.is_empty() {
@@ -369,8 +356,6 @@ impl Editor {
             }
             .into());
         }
-        targets.sort_unstable();
-        targets.dedup();
         Ok(targets)
     }
 }

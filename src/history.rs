@@ -63,9 +63,12 @@ impl Command {
 /// コマンドの種類。対象と引数は各 variant が持つ。
 #[derive(Debug, Clone)]
 pub enum CommandKind {
-    /// オブジェクトの追加。逆適用すると削除になる。
+    /// 節 (オブジェクトかグループ) の追加。逆適用すると削除になる。
+    ///
+    /// 居場所は「親の ID + 親の中の位置」で持つ ([`Placement`])。グループを足すときは
+    /// 子ごと1つの節として持つ。
     Insert(Vec<Placement>),
-    /// オブジェクトの削除。逆適用すると元の位置へ戻る。
+    /// 節の削除。逆適用すると元の親の元の位置へ戻る。グループは子ごと戻る。
     Delete(Vec<Placement>),
     /// オブジェクトを丸ごと差し替える。変形 (§4.1 の `m` `s` `r`) とスタイルの変更
     /// (§4.4 の `:fill` `:stroke`) はこれで表す。
@@ -97,10 +100,13 @@ fn replace_all(document: &mut Document, objects: &[Object]) {
     }
 }
 
-/// 差し込みは並び順の昇順に行う。降順だと後続の位置がずれる。
+/// 差し込みは親ごとに並び順の昇順に行う。降順だと後続の位置がずれる。
+///
+/// 1つのコマンドの居場所どうしは、互いの子孫にならない (消すときは丸ごと消える最も上の節だけを
+/// 持つ / [`Document::placements_for_delete`])。親が違えば差し込む順は結果に効かない。
 fn insert_all(document: &mut Document, placements: &[Placement]) {
     let mut sorted: Vec<&Placement> = placements.iter().collect();
-    sorted.sort_by_key(|p| (p.layer, p.index));
+    sorted.sort_by_key(|p| (p.parent, p.index));
     for placement in sorted {
         document.insert_placement(placement);
     }
@@ -109,9 +115,9 @@ fn insert_all(document: &mut Document, placements: &[Placement]) {
 /// 取り除くのは降順。昇順だと先に消したぶんだけ後続の位置がずれる。
 fn remove_all(document: &mut Document, placements: &[Placement]) {
     let mut sorted: Vec<&Placement> = placements.iter().collect();
-    sorted.sort_by_key(|p| (p.layer, p.index));
+    sorted.sort_by_key(|p| (p.parent, p.index));
     for placement in sorted.into_iter().rev() {
-        document.take_by_id(placement.object.id);
+        document.take_by_id(placement.node.id());
     }
 }
 
@@ -126,15 +132,15 @@ fn reorder_all(
     let mut taken: Vec<Placement> = moves
         .iter()
         .filter_map(|m| {
-            let object = document.take_by_id(m.id)?.object;
+            let node = document.take_by_id(m.id)?.node;
             Some(Placement {
-                layer: m.parent,
+                parent: m.parent,
                 index: index(m),
-                object,
+                node,
             })
         })
         .collect();
-    taken.sort_by_key(|p| (p.layer, p.index));
+    taken.sort_by_key(|p| (p.parent, p.index));
     for placement in &taken {
         document.insert_placement(placement);
     }
@@ -329,7 +335,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{Reposition, Shape, Style};
+    use crate::document::{ObjectId, Reposition, Rigid, Shape, Style};
     use kurbo::{BezPath, Point};
 
     fn line_at(x: f64) -> Shape {
@@ -342,20 +348,25 @@ mod tests {
     /// オブジェクトを1つ足すコマンドを積む。
     fn add(history: &mut History, document: &mut Document, x: f64) {
         let object = document.new_object(line_at(x), Style::default());
-        let placement = document.append_placement(object);
-        history.push(Command::new(CommandKind::Insert(vec![placement])), document);
+        let placements = document.append_placements(vec![object.into()]);
+        history.push(Command::new(CommandKind::Insert(placements)), document);
     }
 
-    /// z順 index のオブジェクトを消すコマンドを積む。
-    fn remove(history: &mut History, document: &mut Document, z: usize) {
-        let placement = document.placement_at_z(z).unwrap();
-        history.push(Command::new(CommandKind::Delete(vec![placement])), document);
+    /// z順で n 番目の葉の ID。
+    fn id_at(document: &Document, n: usize) -> ObjectId {
+        document.nth_leaf(n).unwrap().id
+    }
+
+    /// z順で n 番目のオブジェクトを消すコマンドを積む。
+    fn remove(history: &mut History, document: &mut Document, n: usize) {
+        let placements = document.placements_for_delete(&[id_at(document, n)]);
+        history.push(Command::new(CommandKind::Delete(placements)), document);
     }
 
     fn xs(document: &Document) -> Vec<f64> {
         document
-            .objects_in_z_order()
-            .map(|o| o.bounding_box().x0)
+            .leaves()
+            .map(|leaf| leaf.bounding_box().x0)
             .collect()
     }
 
@@ -382,18 +393,18 @@ mod tests {
         for x in [0.0, 100.0, 200.0, 300.0, 400.0] {
             add(&mut history, &mut document, x);
         }
-        let id = |z: usize, document: &Document| document.object_at_z(z).unwrap().id;
+        let layer = document.active_layer();
         // 0番目を3つ前へ、4番目を2つ後ろへ。動かないものの相対順は保たれる。
         let moves = vec![
             Reposition {
-                id: id(0, &document),
-                parent: 0,
+                id: id_at(&document, 0),
+                parent: layer,
                 from: 0,
                 to: 3,
             },
             Reposition {
-                id: id(4, &document),
-                parent: 0,
+                id: id_at(&document, 4),
+                parent: layer,
                 from: 4,
                 to: 1,
             },
@@ -427,10 +438,8 @@ mod tests {
         for x in [0.0, 100.0, 200.0, 300.0] {
             add(&mut history, &mut document, x);
         }
-        let placements: Vec<_> = [1, 2]
-            .iter()
-            .map(|&z| document.placement_at_z(z).unwrap())
-            .collect();
+        let ids = [id_at(&document, 1), id_at(&document, 2)];
+        let placements = document.placements_for_delete(&ids);
         history.push(Command::new(CommandKind::Delete(placements)), &mut document);
         assert_eq!(xs(&document), vec![0.0, 300.0]);
 
@@ -467,7 +476,7 @@ mod tests {
     fn 差し替えはundoで前のスナップショットへ戻る() {
         let (mut history, mut document) = (History::default(), Document::default());
         add(&mut history, &mut document, 0.0);
-        let before = document.object_at_z(0).unwrap().clone();
+        let before = document.nth_leaf(0).unwrap().clone();
         // 矩形を潰したような、逆変換では戻せない形に差し替える。
         let mut after = before.clone();
         after.shape = Shape::rect(kurbo::Rect::new(5.0, 5.0, 5.0, 5.0));
@@ -478,12 +487,12 @@ mod tests {
             }),
             &mut document,
         );
-        assert_eq!(document.object_at_z(0).unwrap().shape, after.shape);
+        assert_eq!(document.nth_leaf(0).unwrap().shape, after.shape);
 
         history.undo(&mut document);
-        assert_eq!(document.object_at_z(0).unwrap().shape, before.shape);
+        assert_eq!(document.nth_leaf(0).unwrap().shape, before.shape);
         history.redo(&mut document);
-        assert_eq!(document.object_at_z(0).unwrap().shape, after.shape);
+        assert_eq!(document.nth_leaf(0).unwrap().shape, after.shape);
     }
 
     #[test]
@@ -559,5 +568,107 @@ mod tests {
         add(&mut history, &mut document, 100.0);
         // ルート直下に2本の枝がある
         assert_eq!(history.roots.len(), 2);
+    }
+
+    /// 木の形を (ID, 子) の入れ子で読む。undo で元の木に戻ったかを比べるのに使う。
+    fn shape_of(document: &Document) -> String {
+        fn node(n: &crate::document::Node, out: &mut String) {
+            match n {
+                crate::document::Node::Object(o) => out.push_str(&format!("{}", o.id.0)),
+                crate::document::Node::Group(g) => {
+                    out.push_str(&format!("{}[", g.id.0));
+                    for c in &g.children {
+                        node(c, out);
+                        out.push(' ');
+                    }
+                    out.push(']');
+                }
+            }
+        }
+        let mut out = String::new();
+        for layer in document.layers() {
+            node(&crate::document::Node::Group(layer.clone()), &mut out);
+        }
+        out
+    }
+
+    /// layer = [a, g = [b, c], d]
+    fn nested(document: &mut Document) -> [ObjectId; 5] {
+        let mut layer = document.new_layer("layer0");
+        let a = document.new_object(line_at(0.0), Style::default());
+        let b = document.new_object(line_at(100.0), Style::default());
+        let c = document.new_object(line_at(200.0), Style::default());
+        let d = document.new_object(line_at(300.0), Style::default());
+        let mut g = document.new_group(Rigid::IDENTITY);
+        let ids = [a.id, b.id, c.id, d.id, g.id];
+        g.push(b);
+        g.push(c);
+        layer.push(a);
+        layer.push(g);
+        layer.push(d);
+        document.replace_layers(vec![layer]);
+        ids
+    }
+
+    #[test]
+    fn グループの中の削除と並び替えをundoすると元の木に戻る() {
+        let (mut history, mut document) = (History::default(), Document::default());
+        let [a, b, c, d, g] = nested(&mut document);
+        let original = shape_of(&document);
+
+        // グループの中の1つと外の1つを一度に消す。
+        let placements = document.placements_for_delete(&[c, a]);
+        history.push(Command::new(CommandKind::Delete(placements)), &mut document);
+        assert_eq!(xs(&document), vec![100.0, 300.0]);
+        // グループの中で並び替える。
+        let moves = vec![Reposition {
+            id: b,
+            parent: g,
+            from: 0,
+            to: 0,
+        }];
+        history.push(Command::new(CommandKind::Reorder(moves)), &mut document);
+        // 残りを消すとグループごと消える。
+        let placements = document.placements_for_delete(&[b]);
+        assert_eq!(placements[0].node.id(), g);
+        history.push(Command::new(CommandKind::Delete(placements)), &mut document);
+        assert_eq!(xs(&document), vec![300.0]);
+
+        for _ in 0..3 {
+            assert!(history.undo(&mut document));
+        }
+        assert_eq!(shape_of(&document), original);
+        for _ in 0..3 {
+            assert!(history.redo(&mut document));
+        }
+        assert_eq!(
+            document.leaves().map(|l| l.id()).collect::<Vec<_>>(),
+            vec![d]
+        );
+    }
+
+    #[test]
+    fn グループの中の並び替えはグループの中だけで戻る() {
+        let (mut history, mut document) = (History::default(), Document::default());
+        let [_, b, c, _, g] = nested(&mut document);
+        let original = shape_of(&document);
+        let moves = vec![
+            Reposition {
+                id: b,
+                parent: g,
+                from: 0,
+                to: 1,
+            },
+            Reposition {
+                id: c,
+                parent: g,
+                from: 1,
+                to: 0,
+            },
+        ];
+        history.push(Command::new(CommandKind::Reorder(moves)), &mut document);
+        assert_eq!(xs(&document), vec![0.0, 200.0, 100.0, 300.0]);
+        history.undo(&mut document);
+        assert_eq!(shape_of(&document), original);
     }
 }

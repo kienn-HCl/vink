@@ -35,8 +35,12 @@ const CHANNEL_TOLERANCE: u8 = 3;
 const MAX_DIFFERING_PIXELS: usize = 16;
 
 fn render(keys: &str) -> Pixmap {
+    render_from(Editor::default(), keys)
+}
+
+/// 用意したエディタにキーを流して描く。
+fn render_from(mut editor: Editor, keys: &str) -> Pixmap {
     let painter = Painter::new().expect("フォント読み込み");
-    let mut editor = Editor::default();
     editor.set_view_area(canvas_area(WINDOW, 1.0), 1.0);
     for key in Key::parse_seq(keys).expect("キー列の記法") {
         editor.feed_key(key);
@@ -49,7 +53,10 @@ fn render(keys: &str) -> Pixmap {
 }
 
 fn assert_snapshot(name: &str, keys: &str) {
-    let actual = render(keys);
+    assert_rendered(name, render(keys));
+}
+
+fn assert_rendered(name: &str, actual: Pixmap) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let expected_path = root.join("tests/snapshots").join(format!("{name}.png"));
 
@@ -120,4 +127,29 @@ fn 拡大して補完候補を出す() {
 #[test]
 fn 注目点のヒントを出す() {
     assert_snapshot("point_hints", "iR8l5j<Space><Esc>F");
+}
+
+/// 回したグループの中の矩形・楕円・線 (M11)。祖先の変換を重ねて描き、選択の枠は
+/// 画面で見た外接矩形に掛かる。
+#[test]
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "Editor のほかのフィールドは非公開で、初期化子には書けない"
+)]
+fn 回したグループの中を描く() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+      <g id="layer0">
+        <path d="M320,240 L480,240" stroke="#000000" stroke-width="2"/>
+        <g transform="translate(400 304) rotate(30)">
+          <rect x="0" y="0" width="64" height="32" fill="#88aaee" stroke="#000000" stroke-width="2"/>
+          <g transform="rotate(-60)">
+            <ellipse cx="80" cy="0" rx="24" ry="12" stroke="#cc3333" stroke-width="3"/>
+          </g>
+        </g>
+      </g>
+    </svg>"##;
+    let mut editor = Editor::default();
+    editor.document = crate::svg::from_svg(svg).expect("読める");
+    // カーソル (400, 304) は矩形の角。`v` でそれを選ぶ。
+    assert_rendered("group", render_from(editor, "v"));
 }

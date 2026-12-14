@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
 
 use crate::cmdline::CommandLine;
-use crate::document::{Document, Object, ObjectId, Placement, Reposition, Shape, Style, ZIndex};
+use crate::document::{Document, Leaf, Node, Object, ObjectId, Reposition, Shape, Style};
 use crate::hint::{HintOutcome, HintState, HintTarget};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
@@ -546,8 +546,8 @@ impl Editor {
     fn start_hint(&mut self) -> RunResult {
         let objects: Vec<(Point, HintTarget)> = self
             .document
-            .objects_in_z_order()
-            .map(|object| (object.anchor(), HintTarget::Object(object.id)))
+            .leaves()
+            .map(|leaf| (leaf.anchor(), HintTarget::Object(leaf.id())))
             .collect();
         if objects.is_empty() {
             return Err("no objects to jump to".into());
@@ -562,11 +562,11 @@ impl Editor {
     /// 図形どうしを角や端点や中心で繋ぐための道具で、ドローモードでも効く。
     /// 注目点の種類は図形ごとに決まる ([`Object::snap_points`])。
     fn start_point_hint(&mut self) -> RunResult {
-        let z = self.resolve(TargetPolicy::UnderCursor)?[0];
+        let id = self.resolve(TargetPolicy::UnderCursor)?[0];
         let points: Vec<(Point, HintTarget)> = self
             .document
-            .object_at_z(z)
-            .map(Object::snap_points)
+            .leaf(id)
+            .map(|leaf| leaf.snap_points())
             .unwrap_or_default()
             .into_iter()
             .map(|point| (point, HintTarget::Point(point)))
@@ -611,7 +611,7 @@ impl Editor {
                     }
                     return;
                 }
-                let Some(anchor) = self.document.object_by_id(id).map(Object::anchor) else {
+                let Some(anchor) = self.document.leaf(id).map(|leaf| leaf.anchor()) else {
                     return;
                 };
                 anchor

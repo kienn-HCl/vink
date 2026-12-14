@@ -1,6 +1,6 @@
 //! 変形 (§4.1 の `m` `s` `r` `S` `R`)。掴んで、量を指定して、確定する。
 //!
-//! 確定するまでドキュメントには触らず、プレビューは [`Editor::visible_objects`] が
+//! 確定するまでドキュメントには触らず、プレビューは [`Editor::visible_leaves`] が
 //! 重ねて見せる。確定すると前後のスナップショットを差し替えとして履歴に積む (§9)。
 
 use super::*;
@@ -33,8 +33,12 @@ pub(super) struct PendingTransform {
     pub(super) verb: TransformVerb,
     /// 変形の基準点。小文字はカーソル、大文字は対象自身の中心 (§4.1)。
     pub(super) pivot: Point,
-    /// 変形前の姿。プレビューの作り直しと、履歴の「変える前」に使う。
+    /// 変形前の姿。プレビューの作り直しと、履歴の「変える前」に使う。形は自分の座標系
+    /// (親のグループの内側) のまま持つ。
     pub(super) originals: Vec<Object>,
+    /// `originals` のそれぞれについて、自分の座標系からキャンバス座標への変換。
+    /// 変形はキャンバス座標で指定するので、掛ける前にこれで内側の座標へ翻訳する。
+    pub(super) worlds: Vec<Affine>,
     /// いまの量を掛けた姿。描画と、履歴の「変えた後」に使う。
     pub(super) previews: Vec<Object>,
     /// 開始時のカーソル。`m` はここから量だけ動いた位置へカーソルを運ぶ。
@@ -64,13 +68,22 @@ impl PendingTransform {
     }
 
     /// 変形前の姿に、いまの変形を掛けたもの。
+    ///
+    /// 変形はキャンバス座標で決まるので、グループの中のオブジェクトにはグループの内側の
+    /// 座標へ翻訳して掛ける (`world⁻¹ · 変形 · world`)。グループの変換は剛体なので、画面上の
+    /// 回転は内側でも回転、画面上の軸に沿った拡大は内側では回した軸に沿った拡大になる。
     fn transformed(&self) -> Vec<Object> {
         let affine = self.affine();
         self.originals
             .iter()
-            .map(|source| {
+            .zip(&self.worlds)
+            .map(|(source, &world)| {
                 let mut object = source.clone();
-                object.apply_affine(affine);
+                if world == Affine::IDENTITY {
+                    object.apply_affine(affine);
+                } else {
+                    object.apply_affine(world.inverse() * affine * world);
+                }
                 object
             })
             .collect()
@@ -105,27 +118,31 @@ impl Editor {
     /// 量を指定できる (§4.1)。対象が無ければエラーにし、モードも選択もそのまま残す。
     pub(super) fn start_transform(&mut self, verb: TransformVerb) -> Result<(), Error> {
         let targets = self.resolve(TargetPolicy::Implicit)?;
-        let originals: Vec<Object> = targets
+        let leaves: Vec<_> = targets
             .iter()
-            .filter_map(|&z| self.document.object_at_z(z).cloned())
+            .filter_map(|&id| self.document.leaf(id))
             .collect();
-        self.consume_selection();
-        // 大文字は対象自身の中心、小文字はカーソルを基準点にする (§4.1)。
+        // 大文字は対象自身の中心、小文字はカーソルを基準点にする (§4.1)。中心は画面で見た
+        // 外接矩形 (キャンバス座標) から取る。
         let pivot = if verb.pivots_at_center() {
-            let bounds = originals
+            let bounds = leaves
                 .iter()
-                .map(Object::bounding_box)
+                .map(|leaf| leaf.bounding_box())
                 .reduce(|a, b| a.union(b))
                 .unwrap_or_default();
             Point::new((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0)
         } else {
             self.cursor
         };
+        let originals: Vec<Object> = leaves.iter().map(|leaf| leaf.object.clone()).collect();
+        let worlds: Vec<Affine> = leaves.iter().map(Leaf::world).collect();
+        self.consume_selection();
         self.state = ModeState::Transform(PendingTransform {
             verb,
             pivot,
             previews: originals.clone(),
             originals,
+            worlds,
             origin_cursor: self.cursor,
             amount: TransformAmount::default(),
         });
@@ -205,7 +222,7 @@ impl Editor {
 
     /// プレビューを作り直す。変形前の姿に、いまの変換を掛け直す。
     ///
-    /// ドキュメントには触らない。描画は [`Editor::visible_objects`] から引く。
+    /// ドキュメントには触らない。描画は [`Editor::visible_leaves`] から引く。
     pub(super) fn refresh_transform_preview(&mut self) {
         let Some(pending) = self.transform_mut() else {
             return;
@@ -249,19 +266,19 @@ impl Editor {
         );
     }
 
-    /// 描画するオブジェクトを z順に並べたもの。
+    /// 描画する葉を z順に並べたもの。キャンバス座標への変換が付いてくる。
     ///
     /// 変形中は、対象をドキュメントの姿ではなくプレビューの姿で返す。ドキュメントは
-    /// 確定するまで変形前のまま (§9)。
-    pub fn visible_objects(&self) -> impl Iterator<Item = &Object> {
+    /// 確定するまで変形前のまま (§9)。プレビューは同じ居場所の中身だけを差し替える。
+    pub fn visible_leaves(&self) -> impl Iterator<Item = Leaf<'_>> {
         let previews: &[Object] = self
             .transform()
             .map_or(&[], |pending| pending.previews.as_slice());
-        self.document.objects_in_z_order().map(move |object| {
-            previews
-                .iter()
-                .find(|preview| preview.id == object.id)
-                .unwrap_or(object)
+        self.document.leaves().map(move |leaf| {
+            match previews.iter().find(|preview| preview.id == leaf.id()) {
+                Some(preview) => leaf.with_object(preview),
+                None => leaf,
+            }
         })
     }
 }

@@ -511,11 +511,7 @@ mod tests {
     }
 
     fn fills(editor: &Editor) -> Vec<Option<Color>> {
-        editor
-            .document
-            .objects_in_z_order()
-            .map(|o| o.style.fill)
-            .collect()
+        editor.document.objects().map(|o| o.style.fill).collect()
     }
 
     const ACCENT: Color = Color::from_rgb8(0xe7, 0x6f, 0x51);
@@ -550,7 +546,7 @@ end)
         let mut editor = configured(ACCENT_COMMAND);
         feed(&mut editor, "i2l<Space><Esc>:Accent 3<CR>");
         assert!(editor.message().is_none(), "{:?}", editor.message());
-        let object = editor.document.objects_in_z_order().next().unwrap();
+        let object = editor.document.objects().next().unwrap();
         assert_eq!(object.style.fill, Some(ACCENT));
         assert_eq!(object.style.stroke, INK);
         assert_eq!(object.style.stroke_width, 3.0);
@@ -563,7 +559,7 @@ end)
         ));
         feed(&mut editor, "i2l<Space><Esc>");
         let state = |editor: &Editor| {
-            let object = editor.document.objects_in_z_order().next().unwrap();
+            let object = editor.document.objects().next().unwrap();
             (object.anchor(), object.style.fill, object.style.stroke)
         };
         let drawn = state(&editor);
@@ -573,7 +569,7 @@ end)
         feed(&mut editor, "u");
         assert_eq!(state(&editor), drawn);
         feed(&mut editor, "<C-r>");
-        let object = editor.document.objects_in_z_order().next().unwrap();
+        let object = editor.document.objects().next().unwrap();
         assert_eq!(
             (object.style.fill, object.style.stroke),
             (Some(ACCENT), INK)
@@ -586,11 +582,7 @@ end)
         let mut editor = configured(ACCENT_COMMAND);
         two_lines(&mut editor);
         feed(&mut editor, ":Accent<CR>4k.");
-        let strokes: Vec<Color> = editor
-            .document
-            .objects_in_z_order()
-            .map(|o| o.style.stroke)
-            .collect();
+        let strokes: Vec<Color> = editor.document.objects().map(|o| o.style.stroke).collect();
         // `.` が `:stroke` だけでなく `:Accent` 全体を繰り返している。
         assert_eq!(fills(&editor), [Some(ACCENT), Some(ACCENT)]);
         assert_eq!(strokes, [INK, INK]);
@@ -603,7 +595,7 @@ end)
         feed(&mut editor, "v4k:Accent<CR>");
         let styles: Vec<(Option<Color>, Color)> = editor
             .document
-            .objects_in_z_order()
+            .objects()
             .map(|o| (o.style.fill, o.style.stroke))
             .collect();
         assert_eq!(styles, [(Some(ACCENT), INK), (Some(ACCENT), INK)]);
@@ -630,7 +622,7 @@ end)
             assert!(editor.message().is_none(), "{:?}", editor.message());
             let styles: Vec<(Option<Color>, Color)> = editor
                 .document
-                .objects_in_z_order()
+                .objects()
                 .map(|o| (o.style.fill, o.style.stroke))
                 .collect();
             assert_eq!(
@@ -658,7 +650,7 @@ end)
         feed(&mut editor, "ga4k.");
         let styles: Vec<(Option<Color>, Color)> = editor
             .document
-            .objects_in_z_order()
+            .objects()
             .map(|o| (o.style.fill, o.style.stroke))
             .collect();
         assert_eq!(styles, [(Some(ACCENT), INK), (Some(ACCENT), INK)]);
@@ -729,7 +721,7 @@ vink.command("Outer", function() print("outer"); vink.ex("Talk") end)
         feed(&mut editor, "v4k:Fresh<CR>");
         assert!(editor.message().is_none(), "{:?}", editor.message());
         assert_eq!(editor.mode(), Mode::Normal);
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
     }
 
     #[test]
@@ -742,7 +734,7 @@ vink.command("Outer", function() print("outer"); vink.ex("Talk") end)
         );
         assert_eq!(editor.grid, 10.0);
         feed(&mut editor, "i2l<Space><Esc>gs");
-        let object = editor.document.objects_in_z_order().next().unwrap();
+        let object = editor.document.objects().next().unwrap();
         assert_eq!(
             (object.style.fill, object.style.stroke_width),
             (Some(Color::from_rgb8(0x2a, 0x9d, 0x8f)), 8.0)
