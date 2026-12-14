@@ -2,6 +2,7 @@
 
 use super::ex::parse_color;
 use super::*;
+use crate::document::Object;
 use peniko::Color;
 
 #[cfg(test)]

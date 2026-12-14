@@ -332,7 +332,66 @@ impl Editor {
                 Ok(self.document.in_z_order(&targets))
             }
             Target::Implicit => self.resolve(TargetPolicy::Implicit),
+            Target::Group(levels) => Ok(vec![self.group_at_cursor(levels)?]),
         }
+    }
+
+    /// `ag` が指すグループ (§4.1)。カーソル直下の葉を含むグループの、内側から `levels` 段目。
+    /// 外側に足りなければいちばん外側 (レイヤーの直下) で止まる。
+    pub(super) fn group_at_cursor(&self, levels: u32) -> Result<ObjectId, Error> {
+        let groups = self.groups_at_cursor()?;
+        let index = usize::try_from(levels.max(1) - 1).unwrap_or(usize::MAX);
+        Ok(groups[index.min(groups.len() - 1)])
+    }
+
+    /// カーソル直下のオブジェクトを囲むグループの段数 (レイヤーは数えない)。ステータスラインに
+    /// 出す (§6)。何も無いか、グループに入っていなければ 0。
+    pub fn group_depth_at_cursor(&self) -> usize {
+        self.object_under_cursor()
+            .map_or(0, |leaf| self.document.enclosing_groups(leaf).len())
+    }
+
+    /// カーソル直下の葉を囲むグループを、内側から外側へ。レイヤーは含めない。
+    fn groups_at_cursor(&self) -> Result<Vec<ObjectId>, Error> {
+        let leaf = self
+            .object_under_cursor()
+            .ok_or("no object under the cursor")?;
+        let groups = self.document.enclosing_groups(leaf);
+        if groups.is_empty() {
+            return Err("not in a group".into());
+        }
+        Ok(groups)
+    }
+
+    /// ビジュアルの `ag` — カーソル直下の葉を含むいちばん内側のグループを選ぶ。それを
+    /// (またはその外側を) もう選んでいれば、`levels` 段だけ外側へ広げる (§4.3)。
+    ///
+    /// vim の `vap` を重ねるのと同じ感覚。選んだグループの中にあったものは選択から外す
+    /// (グループに付いてくる)。いちばん外側まで広げたあとはエラーにして何も変えない。
+    pub(super) fn select_group(&mut self, levels: u32) -> RunResult {
+        let groups = self.groups_at_cursor()?;
+        let levels = usize::try_from(levels.max(1)).unwrap_or(usize::MAX);
+        let selection = self.selection().to_vec();
+        let current = groups.iter().rposition(|id| selection.contains(id));
+        let index = match current {
+            Some(at) if at + 1 >= groups.len() => return Err("no outer group".into()),
+            Some(at) => (at + levels).min(groups.len() - 1),
+            None => (levels - 1).min(groups.len() - 1),
+        };
+        let chosen = groups[index];
+        let inside: Vec<bool> = selection
+            .iter()
+            .map(|&id| id == chosen || self.document.enclosing_groups(id).contains(&chosen))
+            .collect();
+        let Some(visual) = self.visual_mut() else {
+            return DONE;
+        };
+        let mut kept = inside.iter();
+        visual
+            .selection
+            .retain(|_| !kept.next().copied().unwrap_or(false));
+        visual.selection.push(chosen);
+        DONE
     }
 
     /// 操作が宣言した決め方で対象を求める (§3.2)。見つからなければエラー。

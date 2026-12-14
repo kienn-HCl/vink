@@ -19,6 +19,9 @@ pub enum Bind {
     /// 文法の語。カウントやオペレータと組み合わさる。
     Motion(MotionKind),
     Operator(Operator),
+    /// テキストオブジェクト (§4.1 の `ag`)。オペレータの目的語になり、ビジュアルでは
+    /// 選択を作る。ノーマルで単独に打っても意味を持たない。
+    GroupObject,
     Simple(SimpleAction),
     /// 引数まで決まった操作。`:fill #ff0000` のようなものを1つのキーに割り当てる。
     /// オペレータの目的語にはならず、カウントも取らない。既定の表には無く、
@@ -255,6 +258,8 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("v", Bind::Simple(SimpleAction::VisualTouch)),
     ("<C-v>", Bind::Simple(SimpleAction::VisualBlock)),
     ("gv", Bind::Simple(SimpleAction::RestoreSelection)),
+    // グループ全体を指す目的語 (§4.1)。`dag` `yag` `>ag`。
+    ("ag", Bind::GroupObject),
 ];
 
 /// 変形中の割り当て (§4.1)。量の指定と確定だけ。
@@ -289,6 +294,8 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
     ("<lt>", Bind::Operator(Operator::SendBackward)),
     // 直前の編集を選択集合へ繰り返す (§4.3)。
     (".", Bind::Simple(SimpleAction::Repeat)),
+    // グループを選ぶ。重ねると外側へ広げる (§4.3)。
+    ("ag", Bind::GroupObject),
     (
         "m",
         Bind::Simple(SimpleAction::Transform(TransformVerb::Move)),

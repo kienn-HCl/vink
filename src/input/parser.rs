@@ -3,7 +3,7 @@
 //! `[count] [operator] [count] [motion|textobject]` を解釈する小さなステートマシン。
 //! 未確定シーケンスはタイムアウトせず、ESC で明示的に破棄する。
 
-use super::command::{Action, Operator, Target};
+use super::command::{Action, Operator, SimpleAction, Target};
 use super::key::{Key, KeyCode};
 use super::keymap::{Bind, Keymap, Lookup};
 use crate::mode::Mode;
@@ -130,6 +130,24 @@ impl Parser {
                         count: 1,
                     },
                     None => Action::Move(motion),
+                };
+                self.reset();
+                Outcome::Action(action)
+            }
+            Bind::GroupObject => {
+                let count = self.effective_count();
+                let action = match self.operator {
+                    Some(operator) => Action::Operate {
+                        operator,
+                        target: Target::Group(count),
+                        count: 1,
+                    },
+                    None if mode == Mode::Visual => Action::Simple {
+                        action: SimpleAction::SelectGroup,
+                        count,
+                    },
+                    // ノーマルで単独の `ag` は目的語だけで、動詞が無い。
+                    None => return self.unbound(),
                 };
                 self.reset();
                 Outcome::Action(action)

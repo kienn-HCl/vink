@@ -539,19 +539,27 @@ impl Group {
     }
 
     /// 子をすべて消すと空になるか。空になるグループは自分ごと消す ([`Document::placements_for_delete`])。
-    fn emptied_by(&self, ids: &HashSet<ObjectId>) -> bool {
-        !self.children.is_empty()
+    ///
+    /// `keep` は空になっても残すグループ (束ねるときの行き先)。
+    fn emptied_by(&self, ids: &HashSet<ObjectId>, keep: ObjectId) -> bool {
+        self.id != keep
+            && !self.children.is_empty()
             && self.children.iter().all(|child| {
                 ids.contains(&child.id())
-                    || matches!(child, Node::Group(group) if group.emptied_by(ids))
+                    || matches!(child, Node::Group(group) if group.emptied_by(ids, keep))
             })
     }
 
     /// 消すものの居場所を前順で集める。丸ごと消えるものはその子へ降りない。
-    fn collect_deletions(&self, ids: &HashSet<ObjectId>, out: &mut Vec<Placement>) {
+    fn collect_deletions(
+        &self,
+        ids: &HashSet<ObjectId>,
+        keep: ObjectId,
+        out: &mut Vec<Placement>,
+    ) {
         for (index, child) in self.children.iter().enumerate() {
             let whole = ids.contains(&child.id())
-                || matches!(child, Node::Group(group) if group.emptied_by(ids));
+                || matches!(child, Node::Group(group) if group.emptied_by(ids, keep));
             if whole {
                 out.push(Placement {
                     parent: self.id,
@@ -559,7 +567,7 @@ impl Group {
                     node: child.clone(),
                 });
             } else if let Node::Group(group) = child {
-                group.collect_deletions(ids, out);
+                group.collect_deletions(ids, keep, out);
             }
         }
     }
@@ -606,6 +614,18 @@ impl Node {
                     for child in &mut group.children {
                         child.transform_by(rest);
                     }
+                }
+            }
+        }
+    }
+
+    /// 中のオブジェクト (葉ならそれ自身) をすべて書き換える。スタイルの変更に使う。
+    pub fn for_each_object(&mut self, f: &mut impl FnMut(&mut Object)) {
+        match self {
+            Node::Object(object) => f(object),
+            Node::Group(group) => {
+                for child in &mut group.children {
+                    child.for_each_object(f);
                 }
             }
         }
@@ -708,6 +728,12 @@ impl World {
         (self.rotate(local.to_vec2()) + self.offset).to_point()
     }
 
+    /// 誤差の範囲で恒等変換か。束ねるときに、焼き込むまでもないものを見分ける。
+    fn is_near_identity(self) -> bool {
+        self.identity
+            || ((self.cos - 1.0).abs() < 1e-12 && self.sin.abs() < 1e-12 && self.offset.hypot() < 1e-9)
+    }
+
     fn apply_inverse(self, canvas: Point) -> Point {
         if self.identity {
             return canvas;
@@ -745,14 +771,6 @@ impl<'a> Leaf<'a> {
     /// 祖先のグループがどれも変換を持たない (自分の座標系がキャンバス座標と同じ)。
     pub fn is_untransformed(&self) -> bool {
         self.world.identity
-    }
-
-    /// 同じ居場所のまま、中身だけ差し替えたもの。変形のプレビューを重ねるのに使う。
-    pub fn with_object<'b>(&self, object: &'b Object) -> Leaf<'b> {
-        Leaf {
-            object,
-            world: self.world,
-        }
     }
 
     /// キャンバス座標の点を、このオブジェクトの座標系へ移す。
@@ -1042,6 +1060,7 @@ impl Document {
     }
 
     /// ID の指すオブジェクト。形は自分の座標系のまま。
+    #[cfg(test)]
     pub fn object_by_id(&self, id: ObjectId) -> Option<&Object> {
         let (parent, index, _) = self.root.locate(id, Affine::IDENTITY)?;
         match &parent.children[index] {
@@ -1124,6 +1143,11 @@ impl Document {
     /// 葉を辿るモーションでは指せないまま SVG にだけ溜まっていくため (§9)。レイヤーは
     /// 空になっても残す。前順に並べて返す。
     pub fn placements_for_delete(&self, ids: &[ObjectId]) -> Vec<Placement> {
+        self.placements_for_removal(ids, ROOT)
+    }
+
+    /// [`Document::placements_for_delete`] と同じだが、`keep` のグループは空になっても残す。
+    fn placements_for_removal(&self, ids: &[ObjectId], keep: ObjectId) -> Vec<Placement> {
         let ids: HashSet<ObjectId> = ids.iter().copied().collect();
         let mut out = Vec::new();
         for (index, child) in self.root.children.iter().enumerate() {
@@ -1134,7 +1158,7 @@ impl Document {
                     node: child.clone(),
                 });
             } else if let Node::Group(layer) = child {
-                layer.collect_deletions(&ids, &mut out);
+                layer.collect_deletions(&ids, keep, &mut out);
             }
         }
         out
@@ -1197,13 +1221,228 @@ impl Document {
 
     /// 同じ ID のオブジェクトを丸ごと差し替える。並び順は変えない。
     ///
-    /// 変形とスタイルの変更はこれで行う (履歴の `Replace`)。形は自分の座標系で渡す。
+    /// 形は自分の座標系で渡す。テストで中身を書き換えるのに使う。
+    #[cfg(test)]
     pub fn replace_object(&mut self, source: &Object) {
         if let Some((parent, index)) = self.root.locate_mut(source.id)
             && let Node::Object(object) = &mut parent.children[index]
         {
             *object = source.clone();
         }
+    }
+
+    /// 同じ ID の節 (オブジェクトかグループ) を丸ごと差し替える。並び順は変えない。
+    ///
+    /// 変形とスタイルの変更はこれで行う (履歴の `Replace`)。グループは子ごと差し替わる。
+    pub fn replace_node(&mut self, source: &Node) {
+        if let Some((parent, index)) = self.root.locate_mut(source.id()) {
+            parent.children[index] = source.clone();
+        }
+    }
+
+    /// ID の指す節。形は自分の座標系のまま。
+    pub fn node(&self, id: ObjectId) -> Option<&Node> {
+        let (parent, index, _) = self.root.locate(id, Affine::IDENTITY)?;
+        Some(&parent.children[index])
+    }
+
+    /// 節の親の座標系からキャンバス座標への変換。
+    pub fn parent_world(&self, id: ObjectId) -> Option<Affine> {
+        self.root
+            .locate(id, Affine::IDENTITY)
+            .map(|(_, _, world)| world)
+    }
+
+    /// 節を囲むグループを、内側 (親) から外側へ。レイヤーと根は含めない。
+    pub fn enclosing_groups(&self, id: ObjectId) -> Vec<ObjectId> {
+        let mut chain = self.chain(id).unwrap_or_default();
+        // 根から並んでいるので、先頭のレイヤーを落として裏返す。
+        if !chain.is_empty() {
+            chain.remove(0);
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// 根の子 (レイヤー) から親までの祖先の ID。根は含めない。無い ID なら `None`。
+    fn chain(&self, id: ObjectId) -> Option<Vec<ObjectId>> {
+        fn walk(group: &Group, id: ObjectId, path: &mut Vec<ObjectId>) -> bool {
+            for child in &group.children {
+                if child.id() == id {
+                    return true;
+                }
+                if let Node::Group(inner) = child {
+                    path.push(inner.id);
+                    if walk(inner, id, path) {
+                        return true;
+                    }
+                    path.pop();
+                }
+            }
+            false
+        }
+        let mut path = Vec::new();
+        walk(&self.root, id, &mut path).then_some(path)
+    }
+
+    /// 根の直下にあるか (レイヤーか)。
+    pub fn is_layer(&self, id: ObjectId) -> bool {
+        self.layers().any(|layer| layer.id == id)
+    }
+
+    /// `ids` のうち、祖先が同じ集合に入っていないものだけを z順に。グループとその中身を
+    /// 一緒に選んでいたら、グループだけを残す (中身はグループに付いてくる)。
+    pub fn outermost(&self, ids: &[ObjectId]) -> Vec<ObjectId> {
+        let wanted: HashSet<ObjectId> = ids.iter().copied().collect();
+        self.in_z_order(ids)
+            .into_iter()
+            .filter(|&id| {
+                self.chain(id)
+                    .is_some_and(|chain| !chain.iter().any(|a| wanted.contains(a)))
+            })
+            .collect()
+    }
+
+    /// 節の下にある葉を z順に (葉ならそれ自身)。キャンバス座標への変換が付いてくる。
+    pub fn leaves_in(&self, id: ObjectId) -> Leaves<'_> {
+        match self.root.locate(id, Affine::IDENTITY) {
+            Some((parent, index, world)) => Leaves {
+                nodes: parent.children[index..=index].iter(),
+                world: World::from_affine(world),
+                outer: Vec::new(),
+            },
+            None => Leaves {
+                nodes: [].iter(),
+                world: World::IDENTITY,
+                outer: Vec::new(),
+            },
+        }
+    }
+
+    /// 節のキャンバス座標の外接矩形。グループは中の葉すべてを囲む。葉が無ければ `None`。
+    pub fn bounding_box(&self, id: ObjectId) -> Option<Rect> {
+        self.leaves_in(id)
+            .map(|leaf| leaf.bounding_box())
+            .reduce(|a, b| a.union(b))
+    }
+
+    /// `ids` を、それらの共通の親の中で新しいグループに束ねるときの居場所 (`:group` と作図の
+    /// まとめ / §4.2 §4.4)。
+    ///
+    /// 返すのは「取り除く居場所」と「新しいグループを入れる居場所」。グループの中から
+    /// 抜いたものは、共通の親から見た座標へ変換を焼き込んで持ち直す (剛体なので図形のまま)。
+    /// 新しいグループは、束ねるもののうち最も上 (z順で最後) のものがあった位置に入る。
+    /// 抜いたせいで空になるグループは消える。共通の親がレイヤーより上 (レイヤーをまたぐ)
+    /// ならエラー。
+    pub fn grouping(
+        &mut self,
+        ids: &[ObjectId],
+    ) -> Result<(Vec<Placement>, Placement), &'static str> {
+        let members = self.outermost(ids);
+        let Some(&top) = members.last() else {
+            return Err("nothing to group");
+        };
+        let chains: Vec<Vec<ObjectId>> = members
+            .iter()
+            .map(|&id| self.chain(id).unwrap_or_default())
+            .collect();
+        // 根からの祖先の列の、共通の頭。最後の要素が共通の親。
+        let common = chains
+            .iter()
+            .skip(1)
+            .fold(chains[0].len(), |len, chain| {
+                chain
+                    .iter()
+                    .zip(&chains[0])
+                    .take(len)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+        if common == 0 {
+            return Err("cannot group across layers");
+        }
+        let parent = chains[0][common - 1];
+        let parent_world = self.parent_world(parent).unwrap_or(Affine::IDENTITY)
+            * self
+                .group(parent)
+                .map_or(Affine::IDENTITY, |g| g.transform.affine());
+        let to_parent = parent_world.inverse();
+
+        // 束ねるものを、共通の親の座標で持ち直す。
+        let mut children = Vec::with_capacity(members.len());
+        for &id in &members {
+            let mut node = self.node(id).ok_or("nothing to group")?.clone();
+            let world = self.parent_world(id).unwrap_or(Affine::IDENTITY);
+            let relative = to_parent * world;
+            if !World::from_affine(relative).is_near_identity() {
+                node.transform_by(relative);
+            }
+            children.push(node);
+        }
+
+        let removals = self.placements_for_removal(&members, parent);
+        // 最も上のものの、共通の親の直下での祖先 (またはそれ自身) の位置。
+        let top_chain = self.chain(top).unwrap_or_default();
+        let top_item = top_chain.get(common).copied().unwrap_or(top);
+        let (_, top_index) = self.location(top_item).ok_or("nothing to group")?;
+        let removed: HashSet<usize> = removals
+            .iter()
+            .filter(|p| p.parent == parent)
+            .map(|p| p.index)
+            .collect();
+        let index = (0..=top_index).filter(|i| !removed.contains(i)).count();
+
+        let mut group = self.new_group(Rigid::IDENTITY);
+        group.children = children;
+        Ok((
+            removals,
+            Placement {
+                parent,
+                index,
+                node: Node::Group(group),
+            },
+        ))
+    }
+
+    /// グループをほどくときの居場所 (`:ungroup` / §4.4)。
+    ///
+    /// 返すのは「グループの居場所」と「子を親へ戻す居場所」。子はグループのあった位置に、
+    /// 並びを保って入る。グループの変換は子へ渡す (中のグループは変換を合成し、葉は形へ
+    /// 焼き込む。剛体なので図形のまま)。図形は画面の上で動かない。レイヤーやグループでない
+    /// ものなら `None`。
+    pub fn ungrouping(&self, id: ObjectId) -> Option<(Placement, Vec<Placement>)> {
+        if self.is_layer(id) {
+            return None;
+        }
+        let (parent, index) = self.location(id)?;
+        let Node::Group(group) = self.node(id)? else {
+            return None;
+        };
+        let affine = group.transform.affine();
+        let children = group
+            .children
+            .iter()
+            .enumerate()
+            .map(|(offset, child)| {
+                let mut child = child.clone();
+                if !group.transform.is_identity() {
+                    child.transform_by(affine);
+                }
+                Placement {
+                    parent,
+                    index: index + offset,
+                    node: child,
+                }
+            })
+            .collect();
+        Some((
+            Placement {
+                parent,
+                index,
+                node: Node::Group(group.clone()),
+            },
+            children,
+        ))
     }
 
     /// z順で n 番目の葉。テストで並びを読むのに使う。

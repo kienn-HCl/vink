@@ -18,6 +18,9 @@ pub(super) struct DrawState {
     pub(super) steps: Vec<DrawKind>,
     /// 次に確定するものの種類。`P` `R` `E` で変える。明示的に変えるまで続く。
     pub(super) kind: DrawKind,
+    /// `i` から今までに (`Enter` の区切りをまたいで) 確定したオブジェクト。`ESC` で
+    /// 2つ以上あれば1つのグループに束ねる (§4.2)。
+    pub(super) made: Vec<ObjectId>,
 }
 
 /// 2点を対角とする外接矩形から図形を作る。潰れているあいだは `None`。
@@ -44,6 +47,7 @@ impl DrawState {
             points: vec![start],
             steps: Vec::new(),
             kind: DrawKind::Path,
+            made: Vec::new(),
         }
     }
 
@@ -188,27 +192,44 @@ impl Editor {
         }
     }
 
-    pub(super) fn commit_path(&mut self, draw: DrawState) {
+    /// 確定済みのぶんをドキュメントへ入れ、作ったオブジェクトの ID を返す。
+    pub(super) fn commit_path(&mut self, draw: &DrawState) -> Vec<ObjectId> {
         let shapes = draw.shapes();
         if shapes.is_empty() {
-            return;
+            return Vec::new();
         }
         let nodes: Vec<Node> = shapes
             .into_iter()
             .map(|shape| self.document.new_object(shape, self.default_style).into())
             .collect();
+        let ids = nodes.iter().map(Node::id).collect();
         let placements = self.document.append_placements(nodes);
         self.history.push(
             EditCommand::new(CommandKind::Insert(placements)),
             &mut self.document,
         );
+        ids
     }
 
     /// `ESC` — 確定してノーマルモードへ戻る。未確定の候補は破棄する。
+    ///
+    /// `i` からの一回の作図で2つ以上できていれば、1つのグループに束ねる (§4.2)。1つなら
+    /// 素の図形のまま。最後の区切りの確定と束ねるのを1つの undo 単位にするので、`u` 1回で
+    /// `ESC` を押す前 (最後の区切りを描く前) の状態に戻る。
     pub(super) fn finish_path(&mut self) {
-        if let Some(draw) = self.take_draw() {
-            self.commit_path(draw);
+        let Some(draw) = self.take_draw() else {
+            return;
+        };
+        self.history.begin_group();
+        let mut made = draw.made.clone();
+        made.extend(self.commit_path(&draw));
+        // 作図中に設定ファイルの割り当てから消されたものは数えない。
+        made.retain(|&id| self.document.contains(id));
+        if made.len() >= 2 {
+            // 作ったものは今のレイヤーの末尾に並んでいるので、レイヤーをまたぐことはない。
+            let _ = self.group_objects(&made);
         }
+        self.history.end_group();
     }
 
     /// `Enter` — ここで区切る。候補を捨て、カーソル位置を新しい確定点にする。
@@ -220,8 +241,12 @@ impl Editor {
             return;
         };
         let kind = draw.kind;
-        self.commit_path(draw);
+        let mut made = draw.made.clone();
+        made.extend(self.commit_path(&draw));
         self.start_path();
         self.set_draw_kind(kind);
+        if let Some(draw) = self.draw_mut() {
+            draw.made = made;
+        }
     }
 }
