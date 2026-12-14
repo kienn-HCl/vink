@@ -210,7 +210,7 @@ const MOVEMENT: &[(&str, Bind)] = &[
 
 /// ノーマルモードの割り当て (§4.1)。
 ///
-/// 未収録: `a` `o` `c` (ドローモードの他の入り方)。
+/// 未収録: `a` `c` (ドローモードの他の入り方)。
 /// 意味が確定していない段階で仮の束縛を置くと誤った意味を固定するため、あえて空けている。
 const NORMAL_MODE: &[(&str, Bind)] = &[
     // オペレータ
@@ -254,6 +254,7 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("@", Bind::Simple(SimpleAction::MacroPlay)),
     // モード遷移
     ("i", Bind::Simple(SimpleAction::EnterMode(Mode::Draw))),
+    ("o", Bind::Simple(SimpleAction::OpenLayer)),
     (":", Bind::Simple(SimpleAction::EnterMode(Mode::Command))),
     ("v", Bind::Simple(SimpleAction::VisualTouch)),
     ("<C-v>", Bind::Simple(SimpleAction::VisualBlock)),

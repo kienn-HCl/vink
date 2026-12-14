@@ -904,7 +904,7 @@ pub struct Document {
     pub canvas: Size,
     /// 木の根。子はすべてレイヤー (グループ) で、少なくとも1枚ある。
     root: Group,
-    /// 追記先のレイヤー。`o` で新レイヤーを作る (M11) までは最初のレイヤー。
+    /// 追記先のレイヤー (今のレイヤー)。`o` で作ったレイヤーか、`:layer` で選んだレイヤー。
     active_layer: ObjectId,
     /// 次に振る ID。オブジェクトもグループも同じ通し番号から取る。
     next_id: u64,
@@ -944,13 +944,14 @@ impl Document {
         })
     }
 
-    /// レイヤーをまるごと差し替える。SVG の読み込みで使う。追記先は最初のレイヤーになる。
+    /// レイヤーをまるごと差し替える。SVG の読み込みで使う。追記先は最も上のレイヤーになる。
     pub fn replace_layers(&mut self, layers: Vec<Group>) {
         let mut layers = layers;
         if layers.is_empty() {
             layers.push(self.new_layer("layer0"));
         }
-        self.active_layer = layers[0].id;
+        // 読み込んだ文書では最も上のレイヤーに描く。下のレイヤーに描くと上のものに隠れるため。
+        self.active_layer = layers[layers.len() - 1].id;
         self.root.children = layers.into_iter().map(Node::Group).collect();
     }
 
@@ -1203,17 +1204,60 @@ impl Document {
         };
         let index = placement.index.min(parent.children.len());
         parent.children.insert(index, placement.node.clone());
+        // レイヤーを足したら (`o` とその redo)、そこが今のレイヤーになる。
+        if placement.parent == ROOT {
+            self.active_layer = placement.node.id();
+        }
     }
 
     /// ID の指す節を取り出す。
     pub fn take_by_id(&mut self, id: ObjectId) -> Option<Placement> {
         let (parent, index) = self.root.locate_mut(id)?;
         let node = parent.children.remove(index);
+        let parent = parent.id;
+        // 今のレイヤーが消えたら (`o` の undo)、その下のレイヤーへ戻る。
+        if parent == ROOT && id == self.active_layer {
+            let below = index
+                .saturating_sub(1)
+                .min(self.root.children.len().saturating_sub(1));
+            if let Some(layer) = self.root.children.get(below) {
+                self.active_layer = layer.id();
+            }
+        }
         Some(Placement {
-            parent: parent.id,
+            parent,
             index,
             node,
         })
+    }
+
+    /// 今のレイヤーを変える (`:layer`)。レイヤーでなければ何もせず `false`。
+    pub fn set_active_layer(&mut self, id: ObjectId) -> bool {
+        let found = self.is_layer(id);
+        if found {
+            self.active_layer = id;
+        }
+        found
+    }
+
+    /// 今のレイヤーのすぐ上に新しいレイヤーを置くときの居場所 (`o`)。名前は `layerN` のうち
+    /// 使われていない最小の N。ドキュメントは変えない。
+    pub fn new_layer_placement(&mut self) -> Placement {
+        let active = self.active_layer();
+        let index = self
+            .layers()
+            .position(|layer| layer.id == active)
+            .map_or(0, |at| at + 1);
+        let names: HashSet<String> = self.layers().filter_map(|l| l.name.clone()).collect();
+        let name = (0..)
+            .map(|n| format!("layer{n}"))
+            .find(|name| !names.contains(name))
+            .unwrap_or_default();
+        Placement {
+            parent: ROOT,
+            index,
+            node: Node::Group(self.new_layer(name)),
+        }
     }
 
     /// 同じ ID のオブジェクトを丸ごと差し替える。並び順は変えない。

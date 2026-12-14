@@ -564,6 +564,10 @@ impl Painter {
         if let Some(zoom) = zoom_label(editor.view.zoom()) {
             put(&format!(" | {zoom}"), self.theme.status_info);
         }
+        // レイヤーが2枚以上あれば、描いたものが入る今のレイヤーを出す (§6)。
+        if let Some(layer) = editor.layer_label() {
+            put(&format!(" | {layer}"), self.theme.status_foreground);
+        }
         // カーソル直下の図形がグループの中にあれば、何段の中かを出す (§6)。`ag` が効く手がかり。
         match editor.group_depth_at_cursor() {
             0 => {}

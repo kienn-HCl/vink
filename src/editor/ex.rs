@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use kurbo::{Point, Size};
 use peniko::Color;
 
-use super::{Action, CommandReturn, DONE, Editor, Error, ModeState, RunResult, TargetPolicy, info};
+use super::{
+    Action, CommandReturn, DONE, Editor, Error, ModeState, ObjectId, RunResult, TargetPolicy, info,
+};
 use crate::cmdline::{self, ArgKind, Vocabulary};
 use crate::document::{Document, Node, StylePatch};
 use crate::history::{Command as EditCommand, CommandKind, History};
@@ -122,6 +124,13 @@ pub const EX_COMMANDS: &[ExCommand] = &[
         arg: ArgKind::Value,
         repeatable: false,
         run: |editor, arg| editor.resize_canvas(arg),
+    },
+    // レイヤー (§4.4)。一覧と切り替え。ドキュメントの中身を変えないので `.` の対象にしない。
+    ExCommand {
+        name: "layer",
+        arg: ArgKind::Value,
+        repeatable: false,
+        run: |editor, arg| editor.layer(arg),
     },
     // グループ (§4.4)。既定のキーは無い。設定ファイルの `vink.map` で割り当てる。
     ExCommand {
@@ -527,6 +536,36 @@ impl Editor {
     }
 
     /// `:resize WxH` — キャンバスサイズ (§4.4)。ドキュメントの編集なので履歴に積む。
+    /// `:layer [N|name]` — レイヤーの一覧と、今のレイヤーの切り替え (§4.4)。
+    ///
+    /// 引数が無ければ一覧をステータスラインに出す。番号は下から 1 始まりで、今のレイヤーに
+    /// `*` を付ける。長ければ今のレイヤーのまわりだけを出す。引数が数字なら番号、それ以外は
+    /// 名前で選ぶ。切り替えはドキュメントの中身を変えないので履歴に積まない (`:set` と同じ)。
+    fn layer(&mut self, argument: Option<&str>) -> RunResult {
+        let layers: Vec<(ObjectId, String)> = self
+            .document
+            .layers()
+            .enumerate()
+            .map(|(i, layer)| {
+                let name = layer.name.clone().unwrap_or_else(|| format!("layer{i}"));
+                (layer.id, name)
+            })
+            .collect();
+        let active = self.document.active_layer();
+        let Some(argument) = argument else {
+            return info(layer_list(&layers, active));
+        };
+        let chosen = match argument.parse::<usize>() {
+            Ok(number) => number.checked_sub(1).and_then(|i| layers.get(i)),
+            Err(_) => layers.iter().find(|(_, name)| name == argument),
+        };
+        let Some((id, name)) = chosen else {
+            return Err(format!("no such layer: {argument}").into());
+        };
+        self.document.set_active_layer(*id);
+        info(format!("layer: {name}"))
+    }
+
     fn resize_canvas(&mut self, argument: Option<&str>) -> RunResult {
         let size = argument
             .and_then(|a| a.split_once(['x', 'X']))
@@ -621,4 +660,44 @@ fn parse_pair(text: &str) -> Option<(f64, f64)> {
         (Some(Ok(x)), Some(Ok(y)), None) => Some((x, y)),
         _ => None,
     }
+}
+
+/// `:layer` の一覧。`1 layer0  *2 sky` のように並べる。ステータスラインに収まるよう、
+/// 長ければ今のレイヤーのまわりだけを残して端を `...` にする。
+fn layer_list(layers: &[(ObjectId, String)], active: ObjectId) -> String {
+    const WIDTH: usize = 64;
+    let items: Vec<String> = layers
+        .iter()
+        .enumerate()
+        .map(|(i, (id, name))| {
+            let mark = if *id == active { "*" } else { "" };
+            format!("{mark}{} {name}", i + 1)
+        })
+        .collect();
+    let at = layers.iter().position(|(id, _)| *id == active).unwrap_or(0);
+    // 今のレイヤーから外へ、収まるだけ広げる。
+    let (mut from, mut to) = (at, at + 1);
+    let width = |from: usize, to: usize| items[from..to].iter().map(|s| s.len() + 2).sum::<usize>();
+    loop {
+        let grew_up = to < items.len() && width(from, to + 1) <= WIDTH;
+        if grew_up {
+            to += 1;
+        }
+        let grew_down = from > 0 && width(from - 1, to) <= WIDTH;
+        if grew_down {
+            from -= 1;
+        }
+        if !grew_up && !grew_down {
+            break;
+        }
+    }
+    let mut text = String::from("layers: ");
+    if from > 0 {
+        text.push_str("...  ");
+    }
+    text.push_str(&items[from..to].join("  "));
+    if to < items.len() {
+        text.push_str("  ...");
+    }
+    text
 }

@@ -163,6 +163,8 @@ impl TransformVerb {
 pub enum SimpleAction {
     /// `u` — undo。
     Undo,
+    /// `o` — 新しいレイヤーを作ってそこから描き始める (§4.2)。
+    OpenLayer,
     /// ビジュアルの `ag` — カーソル直下の葉を含むいちばん内側のグループを選ぶ。既に選んで
     /// いれば1つ外側へ広げる (§4.3)。カウントは段数。
     SelectGroup,
