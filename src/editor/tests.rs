@@ -4510,6 +4510,385 @@ mod tree_tests {
 }
 
 #[cfg(test)]
+mod group_tests {
+    //! グループの機能 (M11): 作図のまとめ、`ag`、`:group` `:ungroup`、グループの変形。
+    use super::basics::feed;
+    use super::*;
+    use crate::document::{Group, Node};
+
+    fn close(a: Point, b: Point) -> bool {
+        (a - b).hypot() < 1e-6
+    }
+
+    fn layer(editor: &Editor) -> &Group {
+        editor.document.layers().next().unwrap()
+    }
+
+    /// レイヤーの直下を「葉なら o、グループなら g(子の数)」で並べる。
+    fn top_level(editor: &Editor) -> String {
+        layer(editor)
+            .children
+            .iter()
+            .map(|node| match node {
+                Node::Object(_) => "o".to_string(),
+                Node::Group(group) => format!("g{}", group.children.len()),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn anchors(editor: &Editor) -> Vec<Point> {
+        editor.document.leaves().map(|leaf| leaf.anchor()).collect()
+    }
+
+    fn group(editor: &Editor, index: usize) -> &Group {
+        match &layer(editor).children[index] {
+            Node::Group(group) => group,
+            other => panic!("グループのはず: {other:?}"),
+        }
+    }
+
+    /// 2つの線をまとめたグループと、離れたところの線1本。
+    ///
+    /// - グループ: (96,96)-(112,96) と (96,112)-(112,112)。カーソルは (96,96) に戻す
+    /// - 線: (96,304)-(112,304)
+    fn editor_with_group() -> Editor {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space>2h2j<CR>2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 304.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        editor
+    }
+
+    #[test]
+    fn 一回の作図で二つ以上できたら一つのグループに束ねる() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "iR2l2j<Space>2l2j<Space><Esc>");
+        assert_eq!(top_level(&editor), "g2");
+        // 1つだけなら素の図形のまま。
+        feed(&mut editor, "i2l<Space><Esc>");
+        assert_eq!(top_level(&editor), "g2 o");
+        // 区切り (Enter) をまたいでも一回の作図。
+        feed(&mut editor, "i2l<Space><CR>2j2l<Space>2j<Space><Esc>");
+        assert_eq!(top_level(&editor), "g2 o g2");
+    }
+
+    #[test]
+    fn 束ねたあとのundoは最後の区切りとまとめを一度に戻す() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space><CR>2j2l<Space><Esc>");
+        assert_eq!(top_level(&editor), "g2");
+        feed(&mut editor, "u");
+        assert_eq!(top_level(&editor), "o", "最初の区切りは素の図形で残る");
+        feed(&mut editor, "<C-r>");
+        assert_eq!(top_level(&editor), "g2");
+    }
+
+    #[test]
+    fn dagはグループごと消しundoで戻す() {
+        let mut editor = editor_with_group();
+        feed(&mut editor, "dag");
+        assert_eq!(top_level(&editor), "o");
+        feed(&mut editor, "u");
+        assert_eq!(top_level(&editor), "g2 o");
+    }
+
+    #[test]
+    fn グループに入っていない図形のagはエラー() {
+        let mut editor = editor_with_group();
+        editor.cursor = Point::new(96.0, 304.0);
+        feed(&mut editor, "dag");
+        assert_eq!(
+            editor.message().map(|m| m.text.as_str()),
+            Some("not in a group")
+        );
+        assert_eq!(top_level(&editor), "g2 o");
+        // ノーマルで単独の ag は動詞が無い。
+        feed(&mut editor, "ag");
+        assert!(
+            editor
+                .message()
+                .is_some_and(|m| m.text.starts_with("no mapping"))
+        );
+    }
+
+    #[test]
+    fn yagとpでグループごと新しいidで貼る() {
+        let mut editor = editor_with_group();
+        let original = group(&editor, 0).id;
+        feed(&mut editor, "yag");
+        editor.cursor = Point::new(400.0, 96.0);
+        feed(&mut editor, "p");
+        assert_eq!(top_level(&editor), "g2 o g2");
+        let pasted = group(&editor, 2);
+        assert_ne!(pasted.id, original);
+        let ids: Vec<ObjectId> = editor.document.leaves().map(|leaf| leaf.id()).collect();
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "ID は重ならない");
+        // 相対配置を保ってカーソルへ。
+        assert!(close(anchors(&editor)[3], Point::new(400.0, 96.0)));
+        assert!(close(anchors(&editor)[4], Point::new(400.0, 112.0)));
+    }
+
+    #[test]
+    fn 重なり順のagはグループを同じ親の中で動かす() {
+        let mut editor = editor_with_group();
+        feed(&mut editor, ">ag");
+        assert_eq!(top_level(&editor), "o g2");
+        feed(&mut editor, "<lt>ag");
+        assert_eq!(top_level(&editor), "g2 o");
+    }
+
+    /// 外側のグループ = [線 (96,96), 内側のグループ = [線 (96,112), 線 (96,128)]]
+    fn nested() -> Editor {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="layer0">
+            <g>
+              <path d="M96,96 L112,96"/>
+              <g><path d="M96,112 L112,112"/><path d="M96,128 L112,128"/></g>
+            </g>
+            <path d="M96,304 L112,304"/>
+          </g>
+        </svg>"##;
+        Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(96.0, 112.0),
+            ..Editor::default()
+        }
+    }
+
+    #[test]
+    fn ビジュアルでagを重ねると外側のグループへ広げる() {
+        let mut editor = nested();
+        let outer = group(&editor, 0).id;
+        let Node::Group(inner) = &group(&editor, 0).children[1] else {
+            panic!()
+        };
+        let inner = inner.id;
+        feed(&mut editor, "vag");
+        assert_eq!(editor.selection(), &[inner]);
+        feed(&mut editor, "ag");
+        assert_eq!(editor.selection(), &[outer]);
+        // いちばん外側まで広げたらエラーで、選択はそのまま。
+        feed(&mut editor, "ag");
+        assert_eq!(
+            editor.message().map(|m| m.text.as_str()),
+            Some("no outer group")
+        );
+        assert_eq!(editor.selection(), &[outer]);
+        assert_eq!(editor.mode(), Mode::Visual);
+        // カウントで段数。
+        feed(&mut editor, "<Esc>v2ag");
+        assert_eq!(editor.selection(), &[outer]);
+    }
+
+    #[test]
+    fn カウント付きのagは外側のグループを指す() {
+        let mut editor = nested();
+        feed(&mut editor, "d2ag");
+        assert_eq!(top_level(&editor), "o");
+        feed(&mut editor, "u");
+        feed(&mut editor, "dag");
+        assert_eq!(top_level(&editor), "g1 o", "内側だけが消える");
+    }
+
+    #[test]
+    fn ステータスラインに出すグループの段数() {
+        let mut editor = nested();
+        assert_eq!(editor.group_depth_at_cursor(), 2);
+        editor.cursor = Point::new(96.0, 96.0);
+        assert_eq!(editor.group_depth_at_cursor(), 1);
+        editor.cursor = Point::new(96.0, 304.0);
+        assert_eq!(editor.group_depth_at_cursor(), 0);
+    }
+
+    #[test]
+    fn グループを動かし回すと変換だけが変わり中の図形はそのまま() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "iR4l2j<Space><CR>2j4l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        let children = format!("{:?}", group(&editor, 0).children);
+        feed(&mut editor, "vagm2l<Esc>");
+        assert_eq!(group(&editor, 0).transform.offset, Vec2::new(16.0, 0.0));
+        assert_eq!(format!("{:?}", group(&editor, 0).children), children);
+        assert_eq!(editor.mode(), Mode::Normal);
+        // 回しても矩形は矩形のまま。
+        editor.cursor = Point::new(112.0, 96.0);
+        feed(&mut editor, "vagR90l<Esc>");
+        let g = group(&editor, 0);
+        assert!((g.transform.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert!(matches!(&g.children[0], Node::Object(o) if matches!(o.shape, Shape::Rect(_))));
+        assert_eq!(format!("{:?}", g.children), children);
+        feed(&mut editor, "uu");
+        assert_eq!(
+            group(&editor, 0).transform,
+            crate::document::Rigid::IDENTITY
+        );
+    }
+
+    #[test]
+    fn グループの拡大縮小は中の図形へ焼き込む() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "iR4l2j<Space><CR>2j4l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "vag:scale 200<CR>");
+        let g = group(&editor, 0);
+        assert_eq!(g.transform.angle, 0.0, "回転は持たない");
+        let Node::Object(rect) = &g.children[0] else {
+            panic!()
+        };
+        let world = g.transform.affine();
+        let b = rect.shape.transformed(world).bounding_box();
+        assert!(
+            (b.width() - 64.0).abs() < 1e-9 && (b.height() - 32.0).abs() < 1e-9,
+            "{b:?}"
+        );
+        assert!(matches!(rect.shape, Shape::Rect(_)));
+        assert!(
+            (rect.style.stroke_width - 2.0).abs() < 1e-9,
+            "線幅は変えない"
+        );
+    }
+
+    #[test]
+    fn グループに塗ると中の図形すべてに効く() {
+        let mut editor = editor_with_group();
+        feed(&mut editor, "vag:fill #ff0000<CR>");
+        let fills: Vec<bool> = editor
+            .document
+            .objects()
+            .map(|o| o.style.fill.is_some())
+            .collect();
+        assert_eq!(fills, vec![true, true, false]);
+        feed(&mut editor, "u");
+        assert!(editor.document.objects().all(|o| o.style.fill.is_none()));
+    }
+
+    #[test]
+    fn groupで選択集合を束ねungroupでほどく() {
+        // 3本の線を別々に描く。
+        let mut editor = basics::editor_at(96.0, 96.0);
+        for y in [96.0, 160.0, 224.0] {
+            editor.cursor = Point::new(96.0, y);
+            feed(&mut editor, "i2l<Space><Esc>");
+        }
+        let before = anchors(&editor);
+        // 上の2本を束ねる。グループは束ねたうち最も上のものの位置に入る。
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v8j:group<CR>");
+        assert_eq!(top_level(&editor), "g2 o");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(anchors(&editor), before, "動かない");
+        // ほどく (ノーマルではカーソル直下を囲むグループ)。
+        feed(&mut editor, ":ungroup<CR>");
+        assert_eq!(top_level(&editor), "o o o");
+        assert_eq!(anchors(&editor), before);
+        // `.` で繰り返せる。カーソルは `v8j` で2本目の上にいる。
+        feed(&mut editor, ":group<CR>");
+        assert_eq!(top_level(&editor), "o g1 o");
+        editor.cursor = Point::new(96.0, 224.0);
+        feed(&mut editor, ".");
+        assert_eq!(top_level(&editor), "o g1 g1");
+        feed(&mut editor, "uuuu");
+        assert_eq!(top_level(&editor), "o o o");
+    }
+
+    #[test]
+    fn 束ねるとグループの中から抜けて共通の親に入る() {
+        let mut editor = nested();
+        let outer = group(&editor, 0).id;
+        // 内側の (96,128) とグループの外の (96,304) を束ねる → 共通の親はレイヤー。
+        editor.cursor = Point::new(96.0, 128.0);
+        feed(&mut editor, "vf");
+        let label = editor
+            .hints()
+            .unwrap()
+            .hints
+            .iter()
+            .find(|h| h.at == Point::new(96.0, 304.0))
+            .unwrap()
+            .label
+            .clone();
+        feed(&mut editor, &label);
+        feed(&mut editor, ":group<CR>");
+        assert_eq!(top_level(&editor), "g2 g2");
+        assert_eq!(group(&editor, 0).id, outer);
+        feed(&mut editor, "u");
+        assert_eq!(top_level(&editor), "g2 o");
+        // 内側のグループの子を全部束ねると、内側のグループの中に入れ子になる (空にはしない)。
+        editor.cursor = Point::new(96.0, 112.0);
+        feed(&mut editor, "v2j:group<CR>");
+        let Node::Group(inner) = &group(&editor, 0).children[1] else {
+            panic!()
+        };
+        assert_eq!(inner.children.len(), 1);
+        assert!(matches!(&inner.children[0], Node::Group(g) if g.children.len() == 2));
+    }
+
+    #[test]
+    fn レイヤーをまたいで束ねるとエラー() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="a"><path d="M96,96 L112,96"/></g>
+          <g id="b"><path d="M96,112 L112,112"/></g>
+        </svg>"##;
+        let mut editor = Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(96.0, 96.0),
+            ..Editor::default()
+        };
+        feed(&mut editor, "vj:group<CR>");
+        assert_eq!(
+            editor.message().map(|m| m.text.as_str()),
+            Some("cannot group across layers")
+        );
+        assert_eq!(editor.mode(), Mode::Visual, "失敗したらビジュアルへ戻る");
+    }
+
+    #[test]
+    fn 回したグループをほどいても図形は動かず矩形のまま() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="layer0"><g transform="translate(200 104) rotate(30)">
+            <rect x="0" y="0" width="32" height="16"/>
+            <path d="M0,32 L32,32"/>
+          </g></g>
+        </svg>"##;
+        let mut editor = Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(200.0, 104.0),
+            ..Editor::default()
+        };
+        let before = anchors(&editor);
+        feed(&mut editor, ":ungroup<CR>");
+        assert_eq!(top_level(&editor), "o o");
+        for (a, b) in anchors(&editor).iter().zip(&before) {
+            assert!(close(*a, *b), "{a:?} / {b:?}");
+        }
+        let Shape::Rect(rect) = editor.document.nth_leaf(0).unwrap().shape else {
+            panic!("矩形のまま")
+        };
+        assert!((rect.rotation - 30f64.to_radians()).abs() < 1e-9);
+        feed(&mut editor, "u");
+        assert_eq!(top_level(&editor), "g2");
+        assert!((group(&editor, 0).transform.angle - 30f64.to_radians()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn 束ねたものを書き出して開き直すとグループのまま() {
+        let mut editor = editor_with_group();
+        feed(&mut editor, "vagR45l<Esc>");
+        let written = crate::svg::to_svg(&editor.document);
+        let reread = crate::svg::from_svg(&written).unwrap();
+        assert_eq!(crate::svg::to_svg(&reread), written);
+        for (a, b) in reread.leaves().map(|l| l.anchor()).zip(anchors(&editor)) {
+            assert!(close(a, b));
+        }
+    }
+}
+
+#[cfg(test)]
 mod bench {
     //! 当たり判定とヒントの計測 (§9 の性能)。
     //! `cargo test --release -- --ignored --nocapture 当たり判定の時間` で走らせる。

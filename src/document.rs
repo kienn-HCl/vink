@@ -551,12 +551,7 @@ impl Group {
     }
 
     /// 消すものの居場所を前順で集める。丸ごと消えるものはその子へ降りない。
-    fn collect_deletions(
-        &self,
-        ids: &HashSet<ObjectId>,
-        keep: ObjectId,
-        out: &mut Vec<Placement>,
-    ) {
+    fn collect_deletions(&self, ids: &HashSet<ObjectId>, keep: ObjectId, out: &mut Vec<Placement>) {
         for (index, child) in self.children.iter().enumerate() {
             let whole = ids.contains(&child.id())
                 || matches!(child, Node::Group(group) if group.emptied_by(ids, keep));
@@ -731,7 +726,9 @@ impl World {
     /// 誤差の範囲で恒等変換か。束ねるときに、焼き込むまでもないものを見分ける。
     fn is_near_identity(self) -> bool {
         self.identity
-            || ((self.cos - 1.0).abs() < 1e-12 && self.sin.abs() < 1e-12 && self.offset.hypot() < 1e-9)
+            || ((self.cos - 1.0).abs() < 1e-12
+                && self.sin.abs() < 1e-12
+                && self.offset.hypot() < 1e-9)
     }
 
     fn apply_inverse(self, canvas: Point) -> Point {
@@ -1347,17 +1344,14 @@ impl Document {
             .map(|&id| self.chain(id).unwrap_or_default())
             .collect();
         // 根からの祖先の列の、共通の頭。最後の要素が共通の親。
-        let common = chains
-            .iter()
-            .skip(1)
-            .fold(chains[0].len(), |len, chain| {
-                chain
-                    .iter()
-                    .zip(&chains[0])
-                    .take(len)
-                    .take_while(|(a, b)| a == b)
-                    .count()
-            });
+        let common = chains.iter().skip(1).fold(chains[0].len(), |len, chain| {
+            chain
+                .iter()
+                .zip(&chains[0])
+                .take(len)
+                .take_while(|(a, b)| a == b)
+                .count()
+        });
         if common == 0 {
             return Err("cannot group across layers");
         }
