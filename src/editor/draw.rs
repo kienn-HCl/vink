@@ -21,6 +21,9 @@ pub(super) struct DrawState {
     /// `i` から今までに (`Enter` の区切りをまたいで) 確定したオブジェクト。`ESC` で
     /// 2つ以上あれば1つのグループに束ねる (§4.2)。
     pub(super) made: Vec<ObjectId>,
+    /// `o` で入った作図で、まだ新しいレイヤーを作っていない。最初に何かを確定するときに
+    /// 作る。何も描かずに抜ければ、空のレイヤーは残らない (§4.2)。
+    pub(super) open_layer: bool,
 }
 
 /// 2点を対角とする外接矩形から図形を作る。潰れているあいだは `None`。
@@ -48,6 +51,7 @@ impl DrawState {
             steps: Vec::new(),
             kind: DrawKind::Path,
             made: Vec::new(),
+            open_layer: false,
         }
     }
 
@@ -132,6 +136,15 @@ impl Editor {
         self.state = ModeState::Draw(DrawState::new(self.cursor));
     }
 
+    /// `o` — 新しいレイヤーを作ってそこから描き始める (§4.2)。
+    ///
+    /// レイヤーは今のレイヤーのすぐ上に、最初に何かを確定したときに作る。
+    pub(super) fn start_path_on_new_layer(&mut self) {
+        let mut draw = DrawState::new(self.cursor);
+        draw.open_layer = true;
+        self.state = ModeState::Draw(draw);
+    }
+
     /// `P` `R` `E` — 次に確定するものの種類を変える。点は置かない。
     pub(super) fn set_draw_kind(&mut self, kind: DrawKind) {
         if let Some(draw) = self.draw_mut() {
@@ -193,10 +206,20 @@ impl Editor {
     }
 
     /// 確定済みのぶんをドキュメントへ入れ、作ったオブジェクトの ID を返す。
-    pub(super) fn commit_path(&mut self, draw: &DrawState) -> Vec<ObjectId> {
+    ///
+    /// `o` で入った作図なら、最初に確定するときに今のレイヤーのすぐ上へ新しいレイヤーを作り、
+    /// そこへ入れる。レイヤーを作るのと最初の確定は同じ undo 単位。
+    pub(super) fn commit_path(&mut self, draw: &mut DrawState) -> Vec<ObjectId> {
         let shapes = draw.shapes();
         if shapes.is_empty() {
             return Vec::new();
+        }
+        if std::mem::take(&mut draw.open_layer) {
+            let placement = self.document.new_layer_placement();
+            self.history.push(
+                EditCommand::new(CommandKind::Insert(vec![placement])),
+                &mut self.document,
+            );
         }
         let nodes: Vec<Node> = shapes
             .into_iter()
@@ -217,12 +240,12 @@ impl Editor {
     /// 素の図形のまま。最後の区切りの確定と束ねるのを1つの undo 単位にするので、`u` 1回で
     /// `ESC` を押す前 (最後の区切りを描く前) の状態に戻る。
     pub(super) fn finish_path(&mut self) {
-        let Some(draw) = self.take_draw() else {
+        let Some(mut draw) = self.take_draw() else {
             return;
         };
         self.history.begin_group();
         let mut made = draw.made.clone();
-        made.extend(self.commit_path(&draw));
+        made.extend(self.commit_path(&mut draw));
         // 作図中に設定ファイルの割り当てから消されたものは数えない。
         made.retain(|&id| self.document.contains(id));
         if made.len() >= 2 {
@@ -237,16 +260,19 @@ impl Editor {
     /// 種類は引き継ぐ。矩形を並べて描いている途中で離れた位置へ移りたい場合に、
     /// 種類まで戻ると押し直しが要るため。
     pub(super) fn finish_and_continue(&mut self) {
-        let Some(draw) = self.take_draw() else {
+        let Some(mut draw) = self.take_draw() else {
             return;
         };
         let kind = draw.kind;
         let mut made = draw.made.clone();
-        made.extend(self.commit_path(&draw));
+        self.history.begin_group();
+        made.extend(self.commit_path(&mut draw));
+        self.history.end_group();
         self.start_path();
         self.set_draw_kind(kind);
-        if let Some(draw) = self.draw_mut() {
-            draw.made = made;
+        if let Some(next) = self.draw_mut() {
+            next.made = made;
+            next.open_layer = draw.open_layer;
         }
     }
 }

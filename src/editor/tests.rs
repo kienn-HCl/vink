@@ -4889,6 +4889,145 @@ mod group_tests {
 }
 
 #[cfg(test)]
+mod layer_tests {
+    //! レイヤー (M11、最小限): `o` と `:layer`。
+    use super::basics::feed;
+    use super::*;
+
+    /// レイヤーの名前と葉の数を下から。
+    fn layers(editor: &Editor) -> Vec<(String, usize)> {
+        editor
+            .document
+            .layers()
+            .map(|layer| {
+                let count = editor.document.leaves_in(layer.id).count();
+                (layer.name.clone().unwrap_or_default(), count)
+            })
+            .collect()
+    }
+
+    fn named(list: &[(&str, usize)]) -> Vec<(String, usize)> {
+        list.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+    }
+
+    fn message(editor: &Editor) -> Option<&str> {
+        editor.message().map(|m| m.text.as_str())
+    }
+
+    #[test]
+    fn oは今のレイヤーの上に新しいレイヤーを作ってそこへ描く() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        assert_eq!(editor.layer_label(), None, "1枚のうちは出さない");
+        feed(&mut editor, "o");
+        assert_eq!(editor.mode(), Mode::Draw);
+        feed(&mut editor, "2j<Space><Esc>");
+        assert_eq!(layers(&editor), named(&[("layer0", 1), ("layer1", 1)]));
+        assert_eq!(editor.layer_label().as_deref(), Some("layer1"));
+        // 続けて描けば同じレイヤーへ。
+        feed(&mut editor, "i2l<Space><Esc>");
+        assert_eq!(layers(&editor), named(&[("layer0", 1), ("layer1", 2)]));
+        feed(&mut editor, ":layer<CR>");
+        assert_eq!(message(&editor), Some("layers: 1 layer0  *2 layer1"));
+    }
+
+    #[test]
+    fn 何も描かずに抜ければレイヤーを作らない() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "o2l<Esc>");
+        assert_eq!(layers(&editor), named(&[("layer0", 0)]));
+        // 区切りをまたいで最初に確定したときに作る。
+        feed(&mut editor, "o<CR>2l<Space><Esc>");
+        assert_eq!(layers(&editor), named(&[("layer0", 0), ("layer1", 1)]));
+    }
+
+    #[test]
+    fn oのundoでレイヤーごと消え今のレイヤーが下へ戻る() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "o2l<Space><Esc>");
+        feed(&mut editor, "u");
+        assert_eq!(layers(&editor), named(&[("layer0", 0)]));
+        assert_eq!(
+            editor.document.active_layer(),
+            editor.document.layers().next().unwrap().id
+        );
+        feed(&mut editor, "<C-r>");
+        assert_eq!(layers(&editor), named(&[("layer0", 0), ("layer1", 1)]));
+        assert_eq!(editor.layer_label().as_deref(), Some("layer1"));
+    }
+
+    #[test]
+    fn layerで番号か名前で切り替える() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "o2l<Space><Esc>");
+        feed(&mut editor, ":layer 1<CR>");
+        assert_eq!(message(&editor), Some("layer: layer0"));
+        feed(&mut editor, "i2j<Space><Esc>");
+        assert_eq!(layers(&editor), named(&[("layer0", 1), ("layer1", 1)]));
+        feed(&mut editor, ":layer layer1<CR>yyp");
+        assert_eq!(
+            layers(&editor),
+            named(&[("layer0", 1), ("layer1", 2)]),
+            "貼るのも今のレイヤー"
+        );
+        feed(&mut editor, ":layer sky<CR>");
+        assert_eq!(message(&editor), Some("no such layer: sky"));
+        feed(&mut editor, ":layer 3<CR>");
+        assert_eq!(message(&editor), Some("no such layer: 3"));
+    }
+
+    #[test]
+    fn 下のレイヤーからoを押すとすぐ上に挟まる() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "o2l<Space><Esc>:layer 1<CR>o2j<Space><Esc>");
+        assert_eq!(
+            layers(&editor),
+            named(&[("layer0", 0), ("layer2", 1), ("layer1", 1)])
+        );
+    }
+
+    #[test]
+    fn 読み込んだ文書では最も上のレイヤーに描く() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="ground"><path d="M0,0 L8,0"/></g><g id="sky"/>
+        </svg>"##;
+        let mut editor = Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(96.0, 96.0),
+            ..Editor::default()
+        };
+        assert_eq!(editor.layer_label().as_deref(), Some("sky"));
+        // 切り替えはドキュメントを変えない (履歴に積まない)。
+        feed(&mut editor, ":layer ground<CR>:layer 2<CR>");
+        assert!(!editor.is_modified());
+        feed(&mut editor, "i2l<Space><Esc>");
+        assert_eq!(layers(&editor), named(&[("ground", 1), ("sky", 1)]));
+        // 書き出しにレイヤーの名前が残る。
+        let svg = crate::svg::to_svg(&editor.document);
+        assert!(
+            svg.contains("<g id=\"ground\">") && svg.contains("<g id=\"sky\">"),
+            "{svg}"
+        );
+    }
+
+    #[test]
+    fn 長い一覧は今のレイヤーのまわりだけを出す() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        for _ in 0..20 {
+            feed(&mut editor, "o2l<Space><Esc>");
+        }
+        feed(&mut editor, ":layer 10<CR>:layer<CR>");
+        let text = message(&editor).unwrap().to_string();
+        assert!(
+            text.starts_with("layers: ...  ") && text.ends_with("  ..."),
+            "{text}"
+        );
+        assert!(text.contains("*10 layer9"), "{text}");
+        assert!(text.len() <= 80, "{text}");
+    }
+}
+
+#[cfg(test)]
 mod bench {
     //! 当たり判定とヒントの計測 (§9 の性能)。
     //! `cargo test --release -- --ignored --nocapture 当たり判定の時間` で走らせる。

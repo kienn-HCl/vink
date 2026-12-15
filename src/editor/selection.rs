@@ -344,6 +344,26 @@ impl Editor {
         Ok(groups[index.min(groups.len() - 1)])
     }
 
+    /// 今のレイヤーの名前。レイヤーが2枚以上あるときだけ。ステータスラインに出す (§6)。
+    pub fn layer_label(&self) -> Option<String> {
+        let mut layers = self.document.layers();
+        let (first, second) = (layers.next(), layers.next());
+        second?;
+        let active = self.document.active_layer();
+        let (index, layer) = self
+            .document
+            .layers()
+            .enumerate()
+            .find(|(_, layer)| layer.id == active)
+            .or(first.map(|layer| (0, layer)))?;
+        Some(
+            layer
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("layer{index}")),
+        )
+    }
+
     /// カーソル直下のオブジェクトを囲むグループの段数 (レイヤーは数えない)。ステータスラインに
     /// 出す (§6)。何も無いか、グループに入っていなければ 0。
     pub fn group_depth_at_cursor(&self) -> usize {

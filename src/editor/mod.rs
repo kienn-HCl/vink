@@ -497,6 +497,7 @@ impl Editor {
             SimpleAction::SetDrawKind(kind) => self.set_draw_kind(kind),
             SimpleAction::Undo => return self.undo(),
             SimpleAction::SelectGroup => return self.select_group(count),
+            SimpleAction::OpenLayer => self.start_path_on_new_layer(),
             SimpleAction::Redo => return self.redo(),
             // ドキュメントを変える単発の編集は `.` の対象になる (§4.1)。
             SimpleAction::DeleteUnderCursor => {
