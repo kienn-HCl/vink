@@ -11,12 +11,16 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
-use kurbo::{BezPath, Ellipse, Point, Rect, Size, Vec2};
+use kurbo::{Affine, BezPath, Ellipse, Point, Rect, Size, Vec2};
 use peniko::Color;
 
-use crate::document::{Document, Layer, RotatedRect, Shape, Style};
+use crate::document::{Document, Group, Node, Object, Rigid, Shape, Style};
 
 /// SVG 文書として直列化する。
+///
+/// レイヤーとグループは `<g>` の入れ子になる。グループの変換は
+/// `transform="translate(..) rotate(..)"` で出す (§9)。スタイルは葉の要素ごとに全部書き、
+/// `<g>` には書かない。
 pub fn to_svg(document: &Document) -> String {
     let width = document.canvas.width;
     let height = document.canvas.height;
@@ -28,45 +32,67 @@ pub fn to_svg(document: &Document) -> String {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" \
          viewBox=\"0 0 {width} {height}\">"
     );
-
     for layer in document.layers() {
-        let _ = writeln!(out, "  <g id=\"{}\">", escape(&layer.name));
-        for object in &layer.objects {
-            let style = style_attrs(&object.style);
-            // 矩形と楕円は専用の要素で出す。他のツールで図形として編集できる。
-            let _ = match &object.shape {
-                Shape::Path(path) => {
-                    writeln!(out, "    <path d=\"{}\" {style}/>", path.to_svg())
-                }
-                Shape::Rect(rect) => writeln!(
-                    out,
-                    "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{} {style}/>",
-                    number(rect.rect.x0),
-                    number(rect.rect.y0),
-                    number(rect.rect.width()),
-                    number(rect.rect.height()),
-                    rotate_attr(rect.rotation, rect.center())
-                ),
-                Shape::Ellipse(ellipse) => {
-                    let center = ellipse.center();
-                    let (radii, rotation) = ellipse.radii_and_rotation();
-                    writeln!(
-                        out,
-                        "    <ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"{} {style}/>",
-                        number(center.x),
-                        number(center.y),
-                        number(radii.x),
-                        number(radii.y),
-                        rotate_attr(rotation, center)
-                    )
-                }
-            };
-        }
-        out.push_str("  </g>\n");
+        write_group(&mut out, layer, 1);
     }
-
     out.push_str("</svg>\n");
     out
+}
+
+/// グループ (レイヤーを含む) を `<g>` として書く。
+fn write_group(out: &mut String, group: &Group, depth: usize) {
+    let indent = "  ".repeat(depth);
+    let id = group
+        .name
+        .as_deref()
+        .map(|name| format!(" id=\"{}\"", escape(name)))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "{indent}<g{id}{}>",
+        group_transform_attr(group.transform)
+    );
+    for child in &group.children {
+        match child {
+            Node::Object(object) => write_object(out, object, depth + 1),
+            Node::Group(group) => write_group(out, group, depth + 1),
+        }
+    }
+    let _ = writeln!(out, "{indent}</g>");
+}
+
+/// オブジェクト1つを書く。形は親のグループの内側の座標のまま出す。
+fn write_object(out: &mut String, object: &Object, depth: usize) {
+    let indent = "  ".repeat(depth);
+    let style = style_attrs(&object.style);
+    // 矩形と楕円は専用の要素で出す。他のツールで図形として編集できる。
+    let _ = match &object.shape {
+        Shape::Path(path) => {
+            writeln!(out, "{indent}<path d=\"{}\" {style}/>", path.to_svg())
+        }
+        Shape::Rect(rect) => writeln!(
+            out,
+            "{indent}<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{} {style}/>",
+            number(rect.rect.x0),
+            number(rect.rect.y0),
+            number(rect.rect.width()),
+            number(rect.rect.height()),
+            rotate_attr(rect.rotation, rect.center())
+        ),
+        Shape::Ellipse(ellipse) => {
+            let center = ellipse.center();
+            let (radii, rotation) = ellipse.radii_and_rotation();
+            writeln!(
+                out,
+                "{indent}<ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"{} {style}/>",
+                number(center.x),
+                number(center.y),
+                number(radii.x),
+                number(radii.y),
+                rotate_attr(rotation, center)
+            )
+        }
+    };
 }
 
 /// SVG 文書としてファイルに書き出す。
@@ -84,8 +110,11 @@ pub fn read_file(path: &Path) -> Result<Document, ReadError> {
 ///
 /// 読み込みは自前で書いている。usvg は `<rect>` や `<circle>` をすべてパスへ均すので、
 /// 図形として保存したものが開き直したときにパスへ降格してしまうため (§9)。
-/// 代わりに扱えるのは素直な SVG に限られる。CSS や `use` の展開、`transform` の
-/// 連鎖には対応しない。
+/// 代わりに扱えるのは素直な SVG に限られる。CSS や `use` の展開には対応しない。
+///
+/// `<svg>` 直下の `<g>` がレイヤー、その中の `<g>` がグループになる。`transform` は
+/// 剛体の部分をグループに持たせ、残り (拡大縮小・せん断) は子の座標へ焼き込む (§9)。
+/// 線と塗りの属性は `<g>` から子へ継承する。
 pub fn from_svg(text: &str) -> Result<Document, ReadError> {
     let xml = roxmltree::Document::parse(text).map_err(ReadError::Parse)?;
     let root = xml.root_element();
@@ -103,49 +132,79 @@ pub fn from_svg(text: &str) -> Result<Document, ReadError> {
         document.canvas = view_box;
     }
 
-    // vink のレイヤーは1階層しかないので、入れ子のグループは平らに畳む。
-    let mut layers: Vec<Layer> = Vec::new();
+    // `<svg>` に書いた線と塗りも子へ継承する。
+    let base = parse_style(root, &Style::default());
+    let mut layers: Vec<Group> = Vec::new();
     for node in root.children().filter(roxmltree::Node::is_element) {
         if node.has_tag_name("g") {
             let name = node
                 .attribute("id")
                 .filter(|id| !id.is_empty())
                 .map_or_else(|| format!("layer{}", layers.len()), str::to_owned);
-            let mut layer = Layer::new(name);
-            collect_shapes(node, &mut document, &mut layer);
+            let mut layer = document.new_layer(name);
+            let (rigid, rest) = Rigid::split(parse_transform(node.attribute("transform")));
+            layer.transform = rigid;
+            let style = parse_style(node, &base);
+            layer.children = read_children(node, &mut document, &style, rest);
             layers.push(layer);
-        } else {
+        } else if let Some(read) = read_node(node, &mut document, &base, Affine::IDENTITY) {
             // グループに入っていない図形は最初のレイヤーへまとめる。
             if layers.is_empty() {
-                layers.push(Layer::new("layer0"));
+                layers.push(document.new_layer("layer0"));
             }
-            let mut layer = layers.remove(0);
-            append_shape(node, &mut document, &mut layer);
-            layers.insert(0, layer);
+            layers[0].push(read);
         }
     }
     document.replace_layers(layers);
     Ok(document)
 }
 
-/// 要素を辿って図形を拾う。入れ子のグループは同じレイヤーへ畳む。
-fn collect_shapes(parent: roxmltree::Node, document: &mut Document, layer: &mut Layer) {
-    for node in parent.children().filter(roxmltree::Node::is_element) {
-        if node.has_tag_name("g") {
-            collect_shapes(node, document, layer);
-        } else {
-            append_shape(node, document, layer);
-        }
-    }
+/// 子の要素を読む。`bake` は親が自分の変換に持てなかった残りで、子の座標へ焼き込む。
+fn read_children(
+    parent: roxmltree::Node,
+    document: &mut Document,
+    inherited: &Style,
+    bake: Affine,
+) -> Vec<Node> {
+    parent
+        .children()
+        .filter(roxmltree::Node::is_element)
+        .filter_map(|node| read_node(node, document, inherited, bake))
+        .collect()
 }
 
-/// 図形1つを読み取ってレイヤーへ積む。扱えない要素は黙って飛ばす。
-fn append_shape(node: roxmltree::Node, document: &mut Document, layer: &mut Layer) {
-    let Some(shape) = parse_shape(node) else {
-        return;
-    };
-    let object = document.new_object(shape, parse_style(node));
-    layer.objects.push(object);
+/// 要素1つを読む。扱えない要素と、扱えるものを1つも含まないグループは黙って飛ばす。
+///
+/// 図形の `transform` は形へ焼き込む。拡大縮小が入っていれば線幅も同じ割合で太らせ、
+/// 他のツールでの見た目を保つ (vink のグループは拡大縮小を持てないので、焼き込むと
+/// 線幅だけが元のままになるため / §9)。
+fn read_node(
+    node: roxmltree::Node,
+    document: &mut Document,
+    inherited: &Style,
+    bake: Affine,
+) -> Option<Node> {
+    let mut style = parse_style(node, inherited);
+    let affine = bake * parse_transform(node.attribute("transform"));
+    if node.has_tag_name("g") {
+        let (rigid, rest) = Rigid::split(affine);
+        let mut group = document.new_group(rigid);
+        group.name = node
+            .attribute("id")
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        group.children = read_children(node, document, &style, rest);
+        return (!group.children.is_empty()).then_some(Node::Group(group));
+    }
+    let mut shape = parse_shape(node)?;
+    if affine != Affine::IDENTITY {
+        shape = shape.transformed(affine);
+        let factor = affine.determinant().abs().sqrt();
+        if (factor - 1.0).abs() > 1e-9 {
+            style.stroke_width *= factor;
+        }
+    }
+    Some(Node::Object(document.new_object(shape, style)))
 }
 
 /// 要素から図形を読む。
@@ -163,19 +222,12 @@ fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
         "rect" => {
             let (width, height) = (attr("width")?, attr("height")?);
             let (x, y) = (attr("x").unwrap_or(0.0), attr("y").unwrap_or(0.0));
-            Some(Shape::Rect(RotatedRect::new(
-                Rect::new(x, y, x + width, y + height),
-                rotation_of(node),
-            )))
+            Some(Shape::rect(Rect::new(x, y, x + width, y + height)))
         }
         "ellipse" => {
             let center = Point::new(attr("cx").unwrap_or(0.0), attr("cy").unwrap_or(0.0));
             let radii = Vec2::new(attr("rx")?, attr("ry")?);
-            Some(Shape::Ellipse(Ellipse::new(
-                center,
-                radii,
-                rotation_of(node),
-            )))
+            Some(Shape::Ellipse(Ellipse::new(center, radii, 0.0)))
         }
         "circle" => {
             let center = Point::new(attr("cx").unwrap_or(0.0), attr("cy").unwrap_or(0.0));
@@ -206,23 +258,53 @@ fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
     }
 }
 
-/// `transform="rotate(deg cx cy)"` から回転角 (ラジアン) を読む。
+/// `transform` 属性を1つのアフィン変換に読む。
 ///
-/// 書き出した矩形と楕円を読み直すために要る。それ以外の変換には対応しない。
-fn rotation_of(node: roxmltree::Node) -> f64 {
-    let Some(transform) = node.attribute("transform") else {
-        return 0.0;
+/// `matrix` `translate` `scale` `rotate` `skewX` `skewY` の並びを左から掛ける (SVG と同じ)。
+/// 読めない関数や引数の数が合わないものが1つでもあれば、属性全体を無視する。半端に
+/// 当てると、元の図とも何もしない場合とも違う位置に落ちるため。
+fn parse_transform(text: Option<&str>) -> Affine {
+    let Some(mut rest) = text else {
+        return Affine::IDENTITY;
     };
-    let Some(rest) = transform.trim().strip_prefix("rotate(") else {
-        return 0.0;
-    };
-    let Some(args) = rest.strip_suffix(')') else {
-        return 0.0;
-    };
-    args.split([' ', ','])
-        .find(|part| !part.is_empty())
-        .and_then(|degrees| degrees.parse::<f64>().ok())
-        .map_or(0.0, f64::to_radians)
+    let mut result = Affine::IDENTITY;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            return result;
+        }
+        let (Some(open), Some(close)) = (rest.find('('), rest.find(')')) else {
+            return Affine::IDENTITY;
+        };
+        if close < open {
+            return Affine::IDENTITY;
+        }
+        let name = rest[..open].trim();
+        let args: Option<Vec<f64>> = rest[open + 1..close]
+            .split([' ', ',', '\n', '\t'])
+            .filter(|part| !part.is_empty())
+            .map(|part| part.parse().ok())
+            .collect();
+        rest = &rest[close + 1..];
+        let Some(args) = args else {
+            return Affine::IDENTITY;
+        };
+        let step = match (name, args.as_slice()) {
+            ("matrix", &[a, b, c, d, e, f]) => Affine::new([a, b, c, d, e, f]),
+            ("translate", &[x]) => Affine::translate((x, 0.0)),
+            ("translate", &[x, y]) => Affine::translate((x, y)),
+            ("scale", &[s]) => Affine::scale(s),
+            ("scale", &[x, y]) => Affine::scale_non_uniform(x, y),
+            ("rotate", &[degrees]) => Affine::rotate(degrees.to_radians()),
+            ("rotate", &[degrees, x, y]) => {
+                Affine::rotate_about(degrees.to_radians(), Point::new(x, y))
+            }
+            ("skewX", &[degrees]) => Affine::skew(degrees.to_radians().tan(), 0.0),
+            ("skewY", &[degrees]) => Affine::skew(0.0, degrees.to_radians().tan()),
+            _ => return Affine::IDENTITY,
+        };
+        result *= step;
+    }
 }
 
 /// `points="x,y x,y ..."` を読む。
@@ -237,19 +319,24 @@ fn parse_points(text: &str) -> Vec<Point> {
     pairs.iter().map(|&[x, y]| Point::new(x, y)).collect()
 }
 
-/// 線と塗りを読む。`none` は塗りなし、読めない指定は既定のままにする。
-fn parse_style(node: roxmltree::Node) -> Style {
-    let default = Style::default();
+/// 線と塗りを読む。書いていない属性は親 (`inherited`) から継承する (§9)。
+///
+/// 塗りの `none` は塗りなし。読めない線の指定は継承した値のまま、読めない塗りの指定は
+/// 塗りなしにする。
+fn parse_style(node: roxmltree::Node, inherited: &Style) -> Style {
     Style {
         stroke: node
             .attribute("stroke")
             .and_then(parse_hex)
-            .unwrap_or(default.stroke),
+            .unwrap_or(inherited.stroke),
         stroke_width: node
             .attribute("stroke-width")
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default.stroke_width),
-        fill: node.attribute("fill").and_then(parse_hex),
+            .unwrap_or(inherited.stroke_width),
+        fill: match node.attribute("fill") {
+            Some(value) => parse_hex(value),
+            None => inherited.fill,
+        },
     }
 }
 
@@ -341,6 +428,29 @@ fn rotate_attr(rotation: f64, center: Point) -> String {
     )
 }
 
+/// グループの変換を `transform="translate(x y) rotate(deg)"` として書く。恒等なら空文字列。
+///
+/// [`Rigid`] は「原点まわりに回してから平行移動」なので、SVG の変換の並び (左から掛ける)
+/// では `translate` が先になる。0 の部分は省く。
+fn group_transform_attr(transform: Rigid) -> String {
+    let mut parts = Vec::new();
+    if transform.offset != Vec2::ZERO {
+        parts.push(format!(
+            "translate({} {})",
+            number(transform.offset.x),
+            number(transform.offset.y)
+        ));
+    }
+    if transform.angle != 0.0 {
+        parts.push(format!("rotate({})", number(transform.angle.to_degrees())));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" transform=\"{}\"", parts.join(" "))
+    }
+}
+
 /// 属性に出す数値。
 ///
 /// 回転や拡大の結果をそのまま出すと `30.000000000000004` のような浮動小数の誤差が
@@ -376,6 +486,7 @@ fn escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::RotatedRect;
     use kurbo::{BezPath, Point};
 
     #[test]
@@ -394,8 +505,9 @@ mod tests {
         path.move_to(Point::new(8.0, 16.0));
         path.line_to(Point::new(24.0, 16.0));
         let object = document.new_object(Shape::Path(path), Style::default());
-        let placement = document.append_placement(object);
-        document.insert_placement(&placement);
+        for placement in document.append_placements(vec![object.into()]) {
+            document.insert_placement(&placement);
+        }
         document
     }
 
@@ -447,8 +559,8 @@ mod tests {
         let document = from_svg(&to_svg(&source)).expect("読み込めるはず");
 
         assert_eq!(document.canvas, source.canvas);
-        assert_eq!(document.object_count(), 1);
-        let shape = &document.object_at_z(0).unwrap().shape;
+        assert_eq!(document.leaf_count(), 1);
+        let shape = &document.nth_leaf(0).unwrap().shape;
         assert!(matches!(shape, Shape::Path(_)));
         assert_eq!(shape.to_path().to_svg(), "M8,16 L24,16");
     }
@@ -465,11 +577,12 @@ mod tests {
             fill: Some(Color::from_rgb8(0xab, 0xcd, 0xef)),
         };
         let object = source.new_object(Shape::Path(path), style);
-        let placement = source.append_placement(object);
-        source.insert_placement(&placement);
+        for placement in source.append_placements(vec![object.into()]) {
+            source.insert_placement(&placement);
+        }
 
         let document = from_svg(&to_svg(&source)).unwrap();
-        assert_eq!(document.object_at_z(0).unwrap().style, style);
+        assert_eq!(document.nth_leaf(0).unwrap().style, style);
     }
 
     #[test]
@@ -479,9 +592,9 @@ mod tests {
            </svg>"##;
         let document = from_svg(svg).unwrap();
         assert_eq!(document.canvas, Size::new(100.0, 80.0));
-        assert_eq!(document.object_count(), 1);
+        assert_eq!(document.leaf_count(), 1);
         assert_eq!(
-            document.object_at_z(0).unwrap().shape,
+            document.nth_leaf(0).unwrap().shape,
             Shape::rect(Rect::new(10.0, 20.0, 40.0, 60.0))
         );
     }
@@ -492,7 +605,7 @@ mod tests {
              <circle cx="50" cy="40" r="12" stroke="#000000"/>
            </svg>"##;
         let document = from_svg(svg).unwrap();
-        let bounds = document.object_at_z(0).unwrap().bounding_box();
+        let bounds = document.nth_leaf(0).unwrap().bounding_box();
         assert_eq!(bounds, Rect::new(38.0, 28.0, 62.0, 52.0));
     }
 
@@ -509,23 +622,23 @@ mod tests {
             )),
             style,
         );
-        let mut layer = Layer::new("layer0");
-        layer.objects.push(rect);
-        layer.objects.push(ellipse);
+        let mut layer = source.new_layer("layer0");
+        layer.push(rect);
+        layer.push(ellipse);
         source.replace_layers(vec![layer]);
 
         let document = from_svg(&to_svg(&source)).expect("読み込めるはず");
-        assert_eq!(document.object_count(), 2);
+        assert_eq!(document.leaf_count(), 2);
         assert_eq!(
-            document.object_at_z(0).unwrap().shape,
+            document.nth_leaf(0).unwrap().shape,
             Shape::rect(Rect::new(8.0, 16.0, 40.0, 32.0))
         );
         assert!(matches!(
-            document.object_at_z(1).unwrap().shape,
+            document.nth_leaf(1).unwrap().shape,
             Shape::Ellipse(_)
         ));
         assert_eq!(
-            document.object_at_z(1).unwrap().bounding_box(),
+            document.nth_leaf(1).unwrap().bounding_box(),
             Rect::new(40.0, 50.0, 80.0, 70.0)
         );
     }
@@ -540,8 +653,8 @@ mod tests {
             )),
             Style::default(),
         );
-        let mut layer = Layer::new("layer0");
-        layer.objects.push(object);
+        let mut layer = source.new_layer("layer0");
+        layer.push(object);
         source.replace_layers(vec![layer]);
 
         let text = to_svg(&source);
@@ -552,7 +665,7 @@ mod tests {
         );
 
         let document = from_svg(&text).expect("読み込めるはず");
-        let Shape::Rect(rect) = document.object_at_z(0).unwrap().shape else {
+        let Shape::Rect(rect) = document.nth_leaf(0).unwrap().shape else {
             panic!("矩形のまま戻るはず");
         };
         assert!((rect.rotation - std::f64::consts::FRAC_PI_6).abs() < 1e-9);
@@ -571,12 +684,12 @@ mod tests {
             )),
             Style::default(),
         );
-        let mut layer = Layer::new("layer0");
-        layer.objects.push(object);
+        let mut layer = source.new_layer("layer0");
+        layer.push(object);
         source.replace_layers(vec![layer]);
 
         let document = from_svg(&to_svg(&source)).expect("読み込めるはず");
-        let Shape::Ellipse(ellipse) = document.object_at_z(0).unwrap().shape else {
+        let Shape::Ellipse(ellipse) = document.nth_leaf(0).unwrap().shape else {
             panic!("楕円のまま戻るはず");
         };
         let (radii, rotation) = ellipse.radii_and_rotation();
@@ -592,7 +705,7 @@ mod tests {
            </svg>"##;
         let document = from_svg(svg).unwrap();
         assert_eq!(
-            document.object_at_z(0).unwrap().shape.to_path().to_svg(),
+            document.nth_leaf(0).unwrap().shape.to_path().to_svg(),
             "M0,0 L10,0 L10,10 Z"
         );
     }
@@ -603,17 +716,231 @@ mod tests {
         assert_eq!(from_svg(svg).unwrap().canvas, Size::new(640.0, 480.0));
     }
 
+    /// 葉の代表点をキャンバス座標で z順に。
+    fn anchors(document: &Document) -> Vec<Point> {
+        document.leaves().map(|leaf| leaf.anchor()).collect()
+    }
+
+    fn close(a: Point, b: Point) -> bool {
+        (a - b).hypot() < 1e-6
+    }
+
     #[test]
-    fn 入れ子のグループは平らに畳まれる() {
+    fn 入れ子のグループは木として読まれる() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
              <g id="outer">
                <path d="M0,0 L10,10" stroke="#000000"/>
-               <g><path d="M20,20 L30,30" stroke="#000000"/></g>
+               <g id="inner"><path d="M20,20 L30,30" stroke="#000000"/></g>
              </g>
            </svg>"##;
         let document = from_svg(svg).unwrap();
-        assert_eq!(document.layers().len(), 1);
-        assert_eq!(document.object_count(), 2);
+        assert_eq!(document.layers().count(), 1);
+        assert_eq!(document.leaf_count(), 2);
+        let layer = document.layers().next().unwrap();
+        assert_eq!(layer.name.as_deref(), Some("outer"));
+        assert!(matches!(layer.children[0], Node::Object(_)));
+        let Node::Group(inner) = &layer.children[1] else {
+            panic!("2つめはグループ: {:?}", layer.children[1]);
+        };
+        assert_eq!(inner.name.as_deref(), Some("inner"));
+        assert_eq!(inner.children.len(), 1);
+    }
+
+    #[test]
+    fn グループの剛体変換はグループが持ち中の図形は図形のまま() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+             <g id="layer0">
+               <g transform="translate(100 50) rotate(90)">
+                 <rect x="0" y="0" width="20" height="10" stroke="#000000"/>
+               </g>
+             </g>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        let layer = document.layers().next().unwrap();
+        let Node::Group(group) = &layer.children[0] else {
+            panic!("グループのまま");
+        };
+        assert!((group.transform.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert_eq!(group.transform.offset, Vec2::new(100.0, 50.0));
+        let Node::Object(rect) = &group.children[0] else {
+            panic!("葉");
+        };
+        // 内側の座標は書いたまま。
+        assert_eq!(rect.shape, Shape::rect(Rect::new(0.0, 0.0, 20.0, 10.0)));
+        // キャンバスでは (0,0) が (100,50) に、横の辺が下向きになる。
+        let leaf = document.leaves().next().unwrap();
+        assert!(close(leaf.anchor(), Point::new(100.0, 50.0)));
+        let b = leaf.bounding_box();
+        assert!((b.width() - 10.0).abs() < 1e-9 && (b.height() - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 入れ子のグループと変換が往復する() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
+             <g id="base">
+               <path d="M8,8 L40,8" stroke="#112233"/>
+               <g transform="translate(200 100) rotate(30)">
+                 <rect x="-16" y="-8" width="32" height="16" stroke="#000000"/>
+                 <g transform="rotate(-45)">
+                   <ellipse cx="40" cy="0" rx="12" ry="6" stroke="#000000"/>
+                   <path d="M0,0 L0,24" stroke="#000000"/>
+                 </g>
+               </g>
+             </g>
+             <g id="top" transform="translate(5 0)"><path d="M0,0 L8,8" stroke="#000000"/></g>
+           </svg>"##;
+        let first = from_svg(svg).unwrap();
+        let written = to_svg(&first);
+        assert!(
+            written.contains("<g transform=\"translate(200 100) rotate(30)\">"),
+            "{written}"
+        );
+        assert!(
+            written.contains("<g transform=\"rotate(-45)\">"),
+            "{written}"
+        );
+        assert!(
+            written.contains("<g id=\"top\" transform=\"translate(5 0)\">"),
+            "{written}"
+        );
+        let second = from_svg(&written).unwrap();
+        // 書き直しても同じ文字列になる (木の形・変換・図形の種類がそのまま戻る)。
+        assert_eq!(to_svg(&second), written);
+        let (a, b) = (anchors(&first), anchors(&second));
+        assert_eq!(a.len(), 5);
+        for (p, q) in a.iter().zip(&b) {
+            assert!(close(*p, *q), "{p:?} / {q:?}");
+        }
+        assert!(matches!(second.nth_leaf(1).unwrap().shape, Shape::Rect(_)));
+        assert!(matches!(
+            second.nth_leaf(2).unwrap().shape,
+            Shape::Ellipse(_)
+        ));
+    }
+
+    #[test]
+    fn matrixは剛体の部分と残りに分けて残りを子へ焼き込む() {
+        // 2倍に拡大してから 90° 回して (50, 60) へ運ぶ行列。
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+             <g id="layer0">
+               <g transform="matrix(0 2 -2 0 50 60)">
+                 <path d="M0,0 L10,0" stroke="#000000" stroke-width="1"/>
+                 <rect x="10" y="10" width="10" height="5" stroke="#000000"/>
+               </g>
+             </g>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        let layer = document.layers().next().unwrap();
+        let Node::Group(group) = &layer.children[0] else {
+            panic!("グループのまま");
+        };
+        // 剛体の部分 (90° と平行移動) はグループが持つ。
+        assert!((group.transform.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert_eq!(group.transform.offset, Vec2::new(50.0, 60.0));
+        // 拡大は子の座標へ焼き込み、線幅も同じ割合で太らせる (見た目を保つ)。
+        let Node::Object(path) = &group.children[0] else {
+            panic!()
+        };
+        assert!((path.bounding_box().width() - 20.0).abs() < 1e-9);
+        assert!((path.style.stroke_width - 2.0).abs() < 1e-9);
+        let Node::Object(rect) = &group.children[1] else {
+            panic!()
+        };
+        assert!(
+            matches!(rect.shape, Shape::Rect(_)),
+            "均等な拡大では矩形のまま"
+        );
+        // キャンバスでの位置は SVG の意味どおり: (10, 0) → (50, 80)。
+        let leaf = document.leaves().next().unwrap();
+        assert!(close(leaf.object.anchor(), Point::ZERO));
+        assert!(close(
+            leaf.world() * Point::new(20.0, 0.0),
+            Point::new(50.0, 80.0)
+        ));
+    }
+
+    #[test]
+    fn せん断のある変換を受けた矩形はパスになる() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+             <g id="layer0"><g transform="skewX(30)">
+               <rect x="0" y="0" width="10" height="10" stroke="#000000"/>
+             </g></g>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        assert!(matches!(
+            document.nth_leaf(0).unwrap().shape,
+            Shape::Path(_)
+        ));
+    }
+
+    #[test]
+    fn 読めないtransformは属性ごと無視する() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+             <g id="layer0"><g transform="translate(10 10) wobble(3)">
+               <path d="M0,0 L10,0" stroke="#000000"/>
+             </g></g>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        assert!(close(anchors(&document)[0], Point::ZERO));
+    }
+
+    #[test]
+    fn 図形のtransformは形へ焼き込む() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+             <path d="M0,0 L10,0" transform="translate(20 30) scale(3)" stroke="#000000"/>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        let object = document.nth_leaf(0).unwrap();
+        assert_eq!(object.bounding_box(), Rect::new(20.0, 30.0, 50.0, 30.0));
+        assert!((object.style.stroke_width - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 線と塗りはグループから継承する() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" stroke-width="5">
+             <g id="layer0" stroke="#ff0000" fill="#00ff00">
+               <path d="M0,0 L10,0"/>
+               <g stroke="#0000ff">
+                 <path d="M0,10 L10,10"/>
+                 <path d="M0,20 L10,20" fill="none" stroke-width="1"/>
+               </g>
+             </g>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        let styles: Vec<Style> = document.objects().map(|o| o.style).collect();
+        let red = Color::from_rgb8(0xff, 0, 0);
+        let green = Color::from_rgb8(0, 0xff, 0);
+        let blue = Color::from_rgb8(0, 0, 0xff);
+        assert_eq!(
+            styles,
+            vec![
+                Style {
+                    stroke: red,
+                    stroke_width: 5.0,
+                    fill: Some(green)
+                },
+                Style {
+                    stroke: blue,
+                    stroke_width: 5.0,
+                    fill: Some(green)
+                },
+                Style {
+                    stroke: blue,
+                    stroke_width: 1.0,
+                    fill: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn 何も読めないグループは作らない() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+             <g id="layer0"><g><text>hi</text></g><path d="M0,0 L10,0"/></g>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        let layer = document.layers().next().unwrap();
+        assert_eq!(layer.children.len(), 1);
     }
 
     #[test]

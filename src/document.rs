@@ -1,23 +1,28 @@
 //! ドキュメントモデル (仕様書 §3.1)。
 //!
-//! ルート → レイヤー → オブジェクト の階層。SVG のシーングラフに対応させてあり、
-//! レイヤーは `<g>`、オブジェクトは `<path>` などに落ちる。
+//! ルート → レイヤー → (グループ →) オブジェクト の木。SVG のシーングラフに対応させてあり、
+//! レイヤーとグループは `<g>`、オブジェクトは `<path>` などに落ちる。レイヤーは最上位の
+//! グループで、型は同じ [`Group`] (§9)。
+//!
+//! グループは剛体変換 (平行移動と回転) だけを持つ ([`Rigid`])。オブジェクトの形は自分の
+//! 座標系 (親のグループの内側) で持ち、キャンバス座標へは祖先の変換を重ねて運ぶ。
+//! 外から木を読むときは [`Leaf`] を通す。`Leaf` の幾何はキャンバス座標で、`Object` の幾何は
+//! 自分の座標系。取り違えないよう、型で分けてある (§9 の性能)。
+//!
+//! z順 (深さ優先の前順で葉だけを数えた通し番号) はどこにも持たず、外へも出さない。
+//! エディタは [`ObjectId`] だけで扱い、順序が要るときは [`Document::leaves`] や
+//! [`Document::next_leaf`] で辿る。
 //!
 //! §3.1 が要求する「すべての編集を Command として表現し undoツリーに積む」層は
 //! [`crate::history`] にある。ここはドキュメントの形と当たり判定だけを持ち、
 //! 編集はコマンド経由で入ってくる。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Shape as _, Size, Vec2};
 use kurbo::{ParamCurve as _, ParamCurveNearest as _, PathEl, PathSeg};
 use peniko::Color;
-
-/// z順の位置。レイヤー順 → レイヤー内の並び順に通し番号を振ったもの。
-///
-/// §3.1 が「モーションのオブジェクト順序はレイヤー内のz順を正とする」と定めているので、
-/// `w` / `b` の移動もオペレータの対象もこの順で数える。
-pub type ZIndex = usize;
 
 /// キャンバスサイズの既定値。仕様に定めがないので暫定 (§9)。`:resize WxH` で変更する (M4)。
 pub const DEFAULT_CANVAS: Size = Size::new(800.0, 600.0);
@@ -171,7 +176,7 @@ fn normalize_half_turn(angle: f64) -> f64 {
     }
 }
 
-/// 描画されるもの (§3.1)。グループは §8 の課題として残っている。
+/// 描画される形 (§3.1)。木の葉 ([`Object`]) が持つ。
 ///
 /// 矩形と楕円をパスに畳まずに持つのは、SVG に `<rect>` `<ellipse>` として
 /// 書き出すため。他のツールで開いたときに図形として編集できる。
@@ -197,11 +202,19 @@ impl Shape {
         }
     }
 
+    pub fn bounding_box(&self) -> Rect {
+        match self {
+            Shape::Path(path) => path.bounding_box(),
+            Shape::Rect(rect) => rect.bounding_box(),
+            Shape::Ellipse(ellipse) => ellipse.bounding_box(),
+        }
+    }
+
     /// 変換を適用する。
     ///
     /// 楕円はどんなアフィン変換でも楕円のままだが、矩形はせん断が入ると
     /// 平行四辺形になる。そのときだけパスへ落とす。
-    fn transformed(&self, affine: Affine) -> Shape {
+    pub fn transformed(&self, affine: Affine) -> Shape {
         match self {
             Shape::Path(path) => {
                 let mut path = path.clone();
@@ -234,6 +247,10 @@ impl Shape {
 /// 曲線をパスへ近似するときの許容誤差。
 const PATH_TOLERANCE: f64 = 0.1;
 
+/// 木の葉。形は自分の座標系 (親のグループの内側) で持つ。
+///
+/// 幾何のメソッド (`anchor` `snap_points` `distance_to` など) も自分の座標系で受けて返す。
+/// キャンバス座標で読むときは [`Leaf`] を通す。
 #[derive(Debug, Clone)]
 pub struct Object {
     /// 生成順の識別子 (§3.1)。
@@ -244,11 +261,7 @@ pub struct Object {
 
 impl Object {
     pub fn bounding_box(&self) -> Rect {
-        match &self.shape {
-            Shape::Path(path) => path.bounding_box(),
-            Shape::Rect(rect) => rect.bounding_box(),
-            Shape::Ellipse(ellipse) => ellipse.bounding_box(),
-        }
+        self.shape.bounding_box()
     }
 
     /// モーションの飛び先であり、ペーストの持ち手にもなる代表点 (§4.1)。
@@ -278,7 +291,8 @@ impl Object {
         }
     }
 
-    /// 注目点 (§4.1 の `F`)。図形どうしを繋ぐときに狙う点で、キャンバス座標で返す。
+    /// 注目点 (§4.1 の `F`)。図形どうしを繋ぐときに狙う点で、自分の座標系で返す
+    /// (キャンバス座標は [`Leaf::snap_points`])。
     ///
     /// - パス: 各頂点と各線分の中点。頂点を先に並べる (ヒントのラベルは先頭ほど打ちやすい
     ///   文字になり、繋ぐ先は中点より端点のほうが多いため)。閉じたパスの閉じる辺も数える
@@ -332,7 +346,8 @@ impl Object {
         }
     }
 
-    /// 点から図形までの距離。カーソル直下の判定に使う (§3.2)。
+    /// 点から図形までの距離。カーソル直下の判定に使う (§3.2)。点は自分の座標系で渡す
+    /// ([`Leaf::to_local`])。
     ///
     /// 線の上に乗っているかを見たいので、塗りの内側かどうかではなく
     /// 輪郭までの距離を測る。
@@ -345,21 +360,13 @@ impl Object {
             .sqrt()
     }
 
-    /// 線分から図形までの距離。通過ルールの判定に使う (§4.1)。
+    /// 線分から図形までの距離。通過ルールの判定に使う (§4.1)。自分の座標系。
     pub fn distance_to_line(&self, line: Line) -> f64 {
         self.shape
             .to_path()
             .segments()
             .map(|segment| segment_to_line_distance(segment, line))
             .fold(f64::INFINITY, f64::min)
-    }
-
-    /// 図形が矩形の中に完全に収まっているか。`Ctrl-v` の判定に使う (§4.3)。
-    ///
-    /// 折れ線ではバウンディングボックスの包含が全頂点の包含と等しい。
-    pub fn is_within(&self, rect: Rect) -> bool {
-        let b = self.bounding_box();
-        rect.x0 <= b.x0 && rect.y0 <= b.y0 && b.x1 <= rect.x1 && b.y1 <= rect.y1
     }
 
     pub fn translate(&mut self, delta: Vec2) {
@@ -417,16 +424,448 @@ fn lines_cross(a: Line, b: Line) -> bool {
     (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0)
 }
 
-/// オブジェクトの居場所。undo で元の位置へ戻せるように、レイヤーと並び順を覚える。
-#[derive(Debug, Clone)]
-pub struct Placement {
-    pub layer: usize,
-    pub index: usize,
-    pub object: Object,
+/// グループの変換。原点まわりに `angle` ラジアン回してから `offset` だけ平行移動する (§9)。
+///
+/// 拡大縮小とせん断は持たない。持つと線の太さが記録した値と画面で食い違い、当たり判定で
+/// 距離が保たれなくなる。剛体変換どうしの合成と逆は剛体変換なので、木のどの深さでも
+/// キャンバス座標への変換は剛体のまま。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Rigid {
+    pub angle: f64,
+    pub offset: Vec2,
 }
 
-/// 同じ親の中での並び替えで、1つのオブジェクトがどこからどこへ移ったか
-/// (§4.1 の `>` `<`)。
+impl Rigid {
+    pub const IDENTITY: Self = Self {
+        angle: 0.0,
+        offset: Vec2::ZERO,
+    };
+
+    pub fn is_identity(self) -> bool {
+        self == Self::IDENTITY
+    }
+
+    /// 同じ変換をアフィン変換で。SVG の `translate(..) rotate(..)` と同じ順。
+    pub fn affine(self) -> Affine {
+        if self.angle == 0.0 {
+            Affine::translate(self.offset)
+        } else {
+            Affine::translate(self.offset) * Affine::rotate(self.angle)
+        }
+    }
+
+    /// 一般のアフィン変換を、剛体の部分と残りに分ける (`affine = rigid.affine() * rest`)。
+    ///
+    /// 回転は横軸の像の向きから決める。残りは平行移動を持たず、横軸を正の横軸へ送る
+    /// (拡大縮小・せん断・鏡映だけが残る)。剛体変換を渡せば残りは恒等変換になる。
+    /// 誤差で恒等変換からわずかにずれたものは恒等変換に揃える。子へ焼き込むかどうかを
+    /// 恒等変換との比較で決めるので、回すたびに子の座標が揺れないようにするため。
+    pub fn split(affine: Affine) -> (Self, Affine) {
+        let [a, b, _, _, e, f] = affine.as_coeffs();
+        let angle = if a == 0.0 && b == 0.0 {
+            0.0
+        } else {
+            b.atan2(a)
+        };
+        let rigid = Self {
+            angle,
+            offset: Vec2::new(e, f),
+        };
+        let rest = rigid.affine().inverse() * affine;
+        let near_identity = rest
+            .as_coeffs()
+            .iter()
+            .zip(Affine::IDENTITY.as_coeffs())
+            .all(|(x, y)| (x - y).abs() < 1e-12);
+        (
+            rigid,
+            if near_identity {
+                Affine::IDENTITY
+            } else {
+                rest
+            },
+        )
+    }
+}
+
+/// 親の座標系の変換 `world` に、グループの変換を重ねる。恒等なら掛けない。
+fn compose(world: Affine, rigid: Rigid) -> Affine {
+    if rigid.is_identity() {
+        world
+    } else {
+        world * rigid.affine()
+    }
+}
+
+/// グループ (§3.1)。レイヤーもこの型で、ルートの直下にあるものがレイヤーになる。
+#[derive(Debug, Clone)]
+pub struct Group {
+    /// オブジェクトと同じ通し番号から振る。居場所 ([`Placement`]) の親を指すのに使う。
+    pub id: ObjectId,
+    /// レイヤーの名前。SVG の `<g id=...>` になる。名前の無いグループもある。
+    pub name: Option<String>,
+    /// 子の座標系から親の座標系への変換。
+    pub transform: Rigid,
+    /// 子。並び順が z順 (後ろほど上)。
+    pub children: Vec<Node>,
+}
+
+impl Group {
+    /// 末尾に子を足す。読み込みとテストで木を組み立てるのに使う。
+    pub fn push(&mut self, node: impl Into<Node>) {
+        self.children.push(node.into());
+    }
+
+    /// `id` の居場所 (親、親の中の位置、親の座標系の変換)。`world` はこのグループの
+    /// 子の座標系からキャンバス座標への変換。
+    fn locate(&self, id: ObjectId, world: Affine) -> Option<(&Group, usize, Affine)> {
+        if let Some(index) = self.children.iter().position(|c| c.id() == id) {
+            return Some((self, index, world));
+        }
+        self.children.iter().find_map(|child| match child {
+            Node::Group(group) => group.locate(id, compose(world, group.transform)),
+            Node::Object(_) => None,
+        })
+    }
+
+    fn locate_mut(&mut self, id: ObjectId) -> Option<(&mut Group, usize)> {
+        if let Some(index) = self.children.iter().position(|c| c.id() == id) {
+            return Some((self, index));
+        }
+        self.children.iter_mut().find_map(|child| match child {
+            Node::Group(group) => group.locate_mut(id),
+            Node::Object(_) => None,
+        })
+    }
+
+    /// 子をすべて消すと空になるか。空になるグループは自分ごと消す ([`Document::placements_for_delete`])。
+    fn emptied_by(&self, ids: &HashSet<ObjectId>) -> bool {
+        !self.children.is_empty()
+            && self.children.iter().all(|child| {
+                ids.contains(&child.id())
+                    || matches!(child, Node::Group(group) if group.emptied_by(ids))
+            })
+    }
+
+    /// 消すものの居場所を前順で集める。丸ごと消えるものはその子へ降りない。
+    fn collect_deletions(&self, ids: &HashSet<ObjectId>, out: &mut Vec<Placement>) {
+        for (index, child) in self.children.iter().enumerate() {
+            let whole = ids.contains(&child.id())
+                || matches!(child, Node::Group(group) if group.emptied_by(ids));
+            if whole {
+                out.push(Placement {
+                    parent: self.id,
+                    index,
+                    node: child.clone(),
+                });
+            } else if let Node::Group(group) = child {
+                group.collect_deletions(ids, out);
+            }
+        }
+    }
+}
+
+/// 木の節。葉がオブジェクト、枝がグループ。
+#[derive(Debug, Clone)]
+pub enum Node {
+    Object(Object),
+    Group(Group),
+}
+
+impl From<Object> for Node {
+    fn from(object: Object) -> Self {
+        Node::Object(object)
+    }
+}
+
+impl From<Group> for Node {
+    fn from(group: Group) -> Self {
+        Node::Group(group)
+    }
+}
+
+impl Node {
+    pub fn id(&self) -> ObjectId {
+        match self {
+            Node::Object(object) => object.id,
+            Node::Group(group) => group.id,
+        }
+    }
+
+    /// 親の座標系で変換する。
+    ///
+    /// グループは剛体の部分を自分の変換に取り込み、残り (拡大縮小・せん断・鏡映) は
+    /// 子の座標へ焼き込む (§9)。剛体変換なら中の矩形や楕円は図形のまま残る。
+    pub fn transform_by(&mut self, affine: Affine) {
+        match self {
+            Node::Object(object) => object.apply_affine(affine),
+            Node::Group(group) => {
+                let (rigid, rest) = Rigid::split(affine * group.transform.affine());
+                group.transform = rigid;
+                if rest != Affine::IDENTITY {
+                    for child in &mut group.children {
+                        child.transform_by(rest);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 平行移動する。グループは自分の変換だけを動かし、子には触れない。
+    pub fn translate(&mut self, delta: Vec2) {
+        match self {
+            Node::Object(object) => object.translate(delta),
+            Node::Group(group) => group.transform.offset += delta,
+        }
+    }
+
+    /// 代表点 (§4.1)。`world` はこの節の親の座標系からキャンバス座標への変換で、
+    /// 返すのはキャンバス座標。グループは前順で最初の葉の代表点。葉が無ければ `None`。
+    pub fn anchor(&self, world: Affine) -> Option<Point> {
+        match self {
+            Node::Object(object) => Some(world * object.anchor()),
+            Node::Group(group) => {
+                let world = compose(world, group.transform);
+                group.children.iter().find_map(|child| child.anchor(world))
+            }
+        }
+    }
+}
+
+/// 葉の座標系からキャンバス座標への剛体変換。`canvas = R(θ)·local + offset`。
+///
+/// 葉を辿るたびに持ち回るので、アフィン変換 (6値) と逆変換を2つ抱えるより小さく、
+/// 三角関数を引き直さずに済む形 (cos, sin, 平行移動) で持つ。逆変換は回転の転置なので
+/// 別に持たなくてよい。恒等変換では掛け算の結果がちょうど元の値になる。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct World {
+    cos: f64,
+    sin: f64,
+    offset: Vec2,
+    /// 恒等変換か。グループを使わない文書ではすべての葉がこれで、打鍵ごとに全部の葉を
+    /// 見る当たり判定から掛け算を省く。
+    identity: bool,
+}
+
+impl World {
+    const IDENTITY: Self = Self {
+        cos: 1.0,
+        sin: 0.0,
+        offset: Vec2::ZERO,
+        identity: true,
+    };
+
+    /// 剛体のアフィン変換から。木の中の変換はどこでも剛体なので、係数をそのまま読める。
+    fn from_affine(affine: Affine) -> Self {
+        if affine == Affine::IDENTITY {
+            return Self::IDENTITY;
+        }
+        let [cos, sin, _, _, x, y] = affine.as_coeffs();
+        Self {
+            cos,
+            sin,
+            offset: Vec2::new(x, y),
+            identity: false,
+        }
+    }
+
+    fn affine(self) -> Affine {
+        Affine::new([
+            self.cos,
+            self.sin,
+            -self.sin,
+            self.cos,
+            self.offset.x,
+            self.offset.y,
+        ])
+    }
+
+    /// 内側にグループの変換を重ねる。
+    fn then(self, rigid: Rigid) -> Self {
+        if rigid.is_identity() {
+            return self;
+        }
+        let (sin, cos) = rigid.angle.sin_cos();
+        Self {
+            cos: self.cos * cos - self.sin * sin,
+            sin: self.sin * cos + self.cos * sin,
+            offset: self.offset + self.rotate(rigid.offset),
+            identity: false,
+        }
+    }
+
+    fn rotate(self, v: Vec2) -> Vec2 {
+        Vec2::new(
+            self.cos * v.x - self.sin * v.y,
+            self.sin * v.x + self.cos * v.y,
+        )
+    }
+
+    fn apply(self, local: Point) -> Point {
+        if self.identity {
+            return local;
+        }
+        (self.rotate(local.to_vec2()) + self.offset).to_point()
+    }
+
+    fn apply_inverse(self, canvas: Point) -> Point {
+        if self.identity {
+            return canvas;
+        }
+        let d = canvas.to_vec2() - self.offset;
+        Point::new(
+            self.cos * d.x + self.sin * d.y,
+            -self.sin * d.x + self.cos * d.y,
+        )
+    }
+}
+
+/// 木の中の葉を1つ、キャンバス座標への変換と一緒に読んだもの。
+///
+/// 幾何を返すメソッドはすべてキャンバス座標で受けて返す。`object` の幾何は自分の座標系
+/// (親のグループの内側) なので、直接読むときは [`Leaf::to_local`] で揃えてから使う。
+#[derive(Debug, Clone, Copy)]
+pub struct Leaf<'a> {
+    pub object: &'a Object,
+    /// 自分の座標系からキャンバス座標への変換。祖先のグループの変換を重ねたもの。
+    /// 同じグループの子は同じ値を共有し、グループに入るときに1回だけ求める (§9)。
+    world: World,
+}
+
+impl<'a> Leaf<'a> {
+    pub fn id(&self) -> ObjectId {
+        self.object.id
+    }
+
+    /// 自分の座標系からキャンバス座標への変換。
+    pub fn world(&self) -> Affine {
+        self.world.affine()
+    }
+
+    /// 祖先のグループがどれも変換を持たない (自分の座標系がキャンバス座標と同じ)。
+    pub fn is_untransformed(&self) -> bool {
+        self.world.identity
+    }
+
+    /// 同じ居場所のまま、中身だけ差し替えたもの。変形のプレビューを重ねるのに使う。
+    pub fn with_object<'b>(&self, object: &'b Object) -> Leaf<'b> {
+        Leaf {
+            object,
+            world: self.world,
+        }
+    }
+
+    /// キャンバス座標の点を、このオブジェクトの座標系へ移す。
+    ///
+    /// 変換は剛体なので距離を変えない。当たり判定の許容半径も外接矩形による粗い判定も、
+    /// 移した先でそのまま使える (§9)。
+    pub fn to_local(self, canvas: Point) -> Point {
+        self.world.apply_inverse(canvas)
+    }
+
+    /// 代表点 (§4.1)。キャンバス座標。
+    pub fn anchor(&self) -> Point {
+        self.world.apply(self.object.anchor())
+    }
+
+    /// 注目点 (§4.1 の `F`)。キャンバス座標。
+    pub fn snap_points(&self) -> Vec<Point> {
+        let mut points = self.object.snap_points();
+        if !self.is_untransformed() {
+            for point in &mut points {
+                *point = self.world.apply(*point);
+            }
+        }
+        points
+    }
+
+    /// キャンバス座標の外接矩形。
+    pub fn bounding_box(&self) -> Rect {
+        if self.is_untransformed() {
+            self.object.bounding_box()
+        } else {
+            self.object.shape.transformed(self.world()).bounding_box()
+        }
+    }
+
+    /// キャンバス座標の矩形に完全に収まっているか (§4.3 の `<C-v>`)。
+    ///
+    /// 折れ線ではバウンディングボックスの包含が全頂点の包含と等しい。
+    pub fn is_within(&self, rect: Rect) -> bool {
+        let b = self.bounding_box();
+        rect.x0 <= b.x0 && rect.y0 <= b.y0 && b.x1 <= rect.x1 && b.y1 <= rect.y1
+    }
+}
+
+/// 葉を深さ優先の前順に辿る ([`Document::leaves`])。この順が z順 (§3.1)。
+///
+/// いま辿っている階層 (`nodes` と `world`) はスタックの外に置く。グループを使わない文書では
+/// スタックに一度も触れず、確保もしない。
+pub struct Leaves<'a> {
+    nodes: std::slice::Iter<'a, Node>,
+    world: World,
+    /// 入ったグループの外側の、続きと変換。
+    outer: Vec<(std::slice::Iter<'a, Node>, World)>,
+}
+
+impl<'a> Leaves<'a> {
+    /// グループに入る。まれな枝なので、葉を返す本筋から外に出しておく。
+    #[cold]
+    fn enter(&mut self, group: &'a Group) {
+        let inner = self.world.then(group.transform);
+        let rest = std::mem::replace(&mut self.nodes, group.children.iter());
+        self.outer.push((rest, self.world));
+        self.world = inner;
+    }
+
+    /// グループを出て外側の続きへ戻る。外側が無ければ (辿り終えたら) `false`。
+    #[cold]
+    fn leave(&mut self) -> bool {
+        match self.outer.pop() {
+            Some((nodes, world)) => {
+                self.nodes = nodes;
+                self.world = world;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl<'a> Iterator for Leaves<'a> {
+    type Item = Leaf<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Leaf<'a>> {
+        loop {
+            match self.nodes.next() {
+                Some(Node::Object(object)) => {
+                    return Some(Leaf {
+                        object,
+                        world: self.world,
+                    });
+                }
+                Some(Node::Group(group)) => self.enter(group),
+                None => {
+                    if !self.leave() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 節の居場所。undo で元の位置へ戻せるように、親と親の中の並び順を覚える (§9)。
+#[derive(Debug, Clone)]
+pub struct Placement {
+    /// 親のグループ。レイヤーなら [`ROOT`]。
+    pub parent: ObjectId,
+    pub index: usize,
+    pub node: Node,
+}
+
+/// 同じ親の中での並び替えで、1つの節がどこからどこへ移ったか (§4.1 の `>` `<`)。
 ///
 /// 動いたものそれぞれについて、移動前と移動後の位置を持つ。動かなかったものの相対順は
 /// 変わらないので、動いたものを抜いてから行き先の昇順に差し込めば移動後の並びに、
@@ -434,37 +873,25 @@ pub struct Placement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reposition {
     pub id: ObjectId,
-    /// 並び替えの起きた親。今はレイヤーの番号で、レイヤーをまたいでは動かさない。
-    /// M11 でドキュメントが木になったらグループを指す。
-    pub parent: usize,
+    /// 並び替えの起きた親 (グループかレイヤー)。親をまたいでは動かさない。
+    pub parent: ObjectId,
     pub from: usize,
     pub to: usize,
 }
 
-#[derive(Debug, Clone)]
-pub struct Layer {
-    pub name: String,
-    pub objects: Vec<Object>,
-}
-
-impl Layer {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            objects: Vec::new(),
-        }
-    }
-}
+/// 木の根の ID。根の子がレイヤー。根そのものはオブジェクトでもレイヤーでもない。
+pub const ROOT: ObjectId = ObjectId(u64::MAX);
 
 #[derive(Debug, Clone)]
 pub struct Document {
     /// キャンバスの論理サイズ。SVG の width/height と viewBox になる。
     /// 変更は `:resize` (履歴に積む) から行う。
     pub canvas: Size,
-    layers: Vec<Layer>,
-    /// 追記先のレイヤー。`o` で新レイヤーを作る (M3) までは常に0。
-    active_layer: usize,
-    /// 次に振る ID。
+    /// 木の根。子はすべてレイヤー (グループ) で、少なくとも1枚ある。
+    root: Group,
+    /// 追記先のレイヤー。`o` で新レイヤーを作る (M11) までは最初のレイヤー。
+    active_layer: ObjectId,
+    /// 次に振る ID。オブジェクトもグループも同じ通し番号から取る。
     next_id: u64,
     /// `:w` の保存先。一度も保存していなければ `None`。
     ///
@@ -475,148 +902,320 @@ pub struct Document {
 
 impl Default for Document {
     fn default() -> Self {
-        Self {
+        let mut document = Self {
             canvas: DEFAULT_CANVAS,
-            layers: vec![Layer::new("layer0")],
-            active_layer: 0,
+            root: Group {
+                id: ROOT,
+                name: None,
+                transform: Rigid::IDENTITY,
+                children: Vec::new(),
+            },
+            active_layer: ROOT,
             next_id: 0,
             file: None,
-        }
+        };
+        let layer = document.new_layer("layer0");
+        document.replace_layers(vec![layer]);
+        document
     }
 }
 
 impl Document {
-    pub fn layers(&self) -> &[Layer] {
-        &self.layers
+    /// レイヤーを下から順に。
+    pub fn layers(&self) -> impl Iterator<Item = &Group> {
+        self.root.children.iter().filter_map(|node| match node {
+            Node::Group(group) => Some(group),
+            Node::Object(_) => None,
+        })
     }
 
-    /// レイヤーをまるごと差し替える。SVG の読み込みで使う。
-    pub fn replace_layers(&mut self, layers: Vec<Layer>) {
-        self.layers = if layers.is_empty() {
-            vec![Layer::new("layer0")]
-        } else {
-            layers
-        };
-        self.active_layer = 0;
+    /// レイヤーをまるごと差し替える。SVG の読み込みで使う。追記先は最初のレイヤーになる。
+    pub fn replace_layers(&mut self, layers: Vec<Group>) {
+        let mut layers = layers;
+        if layers.is_empty() {
+            layers.push(self.new_layer("layer0"));
+        }
+        self.active_layer = layers[0].id;
+        self.root.children = layers.into_iter().map(Node::Group).collect();
     }
 
     pub fn set_canvas(&mut self, size: Size) {
         self.canvas = size;
     }
 
-    /// レイヤーをまたいだオブジェクトの総数。z順の長さでもある。
-    pub fn object_count(&self) -> usize {
-        self.layers.iter().map(|l| l.objects.len()).sum()
+    fn fresh_id(&mut self) -> ObjectId {
+        let id = ObjectId(self.next_id);
+        self.next_id += 1;
+        id
     }
 
     /// 新しい ID を振ったオブジェクトを組み立てる。ドキュメントにはまだ入れない。
     ///
     /// 挿入は編集コマンド経由で行うので (§3.1)、ここでは ID の発行だけを引き受ける。
     pub fn new_object(&mut self, shape: Shape, style: Style) -> Object {
-        let id = ObjectId(self.next_id);
-        self.next_id += 1;
-        Object { id, shape, style }
-    }
-
-    /// 追記先のレイヤーの末尾に置くときの居場所。
-    pub fn append_placement(&self, object: Object) -> Placement {
-        Placement {
-            layer: self.active_layer,
-            index: self.layers[self.active_layer].objects.len(),
-            object,
+        Object {
+            id: self.fresh_id(),
+            shape,
+            style,
         }
     }
 
-    /// z順の位置を (レイヤー, レイヤー内の並び順) に直す。
-    fn locate(&self, z: ZIndex) -> Option<(usize, usize)> {
-        let mut remaining = z;
-        for (layer, objects) in self.layers.iter().enumerate() {
-            if remaining < objects.objects.len() {
-                return Some((layer, remaining));
-            }
-            remaining -= objects.objects.len();
+    /// 新しい ID を振った空のグループ。ドキュメントにはまだ入れない。
+    pub fn new_group(&mut self, transform: Rigid) -> Group {
+        Group {
+            id: self.fresh_id(),
+            name: None,
+            transform,
+            children: Vec::new(),
         }
-        None
     }
 
-    /// (レイヤー, レイヤー内の並び順) を z順の位置に直す。
-    fn z_index(&self, layer: usize, index: usize) -> ZIndex {
-        self.layers[..layer]
-            .iter()
-            .map(|l| l.objects.len())
-            .sum::<usize>()
-            + index
+    /// 新しい ID を振った空のレイヤー。ドキュメントにはまだ入れない。
+    pub fn new_layer(&mut self, name: impl Into<String>) -> Group {
+        Group {
+            name: Some(name.into()),
+            ..self.new_group(Rigid::IDENTITY)
+        }
     }
 
-    pub fn object_at_z(&self, z: ZIndex) -> Option<&Object> {
-        let (layer, index) = self.locate(z)?;
-        Some(&self.layers[layer].objects[index])
-    }
-
-    /// z順に並べたオブジェクト。
-    pub fn objects_in_z_order(&self) -> impl Iterator<Item = &Object> {
-        self.layers.iter().flat_map(|l| l.objects.iter())
-    }
-
-    /// ID の指す居場所を z順で返す。
-    pub fn z_of(&self, id: ObjectId) -> Option<ZIndex> {
-        for (layer, l) in self.layers.iter().enumerate() {
-            if let Some(index) = l.objects.iter().position(|o| o.id == id) {
-                return Some(self.z_index(layer, index));
+    /// 節とその子孫すべてに新しい ID を振り直す。貼り付けで複製を作るときに使う (§9)。
+    pub fn renumber(&mut self, node: &mut Node) {
+        match node {
+            Node::Object(object) => object.id = self.fresh_id(),
+            Node::Group(group) => {
+                group.id = self.fresh_id();
+                for child in &mut group.children {
+                    self.renumber(child);
+                }
             }
         }
-        None
+    }
+
+    /// 葉 (オブジェクト) の数。モーションが数える数でもある。
+    pub fn leaf_count(&self) -> usize {
+        self.leaves().count()
+    }
+
+    /// 葉を z順 (深さ優先の前順) に。キャンバス座標への変換が付いてくる。
+    pub fn leaves(&self) -> Leaves<'_> {
+        Leaves {
+            nodes: self.root.children.iter(),
+            world: World::IDENTITY,
+            outer: Vec::new(),
+        }
+    }
+
+    /// ID の指す葉。グループや、無い ID なら `None`。
+    pub fn leaf(&self, id: ObjectId) -> Option<Leaf<'_>> {
+        let (parent, index, world) = self.root.locate(id, Affine::IDENTITY)?;
+        match &parent.children[index] {
+            Node::Object(object) => Some(Leaf {
+                object,
+                world: World::from_affine(world),
+            }),
+            Node::Group(_) => None,
+        }
+    }
+
+    /// `after` の次の葉 (§4.1 の `w`)。`None` なら最初の葉。`after` が最後なら `None`。
+    pub fn next_leaf(&self, after: Option<ObjectId>) -> Option<Leaf<'_>> {
+        let mut leaves = self.leaves();
+        if let Some(id) = after {
+            leaves.find(|leaf| leaf.id() == id)?;
+        }
+        leaves.next()
+    }
+
+    /// `before` の前の葉 (§4.1 の `b`)。`None` なら最後の葉。`before` が最初なら `None`。
+    pub fn prev_leaf(&self, before: Option<ObjectId>) -> Option<Leaf<'_>> {
+        let mut previous = None;
+        for leaf in self.leaves() {
+            if Some(leaf.id()) == before {
+                return previous;
+            }
+            previous = Some(leaf);
+        }
+        match before {
+            None => previous,
+            Some(_) => None,
+        }
+    }
+
+    /// ID の指すオブジェクト。形は自分の座標系のまま。
+    pub fn object_by_id(&self, id: ObjectId) -> Option<&Object> {
+        let (parent, index, _) = self.root.locate(id, Affine::IDENTITY)?;
+        match &parent.children[index] {
+            Node::Object(object) => Some(object),
+            Node::Group(_) => None,
+        }
+    }
+
+    /// ID の指す節がドキュメントにあるか。
+    pub fn contains(&self, id: ObjectId) -> bool {
+        self.root.locate(id, Affine::IDENTITY).is_some()
+    }
+
+    /// ID を z順 (深さ優先の前順) に並べ直す。重複とドキュメントに無いものは落とす。
+    pub fn in_z_order(&self, ids: &[ObjectId]) -> Vec<ObjectId> {
+        fn walk(group: &Group, wanted: &HashSet<ObjectId>, out: &mut Vec<ObjectId>) {
+            for child in &group.children {
+                if wanted.contains(&child.id()) {
+                    out.push(child.id());
+                }
+                if let Node::Group(group) = child {
+                    walk(group, wanted, out);
+                }
+            }
+        }
+        let wanted: HashSet<ObjectId> = ids.iter().copied().collect();
+        let mut out = Vec::with_capacity(wanted.len());
+        walk(&self.root, &wanted, &mut out);
+        out
+    }
+
+    /// 節の居場所 (親の ID と親の中の並び順)。
+    pub fn location(&self, id: ObjectId) -> Option<(ObjectId, usize)> {
+        let (parent, index, _) = self.root.locate(id, Affine::IDENTITY)?;
+        Some((parent.id, index))
+    }
+
+    /// 親の子の数。並び替えの端を決めるのに使う。
+    pub fn child_count(&self, parent: ObjectId) -> usize {
+        self.group(parent).map_or(0, |group| group.children.len())
+    }
+
+    fn group(&self, id: ObjectId) -> Option<&Group> {
+        if id == ROOT {
+            return Some(&self.root);
+        }
+        let (parent, index, _) = self.root.locate(id, Affine::IDENTITY)?;
+        match &parent.children[index] {
+            Node::Group(group) => Some(group),
+            Node::Object(_) => None,
+        }
+    }
+
+    fn group_mut(&mut self, id: ObjectId) -> Option<&mut Group> {
+        if id == ROOT {
+            return Some(&mut self.root);
+        }
+        let (parent, index) = self.root.locate_mut(id)?;
+        match &mut parent.children[index] {
+            Node::Group(group) => Some(group),
+            Node::Object(_) => None,
+        }
+    }
+
+    /// 節を、祖先の変換を焼き込んでキャンバス座標で持ち直したもの。ヤンクに使う。
+    ///
+    /// 祖先の変換は剛体なので、矩形や楕円は図形のまま、グループは変換を持ち替えるだけで済む。
+    pub fn canvas_node(&self, id: ObjectId) -> Option<Node> {
+        let (parent, index, world) = self.root.locate(id, Affine::IDENTITY)?;
+        let mut node = parent.children[index].clone();
+        if world != Affine::IDENTITY {
+            node.transform_by(world);
+        }
+        Some(node)
+    }
+
+    /// `ids` を消すときの居場所。削除コマンドを組み立てるのに使う。
+    ///
+    /// 子がすべて消えるグループは、子の代わりにグループごと消す。空の `<g>` を残すと、
+    /// 葉を辿るモーションでは指せないまま SVG にだけ溜まっていくため (§9)。レイヤーは
+    /// 空になっても残す。前順に並べて返す。
+    pub fn placements_for_delete(&self, ids: &[ObjectId]) -> Vec<Placement> {
+        let ids: HashSet<ObjectId> = ids.iter().copied().collect();
+        let mut out = Vec::new();
+        for (index, child) in self.root.children.iter().enumerate() {
+            if ids.contains(&child.id()) {
+                out.push(Placement {
+                    parent: ROOT,
+                    index,
+                    node: child.clone(),
+                });
+            } else if let Node::Group(layer) = child {
+                layer.collect_deletions(&ids, &mut out);
+            }
+        }
+        out
+    }
+
+    /// 追記先のレイヤー。
+    pub fn active_layer(&self) -> ObjectId {
+        match self.group(self.active_layer) {
+            Some(_) => self.active_layer,
+            None => self.layers().next().map_or(ROOT, |layer| layer.id),
+        }
+    }
+
+    /// キャンバス座標の節を、追記先のレイヤーの末尾へ並べて置くときの居場所。
+    ///
+    /// 作図の確定やペーストのように、一度にいくつも足すときに使う。並べた順に添字を振り、
+    /// レイヤーが変換を持っていればその内側の座標へ移す。ドキュメントは変えない。
+    pub fn append_placements(&self, nodes: Vec<Node>) -> Vec<Placement> {
+        let parent = self.active_layer();
+        let Some(layer) = self.group(parent) else {
+            return Vec::new();
+        };
+        let start = layer.children.len();
+        let inverse = (!layer.transform.is_identity()).then(|| layer.transform.affine().inverse());
+        nodes
+            .into_iter()
+            .enumerate()
+            .map(|(offset, mut node)| {
+                if let Some(inverse) = inverse {
+                    node.transform_by(inverse);
+                }
+                Placement {
+                    parent,
+                    index: start + offset,
+                    node,
+                }
+            })
+            .collect()
     }
 
     /// 指定した居場所に差し込む。undo による復元で使う。
     pub fn insert_placement(&mut self, placement: &Placement) {
-        let objects = &mut self.layers[placement.layer].objects;
-        let index = placement.index.min(objects.len());
-        objects.insert(index, placement.object.clone());
+        let Some(parent) = self.group_mut(placement.parent) else {
+            return;
+        };
+        let index = placement.index.min(parent.children.len());
+        parent.children.insert(index, placement.node.clone());
     }
 
-    /// z順の位置にあるオブジェクトの居場所を、取り出さずに読む。
-    /// 削除コマンドを組み立てるときに使う。
-    pub fn placement_at_z(&self, z: ZIndex) -> Option<Placement> {
-        let (layer, index) = self.locate(z)?;
-        Some(Placement {
-            layer,
-            index,
-            object: self.layers[layer].objects[index].clone(),
-        })
-    }
-
-    /// z順の位置にあるオブジェクトを取り出す。
-    pub fn take_at_z(&mut self, z: ZIndex) -> Option<Placement> {
-        let (layer, index) = self.locate(z)?;
-        let object = self.layers[layer].objects.remove(index);
-        Some(Placement {
-            layer,
-            index,
-            object,
-        })
-    }
-
-    /// ID の指すオブジェクトを取り出す。
+    /// ID の指す節を取り出す。
     pub fn take_by_id(&mut self, id: ObjectId) -> Option<Placement> {
-        let z = self.z_of(id)?;
-        self.take_at_z(z)
-    }
-
-    pub fn object_by_id(&self, id: ObjectId) -> Option<&Object> {
-        self.objects_in_z_order().find(|object| object.id == id)
+        let (parent, index) = self.root.locate_mut(id)?;
+        let node = parent.children.remove(index);
+        Some(Placement {
+            parent: parent.id,
+            index,
+            node,
+        })
     }
 
     /// 同じ ID のオブジェクトを丸ごと差し替える。並び順は変えない。
     ///
-    /// 変形とスタイルの変更はこれで行う (履歴の `Replace`)。
+    /// 変形とスタイルの変更はこれで行う (履歴の `Replace`)。形は自分の座標系で渡す。
     pub fn replace_object(&mut self, source: &Object) {
-        for layer in &mut self.layers {
-            if let Some(object) = layer.objects.iter_mut().find(|o| o.id == source.id) {
-                *object = source.clone();
-                return;
-            }
+        if let Some((parent, index)) = self.root.locate_mut(source.id)
+            && let Node::Object(object) = &mut parent.children[index]
+        {
+            *object = source.clone();
         }
+    }
+
+    /// z順で n 番目の葉。テストで並びを読むのに使う。
+    #[cfg(test)]
+    pub fn nth_leaf(&self, n: usize) -> Option<&Object> {
+        self.leaves().nth(n).map(|leaf| leaf.object)
+    }
+
+    /// 葉を z順に。形は自分の座標系のまま。テストで並びを読むのに使う。
+    #[cfg(test)]
+    pub fn objects(&self) -> impl Iterator<Item = &Object> {
+        self.leaves().map(|leaf| leaf.object)
     }
 }
 
@@ -636,24 +1235,26 @@ mod tests {
     fn push(document: &mut Document, x: f64, y: f64) -> ObjectId {
         let object = document.new_object(line_from(x, y), Style::default());
         let id = object.id;
-        let placement = document.append_placement(object);
-        document.insert_placement(&placement);
+        for placement in document.append_placements(vec![object.into()]) {
+            document.insert_placement(&placement);
+        }
         id
     }
 
     #[test]
     fn 既定のドキュメントはレイヤーを1枚持つ() {
         let doc = Document::default();
-        assert_eq!(doc.layers().len(), 1);
-        assert_eq!(doc.object_count(), 0);
+        assert_eq!(doc.layers().count(), 1);
+        assert_eq!(doc.leaf_count(), 0);
     }
 
     #[test]
     fn idは生成順に振られる() {
         let mut doc = Document::default();
-        assert_eq!(push(&mut doc, 0.0, 0.0), ObjectId(0));
-        assert_eq!(push(&mut doc, 100.0, 0.0), ObjectId(1));
-        assert_eq!(doc.object_count(), 2);
+        let first = push(&mut doc, 0.0, 0.0);
+        let second = push(&mut doc, 100.0, 0.0);
+        assert!(first < second);
+        assert_eq!(doc.leaf_count(), 2);
     }
 
     #[test]
@@ -666,8 +1267,8 @@ mod tests {
         let mut changed = doc.object_by_id(ids[1]).unwrap().clone();
         changed.translate(Vec2::new(0.0, 50.0));
         doc.replace_object(&changed);
-        assert_eq!(doc.object_at_z(1).unwrap().id, ids[1]);
-        assert_eq!(doc.object_at_z(1).unwrap().bounding_box().y0, 50.0);
+        assert_eq!(doc.nth_leaf(1).unwrap().id, ids[1]);
+        assert_eq!(doc.nth_leaf(1).unwrap().bounding_box().y0, 50.0);
     }
 
     #[test]
@@ -675,17 +1276,22 @@ mod tests {
         let mut doc = Document::default();
         let first = push(&mut doc, 0.0, 0.0);
         let second = push(&mut doc, 100.0, 0.0);
-        assert_eq!(doc.object_at_z(0).unwrap().id, first);
-        assert_eq!(doc.object_at_z(1).unwrap().id, second);
-        assert!(doc.object_at_z(2).is_none());
-        assert_eq!(doc.z_of(second), Some(1));
+        assert_eq!(doc.nth_leaf(0).unwrap().id, first);
+        assert_eq!(doc.nth_leaf(1).unwrap().id, second);
+        assert!(doc.nth_leaf(2).is_none());
+        assert_eq!(doc.next_leaf(None).unwrap().id(), first);
+        assert_eq!(doc.next_leaf(Some(first)).unwrap().id(), second);
+        assert!(doc.next_leaf(Some(second)).is_none());
+        assert_eq!(doc.prev_leaf(None).unwrap().id(), second);
+        assert_eq!(doc.prev_leaf(Some(second)).unwrap().id(), first);
+        assert!(doc.prev_leaf(Some(first)).is_none());
     }
 
     #[test]
     fn 代表点はパスの始点() {
         let mut doc = Document::default();
         push(&mut doc, 100.0, 200.0); // (100,200)-(140,220)
-        let object = doc.object_at_z(0).unwrap();
+        let object = doc.nth_leaf(0).unwrap();
         assert_eq!(object.anchor(), Point::new(100.0, 200.0));
         // 代表点は必ず図形の上にある
         assert!(object.distance_to(object.anchor()) < 1e-6);
@@ -695,7 +1301,7 @@ mod tests {
     fn 線までの距離を測れる() {
         let mut doc = Document::default();
         push(&mut doc, 0.0, 0.0);
-        let object = doc.object_at_z(0).unwrap();
+        let object = doc.nth_leaf(0).unwrap();
         // 始点に重なっていれば 0
         assert!(object.distance_to(Point::ZERO) < 1e-6);
         // 線から離れた点
@@ -710,13 +1316,13 @@ mod tests {
             .map(|&x| push(&mut doc, x, 0.0))
             .collect();
 
-        let placement = doc.take_at_z(1).unwrap();
-        assert_eq!(doc.object_count(), 2);
-        assert_eq!(doc.object_at_z(1).unwrap().id, ids[2]);
+        let placement = doc.take_by_id(ids[1]).unwrap();
+        assert_eq!(doc.leaf_count(), 2);
+        assert_eq!(doc.nth_leaf(1).unwrap().id, ids[2]);
 
         doc.insert_placement(&placement);
-        assert_eq!(doc.object_at_z(1).unwrap().id, ids[1]);
-        assert_eq!(doc.object_at_z(2).unwrap().id, ids[2]);
+        assert_eq!(doc.nth_leaf(1).unwrap().id, ids[1]);
+        assert_eq!(doc.nth_leaf(2).unwrap().id, ids[2]);
     }
 
     #[test]
@@ -725,6 +1331,211 @@ mod tests {
         object.translate(Vec2::new(10.0, 20.0));
         assert_eq!(object.bounding_box().x0, 10.0);
         assert_eq!(object.bounding_box().y0, 20.0);
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    //! 木 (M11): グループの変換、前順の z順、居場所。
+    use super::*;
+    use std::f64::consts::FRAC_PI_2;
+
+    fn line(from: Point, to: Point) -> Shape {
+        let mut path = BezPath::new();
+        path.move_to(from);
+        path.line_to(to);
+        Shape::Path(path)
+    }
+
+    /// layer0 = [a, g1 = [b, g2 = [c]], d]。g1 は (100, 0) へ平行移動して 90° 回してある。
+    fn nested() -> (Document, [ObjectId; 6]) {
+        let mut doc = Document::default();
+        let mut layer = doc.new_layer("layer0");
+        let a = doc.new_object(line(Point::ZERO, Point::new(8.0, 0.0)), Style::default());
+        let b = doc.new_object(line(Point::ZERO, Point::new(16.0, 0.0)), Style::default());
+        let c = doc.new_object(
+            Shape::rect(Rect::new(8.0, 8.0, 24.0, 16.0)),
+            Style::default(),
+        );
+        let d = doc.new_object(line(Point::ZERO, Point::new(0.0, 8.0)), Style::default());
+        let mut g2 = doc.new_group(Rigid::IDENTITY);
+        let mut g1 = doc.new_group(Rigid {
+            angle: FRAC_PI_2,
+            offset: Vec2::new(100.0, 0.0),
+        });
+        let ids = [a.id, b.id, c.id, d.id, g1.id, g2.id];
+        g2.push(c);
+        g1.push(b);
+        g1.push(g2);
+        layer.push(a);
+        layer.push(g1);
+        layer.push(d);
+        doc.replace_layers(vec![layer]);
+        (doc, ids)
+    }
+
+    fn close(p: Point, q: Point) -> bool {
+        (p - q).hypot() < 1e-9
+    }
+
+    #[test]
+    fn 葉は前順に並びグループは数えない() {
+        let (doc, [a, b, c, d, ..]) = nested();
+        let order: Vec<ObjectId> = doc.leaves().map(|leaf| leaf.id()).collect();
+        assert_eq!(order, vec![a, b, c, d]);
+        assert_eq!(doc.leaf_count(), 4);
+    }
+
+    #[test]
+    fn 代表点と注目点はキャンバス座標で返る() {
+        let (doc, [_, b, c, ..]) = nested();
+        // b の始点 (0,0) は g1 の変換で (100, 0) へ、終点 (16, 0) は (100, 16) へ。
+        let leaf = doc.leaf(b).unwrap();
+        assert!(close(leaf.anchor(), Point::new(100.0, 0.0)));
+        assert!(close(leaf.snap_points()[1], Point::new(100.0, 16.0)));
+        // 矩形の左上 (8, 8) は (92, 8) へ。外接矩形もキャンバス座標。
+        let leaf = doc.leaf(c).unwrap();
+        assert!(close(leaf.anchor(), Point::new(92.0, 8.0)));
+        let b = leaf.bounding_box();
+        assert!(
+            (b.x0 - 84.0).abs() < 1e-9 && (b.y0 - 8.0).abs() < 1e-9,
+            "{b:?}"
+        );
+        assert!(
+            (b.x1 - 92.0).abs() < 1e-9 && (b.y1 - 24.0).abs() < 1e-9,
+            "{b:?}"
+        );
+    }
+
+    #[test]
+    fn 当たり判定はカーソルを内側の座標へ移して測る() {
+        let (doc, [_, b, ..]) = nested();
+        let leaf = doc.leaf(b).unwrap();
+        // キャンバスでは b は (100, 0)-(100, 16) の縦線。
+        assert!(
+            leaf.object
+                .distance_to(leaf.to_local(Point::new(100.0, 8.0)))
+                < 1e-6
+        );
+        assert!(
+            (leaf
+                .object
+                .distance_to(leaf.to_local(Point::new(108.0, 8.0)))
+                - 8.0)
+                .abs()
+                < 1e-6
+        );
+        let crossing = Line::new(
+            leaf.to_local(Point::new(90.0, 8.0)),
+            leaf.to_local(Point::new(110.0, 8.0)),
+        );
+        assert!(leaf.object.distance_to_line(crossing) < 1e-6);
+        // 回す前の位置 (横線) には当たらない。
+        assert!(leaf.object.distance_to(leaf.to_local(Point::new(8.0, 0.0))) > 50.0);
+    }
+
+    #[test]
+    fn 次と前の葉はグループをまたいで辿る() {
+        let (doc, [a, b, c, d, ..]) = nested();
+        assert_eq!(doc.next_leaf(Some(a)).unwrap().id(), b);
+        assert_eq!(doc.next_leaf(Some(c)).unwrap().id(), d);
+        assert_eq!(doc.prev_leaf(Some(d)).unwrap().id(), c);
+        assert_eq!(doc.prev_leaf(Some(b)).unwrap().id(), a);
+    }
+
+    #[test]
+    fn z順はグループも前順で並べる() {
+        let (doc, [a, b, c, d, g1, g2]) = nested();
+        assert_eq!(doc.in_z_order(&[d, g2, a, c, g1, d]), vec![a, g1, g2, c, d]);
+        assert_eq!(doc.in_z_order(&[b, ObjectId(9999)]), vec![b]);
+    }
+
+    #[test]
+    fn 居場所は親のidと親の中の位置() {
+        let (doc, [a, b, c, _, g1, g2]) = nested();
+        let layer = doc.layers().next().unwrap().id;
+        assert_eq!(doc.location(a), Some((layer, 0)));
+        assert_eq!(doc.location(g1), Some((layer, 1)));
+        assert_eq!(doc.location(b), Some((g1, 0)));
+        assert_eq!(doc.location(c), Some((g2, 0)));
+        assert_eq!(doc.location(layer), Some((ROOT, 0)));
+        assert_eq!(doc.child_count(g1), 2);
+    }
+
+    #[test]
+    fn 子がすべて消えるグループはグループごと消す() {
+        let (doc, [_, b, c, _, g1, g2]) = nested();
+        // c だけ消すと g2 が空になるので g2 ごと。
+        let ids: Vec<ObjectId> = doc
+            .placements_for_delete(&[c])
+            .iter()
+            .map(|p| p.node.id())
+            .collect();
+        assert_eq!(ids, vec![g2]);
+        // b と c を消すと g1 が空になる。
+        let placements = doc.placements_for_delete(&[b, c]);
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].node.id(), g1);
+        // レイヤーは空になっても残す。
+        let all: Vec<ObjectId> = doc.leaves().map(|leaf| leaf.id()).collect();
+        let placements = doc.placements_for_delete(&all);
+        assert!(placements.iter().all(|p| p.parent != ROOT));
+    }
+
+    #[test]
+    fn キャンバス座標で持ち直すと変換が焼き込まれる() {
+        let (doc, [_, _, c, _, _, g2]) = nested();
+        // 剛体変換なので矩形は矩形のまま。
+        let Some(Node::Object(object)) = doc.canvas_node(c) else {
+            panic!("葉のはず");
+        };
+        let Shape::Rect(rect) = object.shape else {
+            panic!("矩形のまま");
+        };
+        assert!(close(object.anchor(), Point::new(92.0, 8.0)), "{rect:?}");
+        // グループは変換を持ち替えるだけで、子は触らない。
+        let Some(Node::Group(group)) = doc.canvas_node(g2) else {
+            panic!("グループのはず");
+        };
+        assert!((group.transform.angle - FRAC_PI_2).abs() < 1e-12);
+        assert!(matches!(&group.children[0], Node::Object(o) if o.id == c));
+    }
+
+    #[test]
+    fn 剛体と残りに分ける() {
+        let affine = Affine::translate((10.0, 20.0)) * Affine::rotate(0.5) * Affine::scale(2.0);
+        let (rigid, rest) = Rigid::split(affine);
+        assert!((rigid.angle - 0.5).abs() < 1e-12);
+        assert!((rigid.offset - Vec2::new(10.0, 20.0)).hypot() < 1e-12);
+        let back = rigid.affine() * rest;
+        for (x, y) in back.as_coeffs().iter().zip(affine.as_coeffs()) {
+            assert!((x - y).abs() < 1e-9);
+        }
+        // 剛体変換なら残りはちょうど恒等変換。
+        let (_, rest) = Rigid::split(Affine::translate((3.0, 4.0)) * Affine::rotate(1.1));
+        assert_eq!(rest, Affine::IDENTITY);
+    }
+
+    #[test]
+    fn グループを拡大すると子へ焼き込み剛体の部分だけ持つ() {
+        let (doc, [.., g1, _]) = nested();
+        let mut node = doc.canvas_node(g1).unwrap();
+        node.transform_by(Affine::scale(2.0));
+        let Node::Group(group) = &node else {
+            panic!("グループのはず")
+        };
+        assert!((group.transform.angle - FRAC_PI_2).abs() < 1e-12);
+        assert!((group.transform.offset - Vec2::new(200.0, 0.0)).hypot() < 1e-9);
+        // b (長さ16) は長さ32になる。
+        let Node::Object(b) = &group.children[0] else {
+            panic!()
+        };
+        assert!((b.bounding_box().width() - 32.0).abs() < 1e-9);
+        // 代表点はキャンバスで (200, 0)。
+        assert!(close(
+            node.anchor(Affine::IDENTITY).unwrap(),
+            Point::new(200.0, 0.0)
+        ));
     }
 }
 

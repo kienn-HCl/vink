@@ -282,8 +282,16 @@ impl Painter {
     /// どこまでが確定したのか画面から読めない。
     fn draw_objects(&self, frame: &mut Frame, editor: &Editor, view: View) {
         let transform = view.affine();
-        // 変形中の対象はプレビューの姿で返ってくる。ドキュメントは確定まで変わらない。
-        for object in editor.visible_objects() {
+        // 木を辿り、祖先のグループの変換を重ねて描く。変形中の対象はプレビューの姿で
+        // 返ってくる。ドキュメントは確定まで変わらない。
+        for leaf in editor.visible_leaves() {
+            let object = leaf.object;
+            // グループの変換は剛体なので、線の太さは変わらない (§9)。
+            let transform = if leaf.is_untransformed() {
+                transform
+            } else {
+                transform * leaf.world()
+            };
             // 矩形と楕円はパスへ均さずそのまま渡す。均すのは描画先で、そのときの倍率に合わせる。
             match &object.shape {
                 Shape::Path(path) => self.stroke_shape(frame, transform, path, &object.style),
@@ -332,11 +340,12 @@ impl Painter {
             );
         }
         for id in editor.selection() {
-            let Some(object) = editor.document.object_by_id(*id) else {
+            let Some(leaf) = editor.document.leaf(*id) else {
                 continue;
             };
-            // 枠は図形に密着させず、線の太さぶん外へ広げて見分けやすくする。
-            let bounds = object.bounding_box().inflate(4.0, 4.0);
+            // 枠は図形に密着させず、線の太さぶん外へ広げて見分けやすくする。画面で見た
+            // 外接矩形 (キャンバス座標) に掛ける。
+            let bounds = leaf.bounding_box().inflate(4.0, 4.0);
             frame.stroke(&stroke, transform, self.theme.selection, &bounds);
         }
         if let Some(rect) = editor.visual_rect() {
@@ -712,15 +721,7 @@ mod bench {
         for key in Key::parse_seq(&keys).unwrap() {
             editor.feed_key(key);
         }
-        assert_eq!(
-            editor
-                .document
-                .layers()
-                .iter()
-                .map(|l| l.objects.len())
-                .sum::<usize>(),
-            1000
-        );
+        assert_eq!(editor.document.leaf_count(), 1000);
 
         let (width, height) = (window.width as u16, window.height as u16);
         let mut frame = Frame::new(width, height);

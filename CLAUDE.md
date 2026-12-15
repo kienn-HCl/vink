@@ -121,7 +121,11 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   関数)・`vink.command`・`vink.ex`・`print` (ステータスラインへ)。ユーザーコマンド1回は undo 1回・
   `.` 1回で、ビジュアルの選択はコマンドが終わってから消費する。`:source [file]`。設定例は `docs/init.lua`
   (テストが読み込むので、書き換えたらテストも通す)。
-- **次は M11 以降。** 仕様書 §7 の「MVP のあと」に M11〜M13 がある。順に、
+- **M11 (グループ) 進行中** — ドキュメントを木にした (ルート → レイヤー → グループ → オブジェクト、
+  レイヤーも `Group`)。グループは剛体変換 (`Rigid`) だけを持つ。SVG の `<g>` の入れ子と `transform`、
+  スタイルの継承を読み書きする。束ねる・ほどく操作 (`:group` `:ungroup`、作図のまとめ)、`ag`、レイヤー操作は
+  これから。
+- **次は M11 の残り、そのあと M12 以降。** 仕様書 §7 の「MVP のあと」に M11〜M13 がある。順に、
   グループ / 画像 / テキスト。
   まだ実装していないものは §1〜§6 の本文にマイルストーン番号を添えてある。
 
@@ -135,7 +139,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 | `src/input/keymap.rs` | モード別キーマップ表 (§5) |
 | `src/input/parser.rs` | `[count][operator][count][motion]` のステートマシン (§5) |
 | `src/input/from_winit.rs` | winit のキーイベントを内部表現に落とす境界 |
-| `src/document.rs` | ドキュメントモデル。レイヤーとオブジェクト、z順、当たり判定 (§3.1) |
+| `src/document.rs` | ドキュメントモデル。木 (`Group` と `Object`)、居場所、z順 (前順に辿って導く)、図形の幾何 (§3.1)。`Leaf` がキャンバス座標で読む窓口 |
 | `src/history.rs` | 編集コマンドと undoツリー (§3.1)。未保存の判定もここ (保存した時点のノードとの比較) |
 | `src/hint.rs` | ヒントジャンプのラベル生成と状態 (§4.1 の `f` / `F`) |
 | `src/svg.rs` | SVG の書き出しと読み込み (§4.4 の `:w` と `:e`)。どちらも自前 |
@@ -169,7 +173,11 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   旗を足して手で同期しない)。`Keymap::build_default` にそのモードの表を追加する。
   未登録のモードは空の表を返すので、実装前でも安全に遷移できる。コマンドラインモードだけは
   文字入力そのものを受けるため表を持たず、`Editor::feed_command_line` が直接処理する。
-- **オブジェクトを対象に取る操作を足す** → `self.resolve(TargetPolicy::…)?` で対象を求める。
+- **座標系に気をつける** → `Object` の幾何は自分の座標系 (親のグループの内側)、`Document::leaves` /
+  `Document::leaf` が返す `Leaf` の幾何はキャンバス座標。エディタは `Leaf` を通して読み、当たり判定では
+  `Leaf::to_local` でカーソルのほうを内側へ移す。z順の通し番号は外へ出さず、ID で指して `next_leaf` /
+  `prev_leaf` / `in_z_order` で順序を得る。
+- **オブジェクトを対象に取る操作を足す** → `self.resolve(TargetPolicy::…)?` で対象 (`Vec<ObjectId>`、z順) を求める。
   `Implicit` はビジュアルからなら選択集合、ノーマルからならカーソル直下、`UnderCursor` は
   カーソル直下だけ。対象が無ければ `Err` が返るので、`?` で何も変えずに戻る。
   成功したら `consume_selection` でビジュアルを終える。
@@ -197,10 +205,12 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   変える前と後のオブジェクトを `CommandKind::Replace { before, after }` に入れて
   `History::push` を呼ぶ。undo は前のスナップショットを書き戻すだけなので、逆操作は書かなくてよい。
   追加・削除・並び替え・キャンバスのように形の違う編集だけ `CommandKind` に variant を足して `apply` /
-  `revert` を書く。ドキュメントを直接書き換えると履歴に乗らず、未保存の判定 (履歴の保存した時点と
+  `revert` を書く。追加と削除の居場所は「親の ID + 親の中の位置」(`Placement`)。足すときは
+  `Document::append_placements` (今のレイヤーの末尾、キャンバス座標の節を内側へ移す)、消すときは
+  `Document::placements_for_delete` (空になるグループはグループごと) で作る。ドキュメントを直接書き換えると履歴に乗らず、未保存の判定 (履歴の保存した時点と
   現在位置の比較) にも乗らないので、必ずコマンド経由にする。
 - **確定前の見た目を出す** (変形のプレビューのような) → ドキュメントには書かず、エディタが
-  別に持って `Editor::visible_objects` で同じ ID のオブジェクトと差し替えて返す。
+  別に持って `Editor::visible_leaves` で同じ ID のオブジェクトと差し替えて返す。
 - **ヒントで指すものを増やす** → `hint.rs` の `HintTarget` に variant を足し、
   `Editor::take_hint` に着地の仕方を書く。ラベルの振り方と入力は `HintState::labeled` が共通で持つ。
   図形の注目点 (`F` の候補) を変えるなら `Object::snap_points`。

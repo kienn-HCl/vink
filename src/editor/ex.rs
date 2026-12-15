@@ -410,7 +410,7 @@ impl Editor {
         }
         let document =
             svg::read_file(&path).map_err(|error| Error::from(format!("read failed: {error}")))?;
-        let count = document.object_count();
+        let count = document.leaf_count();
         self.reset_document(document);
         let read = format!("read {}: {count} object(s)", path.display());
         self.document.file = Some(path);
@@ -484,7 +484,7 @@ impl Editor {
         let targets = self.resolve(TargetPolicy::Implicit)?;
         let before: Vec<Object> = targets
             .iter()
-            .filter_map(|&z| self.document.object_at_z(z).cloned())
+            .filter_map(|&id| self.document.object_by_id(id).cloned())
             .collect();
         let after: Vec<Object> = before
             .iter()

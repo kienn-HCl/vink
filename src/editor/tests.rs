@@ -65,13 +65,15 @@ mod basics {
         Point::new(x, y)
     }
 
+    /// カーソル直下のオブジェクトが z順で何番目か。
+    pub(super) fn z_under_cursor(editor: &Editor) -> Option<usize> {
+        let id = editor.object_under_cursor()?;
+        editor.document.leaves().position(|leaf| leaf.id() == id)
+    }
+
     /// ドキュメントにあるオブジェクトの代表点を z順に並べる。
     fn anchors(editor: &Editor) -> Vec<Point> {
-        editor
-            .document
-            .objects_in_z_order()
-            .map(|o| o.anchor())
-            .collect()
+        editor.document.objects().map(|o| o.anchor()).collect()
     }
 
     // --- M1 から引き継いだカーソル移動 ---
@@ -156,7 +158,10 @@ mod basics {
 
     /// 確定済みオブジェクトのパス要素を取り出す。
     fn object_path(editor: &Editor, index: usize) -> Vec<PathEl> {
-        editor.document.layers()[0].objects[index]
+        editor
+            .document
+            .nth_leaf(index)
+            .unwrap()
             .shape
             .to_path()
             .elements()
@@ -174,7 +179,7 @@ mod basics {
             feed(&mut editor, &format!(":set gridwidth={width}<CR>w"));
             feed(&mut editor, "x");
             assert_eq!(
-                editor.document.object_count(),
+                editor.document.leaf_count(),
                 0,
                 "grid={width} で w の着地点から x が効かない"
             );
@@ -186,10 +191,10 @@ mod basics {
     /// レイヤーを差し替えて図形を並べる。z順は引数の順。
     fn editor_with_shapes(shapes: Vec<Shape>) -> Editor {
         let mut editor = Editor::default();
-        let mut layer = crate::document::Layer::new("layer0");
+        let mut layer = editor.document.new_layer("layer0");
         for shape in shapes {
             let object = editor.document.new_object(shape, Style::default());
-            layer.objects.push(object);
+            layer.push(object);
         }
         editor.document.replace_layers(vec![layer]);
         editor
@@ -213,7 +218,7 @@ mod basics {
             feed(&mut editor, &"w".repeat(index + 1));
             feed(&mut editor, "x");
             assert_eq!(
-                editor.document.object_count(),
+                editor.document.leaf_count(),
                 shapes.len() - 1,
                 "{}番目の図形へ w で飛んだ先で x が効かない",
                 index
@@ -232,7 +237,7 @@ mod basics {
             )),
         ] {
             let editor = editor_with_shapes(vec![shape]);
-            let object = editor.document.object_at_z(0).unwrap();
+            let object = editor.document.nth_leaf(0).unwrap();
             assert!(
                 object.distance_to(object.anchor()) <= editor.hit_radius(),
                 "代表点 {:?} が輪郭から離れている",
@@ -246,7 +251,7 @@ mod basics {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "iR3l2j<Space><Esc>");
         assert_eq!(
-            editor.document.layers()[0].objects[0].shape,
+            editor.document.nth_leaf(0).unwrap().shape,
             Shape::rect(Rect::new(80.0, 80.0, 104.0, 96.0))
         );
     }
@@ -257,7 +262,7 @@ mod basics {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "iE2l1j<Space><Esc>");
         assert_eq!(
-            editor.document.layers()[0].objects[0].shape,
+            editor.document.nth_leaf(0).unwrap().shape,
             Shape::Ellipse(Ellipse::new(
                 Point::new(88.0, 84.0),
                 Vec2::new(8.0, 4.0),
@@ -271,7 +276,7 @@ mod basics {
         let mut editor = editor_at(80.0, 80.0);
         // 縦に動いていないので高さ 0。確定を受け付けない。
         feed(&mut editor, "iR3l<Space><Esc>");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
     }
 
     #[test]
@@ -279,7 +284,7 @@ mod basics {
         // ESC が捨てるのは未確定の候補だけ。確定には Space が要る (§4.2)。
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "iR3l2j<Esc>");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
         assert_eq!(editor.mode(), Mode::Normal);
     }
 
@@ -288,7 +293,7 @@ mod basics {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "iR3l2j<Space><Esc>");
         assert_eq!(
-            editor.document.layers()[0].objects[0].shape,
+            editor.document.nth_leaf(0).unwrap().shape,
             Shape::rect(Rect::new(80.0, 80.0, 104.0, 96.0))
         );
         assert_eq!(editor.mode(), Mode::Normal);
@@ -307,7 +312,7 @@ mod basics {
             "始点だけに戻る"
         );
         feed(&mut editor, "<Esc>");
-        assert_eq!(editor.document.object_count(), 0, "図形も消えている");
+        assert_eq!(editor.document.leaf_count(), 0, "図形も消えている");
     }
 
     #[test]
@@ -315,8 +320,8 @@ mod basics {
         // 矩形を続けて描くのに R を押し直さなくてよい (§4.2)。
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "iR2l2j<Space>2l2j<Space><Esc>");
-        assert_eq!(editor.document.object_count(), 2);
-        for object in &editor.document.layers()[0].objects {
+        assert_eq!(editor.document.leaf_count(), 2);
+        for object in editor.document.objects() {
             assert!(matches!(object.shape, Shape::Rect(_)), "2つとも矩形");
         }
     }
@@ -325,9 +330,9 @@ mod basics {
     fn pでパスへ戻せる() {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "iR2l2j<Space>P2l2j<Space><Esc>");
-        let kinds: Vec<&str> = editor.document.layers()[0]
-            .objects
-            .iter()
+        let kinds: Vec<&str> = editor
+            .document
+            .objects()
             .map(|o| match o.shape {
                 Shape::Path(_) => "path",
                 Shape::Rect(_) => "rect",
@@ -342,7 +347,7 @@ mod basics {
         // 図形の起点は「押した瞬間のカーソル」ではなく「直前に確定した点」(§4.2)。
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i3l<Space>R2l2j<Space><Esc>");
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
         assert_eq!(
             object_path(&editor, 0),
             vec![
@@ -351,7 +356,7 @@ mod basics {
             ]
         );
         assert_eq!(
-            editor.document.layers()[0].objects[1].shape,
+            editor.document.nth_leaf(1).unwrap().shape,
             Shape::rect(Rect::new(104.0, 80.0, 120.0, 96.0))
         );
     }
@@ -442,7 +447,7 @@ mod basics {
         feed(&mut editor, "i5l<Space><Esc>");
         assert_eq!(editor.mode(), Mode::Normal);
         assert!(editor.draw().is_none());
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
         assert!(editor.is_modified());
     }
 
@@ -463,12 +468,12 @@ mod basics {
     fn 頂点を打たずに抜けてもオブジェクトを作らない() {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i<Esc>");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
         assert!(!editor.is_modified());
 
         // 移動だけして頂点を打たなかった場合も同じ
         feed(&mut editor, "ill<Esc>");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
     }
 
     #[test]
@@ -476,7 +481,7 @@ mod basics {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i3l<Space><CR>3j<Space><Esc>");
         // 繋がったパスごとに別オブジェクトになる
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
         assert_eq!(
             object_path(&editor, 0),
             vec![
@@ -498,7 +503,7 @@ mod basics {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "i3l<CR>");
         assert_eq!(editor.mode(), Mode::Draw);
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
         assert_eq!(points_of(&editor), vec![Point::new(104.0, 80.0)]);
     }
 
@@ -507,7 +512,7 @@ mod basics {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "il<Space><Esc>gg");
         assert_eq!(editor.cursor(), Point::new(88.0, 0.0));
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
     }
 
     // --- オブジェクトを対象に取る操作 (§3.2, §4.1) ---
@@ -516,15 +521,15 @@ mod basics {
     fn カーソル直下のオブジェクトを判定する() {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0); // (96,96)-(112,96)
-        assert_eq!(editor.object_under_cursor(), Some(0));
+        assert_eq!(z_under_cursor(&editor), Some(0));
 
         // 線から許容半径を超えて離れると外れる
         let radius = editor.hit_radius();
         editor.cursor = Point::new(96.0, 96.0 + radius * 2.0);
-        assert_eq!(editor.object_under_cursor(), None);
+        assert_eq!(z_under_cursor(&editor), None);
         // 半径ぎりぎりなら拾う
         editor.cursor = Point::new(96.0, 96.0 + radius);
-        assert_eq!(editor.object_under_cursor(), Some(0));
+        assert_eq!(z_under_cursor(&editor), Some(0));
     }
 
     #[test]
@@ -533,7 +538,7 @@ mod basics {
         draw_line_at(&mut editor, 96.0, 96.0);
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(96.0, 96.0);
-        assert_eq!(editor.object_under_cursor(), Some(1));
+        assert_eq!(z_under_cursor(&editor), Some(1));
     }
 
     #[test]
@@ -606,7 +611,7 @@ mod basics {
         editor.cursor = Point::new(0.0, 400.0);
 
         feed(&mut editor, "dw");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
         assert_eq!(anchors(&editor), vec![anchor_of(296.0, 200.0)]);
     }
 
@@ -619,7 +624,7 @@ mod basics {
         editor.cursor = Point::new(0.0, 400.0);
 
         feed(&mut editor, "2dw");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
         assert_eq!(anchors(&editor), vec![anchor_of(496.0, 96.0)]);
     }
 
@@ -636,7 +641,7 @@ mod basics {
         // 何も無いところで押しても何も起きない
         editor.cursor = Point::new(0.0, 400.0);
         feed(&mut editor, "x");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
     }
 
     #[test]
@@ -664,11 +669,7 @@ mod basics {
         let radius = editor.hit_radius();
         editor.cursor = Point::new(96.0, 96.0 + radius * 4.0);
         feed(&mut editor, "d5l");
-        assert_eq!(
-            editor.document.object_count(),
-            1,
-            "掠めていないので消えない"
-        );
+        assert_eq!(editor.document.leaf_count(), 1, "掠めていないので消えない");
     }
 
     #[test]
@@ -682,7 +683,7 @@ mod basics {
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "2dw");
         assert_eq!(
-            editor.document.object_count(),
+            editor.document.leaf_count(),
             0,
             "出発点から2つ先まで、経路が通ったものすべて"
         );
@@ -710,12 +711,12 @@ mod basics {
         // 線の終点 (116,100) でヤンク
         editor.cursor = Point::new(112.0, 96.0);
         feed(&mut editor, "yy");
-        assert_eq!(editor.document.object_count(), 1, "ヤンクは複製しない");
+        assert_eq!(editor.document.leaf_count(), 1, "ヤンクは複製しない");
 
         // 別の場所へ移って貼ると、ヤンク時のカーソルからの相対位置が保たれる
         editor.cursor = Point::new(216.0, 296.0);
         feed(&mut editor, "p");
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
         assert_eq!(
             anchors(&editor),
             // 握った位置 (112,96) が (216,296) に来るので、始点は 16 手前
@@ -763,7 +764,7 @@ mod basics {
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(112.0, 96.0);
         feed(&mut editor, "yyp");
-        let ids: Vec<_> = editor.document.objects_in_z_order().map(|o| o.id).collect();
+        let ids: Vec<_> = editor.document.objects().map(|o| o.id).collect();
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1]);
     }
@@ -773,7 +774,7 @@ mod basics {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "p");
         assert!(editor.message().is_some_and(|m| m.is_error));
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
     }
 
     #[test]
@@ -783,7 +784,7 @@ mod basics {
         editor.cursor = Point::new(112.0, 96.0);
         // ヤンクしてから削除
         feed(&mut editor, "yyx");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
 
         editor.cursor = Point::new(200.0, 200.0);
         feed(&mut editor, "P");
@@ -800,14 +801,10 @@ mod basics {
         editor.cursor = Point::new(0.0, 400.0);
         feed(&mut editor, "w");
         assert_eq!(editor.cursor(), Point::new(200.0, 200.0));
-        assert_eq!(
-            editor.object_under_cursor(),
-            Some(0),
-            "飛び先が図形の上にある"
-        );
+        assert_eq!(z_under_cursor(&editor), Some(0), "飛び先が図形の上にある");
 
         feed(&mut editor, "dd");
-        assert_eq!(editor.document.object_count(), 0, "飛んだ先で削除できる");
+        assert_eq!(editor.document.leaf_count(), 0, "飛んだ先で削除できる");
     }
 
     // --- undo / redo (§3.1) ---
@@ -817,15 +814,15 @@ mod basics {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
         draw_line_at(&mut editor, 296.0, 200.0);
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
 
         feed(&mut editor, "u");
         assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)]);
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
 
         feed(&mut editor, "<C-r><C-r>");
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
     }
 
     #[test]
@@ -834,7 +831,7 @@ mod basics {
         draw_line_at(&mut editor, 96.0, 96.0);
         draw_line_at(&mut editor, 296.0, 200.0);
         feed(&mut editor, "x");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
 
         feed(&mut editor, "u");
         assert_eq!(
@@ -850,9 +847,9 @@ mod basics {
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(112.0, 96.0);
         feed(&mut editor, "yyp");
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
     }
 
     #[test]
@@ -938,7 +935,7 @@ mod basics {
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "v8jd");
         assert_eq!(editor.mode(), Mode::Normal, "実行後はノーマルへ戻る");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
         assert!(editor.selection().is_empty());
     }
 
@@ -1000,7 +997,7 @@ mod basics {
         );
         feed(&mut editor, "<CR>");
 
-        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        let bounds = editor.document.nth_leaf(0).unwrap().bounding_box();
         assert!((bounds.x1 - bounds.x0 - 17.6).abs() < 1e-6, "+10%");
     }
 
@@ -1011,7 +1008,7 @@ mod basics {
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "r90l<CR>");
 
-        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        let bounds = editor.document.nth_leaf(0).unwrap().bounding_box();
         assert!((bounds.y1 - 112.0).abs() < 1e-6, "始点を支点に真下へ倒れる");
     }
 
@@ -1114,12 +1111,12 @@ mod basics {
 
         // undo は履歴とプレビューを食い違わせるので通さない
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
         assert!(editor.message().is_some_and(|m| m.is_error));
 
         // 削除も通さない
         feed(&mut editor, "x");
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
 
         // 別の変形動詞で上書きされない
         feed(&mut editor, "r");
@@ -1131,7 +1128,7 @@ mod basics {
         // 量の指定と確定は通る
         feed(&mut editor, "50+<CR>");
         assert!(editor.transform_label().is_none());
-        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        let bounds = editor.document.nth_leaf(0).unwrap().bounding_box();
         assert!(
             (bounds.x1 - bounds.x0 - 32.0).abs() < 1e-6,
             "+100% で幅が倍"
@@ -1146,7 +1143,7 @@ mod basics {
         editor.cursor = Point::new(96.0, 96.0);
 
         feed(&mut editor, "s50+x<Esc>");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
         assert_eq!(anchors(&editor), vec![anchor_of(96.0, 96.0)], "形も元通り");
     }
 
@@ -1170,7 +1167,7 @@ mod basics {
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "r90l<CR>");
 
-        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        let bounds = editor.document.nth_leaf(0).unwrap().bounding_box();
         assert!((bounds.x1 - 96.0).abs() < 1e-6, "支点の x に畳まれる");
         assert!((bounds.y1 - 112.0).abs() < 1e-6, "下へ伸びる");
     }
@@ -1185,7 +1182,7 @@ mod basics {
         feed(&mut editor, "R180l<CR>");
 
         // 180度回しても中心対称なので、位置は変わらない
-        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        let bounds = editor.document.nth_leaf(0).unwrap().bounding_box();
         assert!((bounds.x0 - 96.0).abs() < 1e-6);
         assert!((bounds.x1 - 112.0).abs() < 1e-6);
     }
@@ -1198,7 +1195,7 @@ mod basics {
         // 支点が始点なので、100% 増やすと幅が倍になる
         feed(&mut editor, "s100+<CR>");
 
-        let bounds = editor.document.object_at_z(0).unwrap().bounding_box();
+        let bounds = editor.document.nth_leaf(0).unwrap().bounding_box();
         assert!((bounds.x1 - bounds.x0 - 32.0).abs() < 1e-6, "幅が倍");
     }
 
@@ -1228,7 +1225,7 @@ mod basics {
             Some("SCALE -300%, -201%")
         );
         feed(&mut editor, "<Esc>");
-        let object = editor.document.object_at_z(0).unwrap();
+        let object = editor.document.nth_leaf(0).unwrap();
         assert!(all_finite(object));
         assert!(object.bounding_box().width() > 0.0, "潰れていない");
     }
@@ -1246,7 +1243,7 @@ mod basics {
     fn 負の倍率で反転しても矩形のままでundoで元通り() {
         let rect = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), 0.5);
         let mut editor = editor_with_shapes(vec![Shape::Rect(rect)]);
-        editor.cursor = editor.document.object_at_z(0).unwrap().anchor();
+        editor.cursor = editor.document.nth_leaf(0).unwrap().anchor();
 
         // 100% から 199 押しで -100% (0 を1つ飛ばす)。中心を軸に左右反転。
         feed(&mut editor, "S199h");
@@ -1255,7 +1252,7 @@ mod basics {
             Some("SCALE -100%, 100%")
         );
         feed(&mut editor, "<Esc>");
-        let Shape::Rect(flipped) = editor.document.object_at_z(0).unwrap().shape else {
+        let Shape::Rect(flipped) = editor.document.nth_leaf(0).unwrap().shape else {
             panic!("反転で矩形がパスへ降格した");
         };
         let center = rect.center().to_vec2();
@@ -1275,7 +1272,7 @@ mod basics {
 
         feed(&mut editor, "u");
         assert_eq!(
-            editor.document.object_at_z(0).unwrap().shape,
+            editor.document.nth_leaf(0).unwrap().shape,
             Shape::Rect(rect)
         );
     }
@@ -1284,10 +1281,10 @@ mod basics {
     fn 負の倍率で反転しても楕円のまま() {
         let ellipse = Ellipse::new(Point::new(200.0, 200.0), Vec2::new(48.0, 24.0), 0.5);
         let mut editor = editor_with_shapes(vec![Shape::Ellipse(ellipse)]);
-        editor.cursor = editor.document.object_at_z(0).unwrap().anchor();
+        editor.cursor = editor.document.nth_leaf(0).unwrap().anchor();
 
         feed(&mut editor, "S199h<Esc>");
-        let Shape::Ellipse(flipped) = editor.document.object_at_z(0).unwrap().shape else {
+        let Shape::Ellipse(flipped) = editor.document.nth_leaf(0).unwrap().shape else {
             panic!("反転で楕円でなくなった");
         };
         let (radii, rotation) = flipped.radii_and_rotation();
@@ -1302,7 +1299,7 @@ mod basics {
 
         feed(&mut editor, "u");
         assert_eq!(
-            editor.document.object_at_z(0).unwrap().shape,
+            editor.document.nth_leaf(0).unwrap().shape,
             Shape::Ellipse(ellipse)
         );
     }
@@ -1315,7 +1312,7 @@ mod basics {
         editor.cursor = Point::new(40.0, 40.0);
         feed(&mut editor, "<C-v>G$:scale -100%<CR>"); // 両軸を反転
         feed(&mut editor, "gv:set gridwidth=8<CR>");
-        editor.cursor = editor.document.object_at_z(0).unwrap().anchor();
+        editor.cursor = editor.document.nth_leaf(0).unwrap().anchor();
         feed(&mut editor, "S199k<Esc>"); // 矩形を上下にも反転
 
         let path = std::env::temp_dir().join(format!("vink-mirror-{}.svg", std::process::id()));
@@ -1327,15 +1324,8 @@ mod basics {
 
         let reread = crate::svg::read_file(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        let before: Vec<Shape> = editor
-            .document
-            .objects_in_z_order()
-            .map(|o| o.shape.clone())
-            .collect();
-        let after: Vec<Shape> = reread
-            .objects_in_z_order()
-            .map(|o| o.shape.clone())
-            .collect();
+        let before: Vec<Shape> = editor.document.objects().map(|o| o.shape.clone()).collect();
+        let after: Vec<Shape> = reread.objects().map(|o| o.shape.clone()).collect();
         match (&before[0], &after[0]) {
             (Shape::Rect(a), Shape::Rect(b)) => assert!(same_corners(*a, *b)),
             other => panic!("矩形のまま往復しない: {other:?}"),
@@ -1363,7 +1353,7 @@ mod basics {
 
         feed(&mut editor, ":scale -50%<CR>");
         assert!(editor.message().is_none_or(|m| !m.is_error));
-        let Shape::Rect(scaled) = editor.document.object_at_z(0).unwrap().shape else {
+        let Shape::Rect(scaled) = editor.document.nth_leaf(0).unwrap().shape else {
             panic!("矩形のまま残らない");
         };
         assert!((scaled.rect.width() - 32.0).abs() < 1e-9);
@@ -1379,10 +1369,10 @@ mod basics {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(96.0, 96.0);
-        let before = editor.document.object_at_z(0).unwrap().clone();
+        let before = editor.document.nth_leaf(0).unwrap().clone();
 
         feed(&mut editor, "S100h<Esc>u");
-        let after = editor.document.object_at_z(0).unwrap();
+        let after = editor.document.nth_leaf(0).unwrap();
         assert!(all_finite(after));
         assert_eq!(after.shape, before.shape, "形はビット単位で元通り");
     }
@@ -1393,19 +1383,16 @@ mod basics {
         // 逆行列で戻していた頃は、undo してもパスのままだった。
         let rect = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), 0.5);
         let mut editor = editor_with_shapes(vec![Shape::Rect(rect)]);
-        editor.cursor = editor.document.object_at_z(0).unwrap().anchor();
+        editor.cursor = editor.document.nth_leaf(0).unwrap().anchor();
 
         feed(&mut editor, "S50l<Esc>");
         assert!(
-            matches!(
-                editor.document.object_at_z(0).unwrap().shape,
-                Shape::Path(_)
-            ),
+            matches!(editor.document.nth_leaf(0).unwrap().shape, Shape::Path(_)),
             "前提: 非一様な拡大で降格する"
         );
         feed(&mut editor, "u");
         assert_eq!(
-            editor.document.object_at_z(0).unwrap().shape,
+            editor.document.nth_leaf(0).unwrap().shape,
             Shape::Rect(rect)
         );
     }
@@ -1419,13 +1406,13 @@ mod basics {
         // ドキュメントは変形前のまま
         assert_eq!(anchors(&editor), vec![Point::new(96.0, 96.0)]);
         // 描画にはプレビューの姿が出る
-        let shown: Vec<Point> = editor.visible_objects().map(Object::anchor).collect();
+        let shown: Vec<Point> = editor.visible_leaves().map(|leaf| leaf.anchor()).collect();
         assert_eq!(shown, vec![Point::new(136.0, 96.0)]);
         assert!(!editor.is_modified(), "確定するまで未保存にならない");
 
         feed(&mut editor, "<Esc>");
         assert_eq!(anchors(&editor), vec![Point::new(136.0, 96.0)]);
-        let shown: Vec<Point> = editor.visible_objects().map(Object::anchor).collect();
+        let shown: Vec<Point> = editor.visible_leaves().map(|leaf| leaf.anchor()).collect();
         assert_eq!(shown, anchors(&editor), "確定後はドキュメントと一致する");
         assert!(editor.is_modified());
     }
@@ -1478,12 +1465,12 @@ mod basics {
 
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "dd");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
 
         // 別のオブジェクトへ移って `.` を押すと、そちらが対象になる
         editor.cursor = Point::new(96.0, 304.0);
         feed(&mut editor, ".");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
     }
 
     #[test]
@@ -1494,12 +1481,12 @@ mod basics {
 
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "s100+<CR>");
-        let first = editor.document.object_at_z(0).unwrap().bounding_box();
+        let first = editor.document.nth_leaf(0).unwrap().bounding_box();
         assert!((first.x1 - first.x0 - 32.0).abs() < 1e-6);
 
         editor.cursor = Point::new(96.0, 304.0);
         feed(&mut editor, ".");
-        let second = editor.document.object_at_z(1).unwrap().bounding_box();
+        let second = editor.document.nth_leaf(1).unwrap().bounding_box();
         assert!(
             (second.x1 - second.x0 - 32.0).abs() < 1e-6,
             "同じ倍率が効く"
@@ -1517,7 +1504,7 @@ mod basics {
         feed(&mut editor, "P");
         editor.cursor = Point::new(300.0, 300.0);
         feed(&mut editor, ".");
-        assert_eq!(editor.document.object_count(), 3);
+        assert_eq!(editor.document.leaf_count(), 3);
         assert_eq!(anchors(&editor)[2], Point::new(300.0, 300.0));
     }
 
@@ -1530,13 +1517,13 @@ mod basics {
 
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "dd");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
 
         // 2本目をヤンクしても、直前の編集は `dd` のまま
         editor.cursor = Point::new(96.0, 304.0);
         feed(&mut editor, "yy");
         feed(&mut editor, ".");
-        assert_eq!(editor.document.object_count(), 0, "dd が繰り返された");
+        assert_eq!(editor.document.leaf_count(), 0, "dd が繰り返された");
     }
 
     #[test]
@@ -1560,7 +1547,7 @@ mod basics {
         feed(&mut editor, ".");
         editor.cursor = Point::new(96.0, 496.0);
         feed(&mut editor, ".");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
     }
 
     // --- ヒントジャンプ (§4.1) ---
@@ -1670,12 +1657,7 @@ mod basics {
 
         feed(&mut editor, "fill #ff0000<CR>");
         let red = Some(Color::from_rgb8(255, 0, 0));
-        assert!(
-            editor
-                .document
-                .objects_in_z_order()
-                .all(|o| o.style.fill == red)
-        );
+        assert!(editor.document.objects().all(|o| o.style.fill == red));
         // 実行すると選択は消費されてノーマルへ戻る。gv で戻せる。
         assert_eq!(editor.mode(), Mode::Normal);
         assert!(editor.selection().is_empty());
@@ -1744,7 +1726,7 @@ mod basics {
         editor.cursor = Point::new(96.0, 96.0);
 
         feed(&mut editor, "<C-v>d");
-        assert_eq!(editor.document.object_count(), 1, "消えない");
+        assert_eq!(editor.document.leaf_count(), 1, "消えない");
         assert!(editor.message().is_some_and(|m| m.is_error));
         assert_eq!(editor.mode(), Mode::Visual, "エラーなら何も変えない");
 
@@ -1752,10 +1734,7 @@ mod basics {
             feed(&mut editor, &format!("<Esc><C-v>{keys}"));
             assert!(editor.message().is_some_and(|m| m.is_error), "{keys}");
             assert_eq!(editor.mode(), Mode::Visual, "{keys}");
-            assert_eq!(
-                editor.document.object_at_z(0).unwrap().style,
-                Style::default()
-            );
+            assert_eq!(editor.document.nth_leaf(0).unwrap().style, Style::default());
         }
     }
 
@@ -1861,7 +1840,7 @@ mod basics {
         editor.cursor = Point::new(96.0, 96.0);
 
         feed(&mut editor, "v8jd");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
         feed(&mut editor, "gv");
         assert!(editor.selection().is_empty());
         assert!(editor.message().is_some_and(|m| m.is_error));
@@ -1889,7 +1868,7 @@ mod basics {
 
         // 以後に描くものへ効く
         feed(&mut editor, "il<Space><Esc>");
-        let style = editor.document.object_at_z(0).unwrap().style;
+        let style = editor.document.nth_leaf(0).unwrap().style;
         assert_eq!(style.stroke, Color::from_rgb8(255, 0, 0));
         assert_eq!(style.stroke_width, 4.0);
         assert_eq!(style.fill, Some(Color::from_rgb8(0, 255, 0)));
@@ -1905,10 +1884,7 @@ mod basics {
         let mut editor = editor_at(96.0, 96.0);
         feed(&mut editor, "i2l<Space><Esc>");
         feed(&mut editor, ":set stroke=#ff0000<CR>");
-        assert_eq!(
-            editor.document.object_at_z(0).unwrap().style,
-            Style::default()
-        );
+        assert_eq!(editor.document.nth_leaf(0).unwrap().style, Style::default());
     }
 
     #[test]
@@ -1943,7 +1919,7 @@ mod basics {
         editor.cursor = Point::new(96.0, 96.0);
 
         feed(&mut editor, ":fill #00ff00<CR>");
-        let style = editor.document.object_at_z(0).unwrap().style;
+        let style = editor.document.nth_leaf(0).unwrap().style;
         assert_eq!(style.fill, Some(Color::from_rgb8(0, 255, 0)));
         // 既定は変わらない
         assert_eq!(editor.default_style.fill, None);
@@ -1954,12 +1930,12 @@ mod basics {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
         editor.cursor = Point::new(96.0, 96.0);
-        let before = editor.document.object_at_z(0).unwrap().style;
+        let before = editor.document.nth_leaf(0).unwrap().style;
 
         feed(&mut editor, ":stroke #123456<CR>");
-        assert_ne!(editor.document.object_at_z(0).unwrap().style, before);
+        assert_ne!(editor.document.nth_leaf(0).unwrap().style, before);
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_at_z(0).unwrap().style, before);
+        assert_eq!(editor.document.nth_leaf(0).unwrap().style, before);
     }
 
     #[test]
@@ -1976,7 +1952,7 @@ mod basics {
                 fill: Some(Color::from_rgb8(0, 0, 255)),
                 ..Style::default()
             },
-            ..editor.document.object_at_z(1).unwrap().clone()
+            ..editor.document.nth_leaf(1).unwrap().clone()
         };
         editor.document.replace_object(&thick_filled);
 
@@ -1985,11 +1961,7 @@ mod basics {
         feed(&mut editor, "<C-v>35l10j");
         assert_eq!(editor.selection().len(), 2);
         feed(&mut editor, ":stroke #ff0000<CR>");
-        let styles: Vec<Style> = editor
-            .document
-            .objects_in_z_order()
-            .map(|o| o.style)
-            .collect();
+        let styles: Vec<Style> = editor.document.objects().map(|o| o.style).collect();
         let red = Color::from_rgb8(255, 0, 0);
         assert_eq!(styles[0].stroke, red);
         assert_eq!(styles[1].stroke, red);
@@ -2004,11 +1976,7 @@ mod basics {
 
         // 塗りだけを変えれば、線は各自のまま
         feed(&mut editor, "gv:fill #00ff00<CR>");
-        let styles: Vec<Style> = editor
-            .document
-            .objects_in_z_order()
-            .map(|o| o.style)
-            .collect();
+        let styles: Vec<Style> = editor.document.objects().map(|o| o.style).collect();
         assert_eq!(styles[1].stroke_width, 6.0);
         assert!(
             styles
@@ -2018,11 +1986,7 @@ mod basics {
 
         // undo で各自の元の値へ戻る
         feed(&mut editor, "uu");
-        let styles: Vec<Style> = editor
-            .document
-            .objects_in_z_order()
-            .map(|o| o.style)
-            .collect();
+        let styles: Vec<Style> = editor.document.objects().map(|o| o.style).collect();
         assert_eq!(styles[0], Style::default());
         assert_eq!(styles[1], thick_filled.style);
     }
@@ -2035,7 +1999,7 @@ mod basics {
         feed(&mut editor, ":fill #00ff00<CR>");
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, ":fill none<CR>");
-        assert_eq!(editor.document.object_at_z(0).unwrap().style.fill, None);
+        assert_eq!(editor.document.nth_leaf(0).unwrap().style.fill, None);
     }
 
     #[test]
@@ -2090,13 +2054,13 @@ mod basics {
         feed(&mut editor, "i2l<Space><Esc>4j");
         feed(&mut editor, "q");
         assert_eq!(editor.recording_register(), None);
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
 
         // 再生すると同じ形がもう1つできる。打鍵の再現なので、記録の終わりに
         // カーソルが動いていたぶんだけ次の figure がずれて並ぶ。
         assert_eq!(editor.cursor(), Point::new(112.0, 128.0));
         feed(&mut editor, "@a");
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
         assert_eq!(anchors(&editor)[1], Point::new(112.0, 128.0));
     }
 
@@ -2108,7 +2072,7 @@ mod basics {
         feed(&mut editor, "q");
 
         feed(&mut editor, "3@a");
-        assert_eq!(editor.document.object_count(), 4, "元の1つ + 3回ぶん");
+        assert_eq!(editor.document.leaf_count(), 4, "元の1つ + 3回ぶん");
         // 1回ごとに右へ2グリッド、下へ4グリッドずれて階段状に並ぶ
         assert_eq!(
             anchors(&editor),
@@ -2135,17 +2099,17 @@ mod basics {
         feed(&mut editor, "qa");
         feed(&mut editor, "i2l<Space><Esc>4j");
         feed(&mut editor, "q");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
 
         feed(&mut editor, "3@a");
-        assert_eq!(editor.document.object_count(), 4);
+        assert_eq!(editor.document.leaf_count(), 4);
 
         // `u` 一回で再生ぶん3つがまとめて戻る
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
         // さらに戻すと記録中に描いた1本が消える
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
     }
 
     #[test]
@@ -2158,7 +2122,7 @@ mod basics {
         let after_play = anchors(&editor);
 
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
         feed(&mut editor, "<C-r>");
         assert_eq!(anchors(&editor), after_play, "再生ぶんがまとめて戻る");
     }
@@ -2173,7 +2137,7 @@ mod basics {
 
         // `u` は描いた線を戻す。空のマクロぶんで空振りしない
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
     }
 
     #[test]
@@ -2185,12 +2149,12 @@ mod basics {
         feed(&mut editor, "q");
         // a: b を2回呼ぶ
         feed(&mut editor, "qa2@bq");
-        assert_eq!(editor.document.object_count(), 3, "記録中に b が2回走る");
+        assert_eq!(editor.document.leaf_count(), 3, "記録中に b が2回走る");
 
         feed(&mut editor, "@a");
-        assert_eq!(editor.document.object_count(), 5);
+        assert_eq!(editor.document.leaf_count(), 5);
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_count(), 3, "@a 全体が1回で戻る");
+        assert_eq!(editor.document.leaf_count(), 3, "@a 全体が1回で戻る");
     }
 
     #[test]
@@ -2218,7 +2182,7 @@ mod basics {
 
         feed(&mut editor, "@a");
         // 止まっていること自体が確認したい点。深さの上限まで描かれる。
-        assert!(editor.document.object_count() <= edit::MACRO_MAX_DEPTH as usize + 2);
+        assert!(editor.document.leaf_count() <= edit::MACRO_MAX_DEPTH as usize + 2);
         assert_eq!(editor.macros.depth, 0, "深さが戻っている");
     }
 
@@ -2234,7 +2198,7 @@ mod basics {
         editor.cursor = Point::new(300.0, 300.0);
         feed(&mut editor, "@b");
         assert_eq!(editor.mode(), Mode::Normal, "再生後もノーマルに戻る");
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
         assert_eq!(anchors(&editor)[1], Point::new(300.0, 300.0));
     }
 
@@ -2410,13 +2374,11 @@ mod ex_repeat_tests {
     /// 縦に並べた矩形 `count` 個。z順は上から。カーソルは先頭の代表点 (左上の角)。
     fn editor_with_rects(count: usize) -> Editor {
         let mut editor = Editor::default();
-        let mut layer = crate::document::Layer::new("layer0");
+        let mut layer = editor.document.new_layer("layer0");
         for i in 0..count {
             let y = 96.0 + 80.0 * i as f64;
             let shape = Shape::rect(Rect::new(96.0, y, 160.0, y + 32.0));
-            layer
-                .objects
-                .push(editor.document.new_object(shape, Style::default()));
+            layer.push(editor.document.new_object(shape, Style::default()));
         }
         editor.document.replace_layers(vec![layer]);
         editor.cursor = Point::new(96.0, 96.0);
@@ -2424,7 +2386,7 @@ mod ex_repeat_tests {
     }
 
     fn fill_at(editor: &Editor, z: usize) -> Option<Color> {
-        editor.document.object_at_z(z).unwrap().style.fill
+        editor.document.nth_leaf(z).unwrap().style.fill
     }
 
     #[test]
@@ -2449,7 +2411,7 @@ mod ex_repeat_tests {
     fn ドットでstrokeを線幅ごと繰り返す() {
         let mut editor = editor_with_rects(2);
         feed(&mut editor, ":stroke #00ff00 5<CR>w.");
-        let style = editor.document.object_at_z(1).unwrap().style;
+        let style = editor.document.nth_leaf(1).unwrap().style;
         assert_eq!(style.stroke, GREEN);
         assert_eq!(style.stroke_width, 5.0);
     }
@@ -2461,12 +2423,12 @@ mod ex_repeat_tests {
         feed(&mut editor, ":scale 200<CR>");
         editor.cursor = Point::new(96.0, 176.0);
         feed(&mut editor, ".");
-        let b = editor.document.object_at_z(1).unwrap().bounding_box();
+        let b = editor.document.nth_leaf(1).unwrap().bounding_box();
         assert!((b.width() - 128.0).abs() < 1e-6, "{b:?}");
 
         let mut editor = editor_with_rects(2);
         feed(&mut editor, ":rotate 30<CR>w.");
-        let Shape::Rect(rect) = editor.document.object_at_z(1).unwrap().shape else {
+        let Shape::Rect(rect) = editor.document.nth_leaf(1).unwrap().shape else {
             panic!("矩形のまま回る");
         };
         assert!((rect.rotation - 30f64.to_radians()).abs() < 1e-9);
@@ -2527,7 +2489,7 @@ mod ex_repeat_tests {
         feed(&mut editor, "dd:resize 400x300<CR>");
         // 残った1つ (元の2番目) へ移って `.` を押すと `dd` が繰り返される
         feed(&mut editor, "w.");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
     }
 }
 
@@ -2536,21 +2498,19 @@ mod restack_tests {
     //! 重なり順のオペレータ `>` `<` (§4.1)。
     use super::basics::feed;
     use super::*;
-    use crate::document::Layer;
+    use crate::document::Group;
 
-    /// 縦に並べた矩形の入ったレイヤー。ID は通し番号で、`first_id` から振る。
-    fn layer_of(editor: &mut Editor, name: &str, ys: &[f64]) -> Layer {
-        let mut layer = Layer::new(name);
+    /// 縦に並べた矩形の入ったレイヤー。
+    fn layer_of(editor: &mut Editor, name: &str, ys: &[f64]) -> Group {
+        let mut layer = editor.document.new_layer(name);
         for &y in ys {
             let shape = Shape::rect(Rect::new(96.0, y, 160.0, y + 32.0));
-            layer
-                .objects
-                .push(editor.document.new_object(shape, Style::default()));
+            layer.push(editor.document.new_object(shape, Style::default()));
         }
         layer
     }
 
-    /// 縦に並べた矩形 `count` 個 (ID 0, 1, …)。i 番目の代表点は (96, 96 + 80i)。
+    /// 縦に並べた矩形 `count` 個。i 番目の代表点は (96, 96 + 80i)。
     fn editor_with_rects(count: usize) -> Editor {
         let mut editor = Editor::default();
         let ys: Vec<f64> = (0..count).map(|i| 96.0 + 80.0 * i as f64).collect();
@@ -2564,12 +2524,17 @@ mod restack_tests {
         editor.cursor = Point::new(96.0, 96.0 + 80.0 * i as f64);
     }
 
-    /// z順に並べた ID。
-    fn order(editor: &Editor) -> Vec<u64> {
+    /// z順に並べた、作った順の番号 (0, 1, …)。
+    ///
+    /// ID はレイヤーも同じ通し番号から取るので、作った順はオブジェクトの ID の大小で決める。
+    /// ここのテストはオブジェクトを消さないので、今あるものの中での順位がそのまま作った順になる。
+    fn order(editor: &Editor) -> Vec<usize> {
+        let mut created: Vec<ObjectId> = editor.document.objects().map(|o| o.id).collect();
+        created.sort_unstable();
         editor
             .document
-            .objects_in_z_order()
-            .map(|o| o.id.0)
+            .objects()
+            .map(|o| created.binary_search(&o.id).unwrap())
             .collect()
     }
 
@@ -2706,7 +2671,7 @@ mod restack_tests {
         on(&mut editor, 1);
         feed(&mut editor, ">>");
         assert_eq!(order(&editor), vec![0, 1, 2, 3]);
-        assert_eq!(editor.document.layers()[0].objects.len(), 2);
+        assert_eq!(editor.document.layers().next().unwrap().children.len(), 2);
 
         // レイヤーをまたいで選んでも (0 と、ヒントで 2)、それぞれのレイヤーの中で動く
         on(&mut editor, 0);
@@ -2726,10 +2691,7 @@ mod restack_tests {
         assert!(at("176") < at("256") && at("256") < at("96"), "{svg}");
 
         let reread = crate::svg::from_svg(&svg).unwrap();
-        let ys: Vec<f64> = reread
-            .objects_in_z_order()
-            .map(|o| o.bounding_box().y0)
-            .collect();
+        let ys: Vec<f64> = reread.objects().map(|o| o.bounding_box().y0).collect();
         assert_eq!(ys, vec![176.0, 256.0, 96.0]);
     }
 }
@@ -2745,17 +2707,15 @@ mod flip_tests {
 
     fn editor_with(shape: Shape) -> Editor {
         let mut editor = Editor::default();
-        let mut layer = crate::document::Layer::new("layer0");
-        layer
-            .objects
-            .push(editor.document.new_object(shape, Style::default()));
+        let mut layer = editor.document.new_layer("layer0");
+        layer.push(editor.document.new_object(shape, Style::default()));
         editor.document.replace_layers(vec![layer]);
-        editor.cursor = editor.document.object_at_z(0).unwrap().anchor();
+        editor.cursor = editor.document.nth_leaf(0).unwrap().anchor();
         editor
     }
 
     fn rect_of(editor: &Editor) -> RotatedRect {
-        match editor.document.object_at_z(0).unwrap().shape {
+        match editor.document.nth_leaf(0).unwrap().shape {
             Shape::Rect(rect) => rect,
             ref other => panic!("矩形のまま残らない: {other:?}"),
         }
@@ -2773,7 +2733,7 @@ mod flip_tests {
         assert!(flipped.rotation.abs() < 1e-12, "{flipped:?}");
         assert!((flipped.rect.width() - 80.0).abs() < 1e-6, "{flipped:?}");
         // 代表点は見た目の左上の角。反対の角 (右下) へ移らない。
-        let anchor = editor.document.object_at_z(0).unwrap().anchor();
+        let anchor = editor.document.nth_leaf(0).unwrap().anchor();
         assert!(near(anchor, Point::new(80.0, 80.0)), "{anchor:?}");
         // `w` もそこへ着く
         feed(&mut editor, "gg0w");
@@ -2806,7 +2766,7 @@ mod flip_tests {
         assert!((flipped.rotation + 0.5).abs() < 1e-9, "{flipped:?}");
         // 代表点は「逆向きに回した同じ矩形」の左上の角
         let expected = RotatedRect::new(RECT, -0.5);
-        let anchor = editor.document.object_at_z(0).unwrap().anchor();
+        let anchor = editor.document.nth_leaf(0).unwrap().anchor();
         assert!(
             (anchor - expected.affine() * RECT.origin()).hypot() < 1e-3,
             "{anchor:?}"
@@ -2820,7 +2780,7 @@ mod flip_tests {
         let flipped = rect_of(&editor);
 
         let reread = crate::svg::from_svg(&crate::svg::to_svg(&editor.document)).unwrap();
-        let Shape::Rect(back) = reread.object_at_z(0).unwrap().shape else {
+        let Shape::Rect(back) = reread.nth_leaf(0).unwrap().shape else {
             panic!("矩形のまま往復しない");
         };
         assert_eq!(back.rotation, 0.0);
@@ -2829,7 +2789,7 @@ mod flip_tests {
 
         feed(&mut editor, "u");
         assert_eq!(
-            editor.document.object_at_z(0).unwrap().shape,
+            editor.document.nth_leaf(0).unwrap().shape,
             Shape::rect(RECT)
         );
     }
@@ -2839,13 +2799,13 @@ mod flip_tests {
         let ellipse = Ellipse::new(Point::new(200.0, 200.0), Vec2::new(48.0, 24.0), 0.0);
         let mut editor = editor_with(Shape::Ellipse(ellipse));
         feed(&mut editor, "S199h<Esc>");
-        let Shape::Ellipse(flipped) = editor.document.object_at_z(0).unwrap().shape else {
+        let Shape::Ellipse(flipped) = editor.document.nth_leaf(0).unwrap().shape else {
             panic!("楕円のまま残らない");
         };
         let (radii, rotation) = flipped.radii_and_rotation();
         assert!(rotation.abs() < 1e-12, "{rotation}");
         assert!((radii.x - 48.0).abs() < 1e-6);
-        let anchor = editor.document.object_at_z(0).unwrap().anchor();
+        let anchor = editor.document.nth_leaf(0).unwrap().anchor();
         assert!(near(anchor, Point::new(248.0, 200.0)), "{anchor:?}");
         let svg = crate::svg::to_svg(&editor.document);
         assert!(!svg.contains("transform"), "{svg}");
@@ -2860,40 +2820,45 @@ mod visual_repeat_tests {
 
     const GREEN: Color = Color::from_rgb8(0, 255, 0);
 
-    /// 縦に並べた矩形 `count` 個 (ID 0, 1, …)。i 番目の代表点は (96, 96 + 80i)。
+    /// 縦に並べた矩形 `count` 個 (作った順に [`id`] の 0, 1, …)。i 番目の代表点は (96, 96 + 80i)。
     fn editor_with_rects(count: usize) -> Editor {
         let mut editor = Editor::default();
-        let mut layer = crate::document::Layer::new("layer0");
-        for i in 0..count {
-            let y = 96.0 + 80.0 * i as f64;
-            let shape = Shape::rect(Rect::new(96.0, y, 160.0, y + 32.0));
-            layer
-                .objects
-                .push(editor.document.new_object(shape, Style::default()));
+        let objects: Vec<Object> = (0..count)
+            .map(|i| {
+                let y = 96.0 + 80.0 * i as f64;
+                let shape = Shape::rect(Rect::new(96.0, y, 160.0, y + 32.0));
+                editor.document.new_object(shape, Style::default())
+            })
+            .collect();
+        assert_eq!(objects[0].id, id(0));
+        let mut layer = editor.document.new_layer("layer0");
+        for object in objects {
+            layer.push(object);
         }
         editor.document.replace_layers(vec![layer]);
         editor
+    }
+
+    /// i 番目に作った矩形の ID。既定のドキュメントのレイヤーが ID 0 を取っているので 1 から。
+    fn id(i: u64) -> ObjectId {
+        ObjectId(i + 1)
     }
 
     fn on(editor: &mut Editor, i: usize) {
         editor.cursor = Point::new(96.0, 96.0 + 80.0 * i as f64);
     }
 
+    /// z順に並べた、作った順の番号。
     fn ids(editor: &Editor) -> Vec<u64> {
         editor
             .document
-            .objects_in_z_order()
-            .map(|o| o.id.0)
+            .objects()
+            .map(|o| o.id.0 - id(0).0)
             .collect()
     }
 
-    fn fill_of(editor: &Editor, id: u64) -> Option<Color> {
-        editor
-            .document
-            .object_by_id(ObjectId(id))
-            .unwrap()
-            .style
-            .fill
+    fn fill_of(editor: &Editor, i: u64) -> Option<Color> {
+        editor.document.object_by_id(id(i)).unwrap().style.fill
     }
 
     #[test]
@@ -2910,7 +2875,7 @@ mod visual_repeat_tests {
         assert_eq!(fill_of(&editor, 3), None);
         // 消費した選択は gv で戻せる
         feed(&mut editor, "gv");
-        assert_eq!(editor.selection(), &[ObjectId(1), ObjectId(2)]);
+        assert_eq!(editor.selection(), &[id(1), id(2)]);
     }
 
     #[test]
@@ -2960,7 +2925,7 @@ mod visual_repeat_tests {
         feed(&mut editor, "vw.");
         let xs: Vec<f64> = editor
             .document
-            .objects_in_z_order()
+            .objects()
             .map(|o| o.bounding_box().x0)
             .collect();
         assert_eq!(xs, vec![112.0, 112.0, 112.0]);
@@ -2987,7 +2952,7 @@ mod visual_repeat_tests {
         feed(&mut editor, "v.");
         assert!(editor.message().is_some_and(|m| m.is_error));
         assert_eq!(editor.mode(), Mode::Visual);
-        assert_eq!(editor.selection(), &[ObjectId(0)]);
+        assert_eq!(editor.selection(), &[id(0)]);
     }
 
     #[test]
@@ -3000,9 +2965,9 @@ mod visual_repeat_tests {
         feed(&mut editor, "P");
         on(&mut editor, 1);
         feed(&mut editor, "v.");
-        assert_eq!(editor.document.object_count(), 4);
+        assert_eq!(editor.document.leaf_count(), 4);
         assert_eq!(editor.mode(), Mode::Normal);
-        let last = editor.document.object_at_z(3).unwrap().anchor();
+        let last = editor.document.nth_leaf(3).unwrap().anchor();
         assert_eq!(last, Point::new(96.0, 176.0));
     }
 }
@@ -3172,8 +3137,8 @@ mod jump_landing_tests {
         let object = editor
             .document
             .new_object(Shape::Path(path), Style::default());
-        let mut layer = crate::document::Layer::new("layer0");
-        layer.objects.push(object);
+        let mut layer = editor.document.new_layer("layer0");
+        layer.push(object);
         editor.document.replace_layers(vec![layer]);
         // 中心まわりに回すと、始点が交点から外れる。
         editor.cursor = Point::new(96.0, 96.0);
@@ -3185,7 +3150,7 @@ mod jump_landing_tests {
     #[test]
     fn wは代表点そのものに着地する() {
         let mut editor = editor_with_offgrid_object();
-        let anchor = editor.document.object_at_z(0).unwrap().anchor();
+        let anchor = editor.document.nth_leaf(0).unwrap().anchor();
         assert!(
             (anchor.x % DEFAULT_GRID).abs() > 1e-6,
             "前提: 代表点が格子から外れている ({anchor:?})"
@@ -3202,7 +3167,7 @@ mod jump_landing_tests {
     fn 着地した先で編集が空振りしない() {
         let mut editor = editor_with_offgrid_object();
         feed(&mut editor, "wx");
-        assert_eq!(editor.document.object_count(), 0, "x が効く");
+        assert_eq!(editor.document.leaf_count(), 0, "x が効く");
     }
 
     #[test]
@@ -3538,7 +3503,7 @@ mod action_tests {
         let mut editor = editor_with_rect();
         editor.run(Action::Ex("fill #ff0000".into())).unwrap();
         assert_eq!(
-            editor.document.object_at_z(0).unwrap().style.fill,
+            editor.document.nth_leaf(0).unwrap().style.fill,
             Some(Color::from_rgb8(255, 0, 0))
         );
         let error = editor.run(Action::Ex("nosuch".into())).unwrap_err();
@@ -3561,12 +3526,12 @@ mod action_tests {
 
         feed(&mut editor, "<C-f>");
         assert_eq!(
-            editor.document.object_at_z(0).unwrap().style.fill,
+            editor.document.nth_leaf(0).unwrap().style.fill,
             Some(Color::from_rgb8(255, 0, 0))
         );
         // 1回の操作なので u 一回で戻る
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_at_z(0).unwrap().style.fill, None);
+        assert_eq!(editor.document.nth_leaf(0).unwrap().style.fill, None);
     }
 
     #[test]
@@ -3624,9 +3589,9 @@ mod action_tests {
     fn ドットで数値指定の変形を繰り返す() {
         let mut editor = editor_with_rect();
         feed(&mut editor, ":move 16 0<CR>");
-        assert_eq!(editor.document.object_at_z(0).unwrap().anchor().x, 112.0);
+        assert_eq!(editor.document.nth_leaf(0).unwrap().anchor().x, 112.0);
         feed(&mut editor, ".");
-        assert_eq!(editor.document.object_at_z(0).unwrap().anchor().x, 128.0);
+        assert_eq!(editor.document.nth_leaf(0).unwrap().anchor().x, 128.0);
     }
 
     #[test]
@@ -3636,7 +3601,7 @@ mod action_tests {
         assert_eq!(editor.cursor(), Point::new(112.0, 96.0));
         feed(&mut editor, ".");
         assert_eq!(editor.cursor(), Point::new(128.0, 96.0));
-        assert_eq!(editor.document.object_at_z(0).unwrap().anchor().x, 128.0);
+        assert_eq!(editor.document.nth_leaf(0).unwrap().anchor().x, 128.0);
     }
 
     #[test]
@@ -3650,16 +3615,16 @@ mod action_tests {
         }
         editor.cursor = Point::new(96.0, 96.0);
         feed(&mut editor, "qax3jq");
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
 
         feed(&mut editor, "3@a");
         assert!(editor.message().is_some_and(|m| m.is_error));
-        assert_eq!(editor.document.object_count(), 1, "y=168 の線は残る");
+        assert_eq!(editor.document.leaf_count(), 1, "y=168 の線は残る");
         assert_eq!(editor.cursor(), Point::new(96.0, 144.0), "止まった位置");
 
         // 止まるまでの編集は1つの undo 単位
         feed(&mut editor, "u");
-        assert_eq!(editor.document.object_count(), 2);
+        assert_eq!(editor.document.leaf_count(), 2);
     }
 
     #[test]
@@ -3678,21 +3643,21 @@ mod action_tests {
             .insert('b', Key::parse_seq("@a@a@a").unwrap());
         feed(&mut editor, "@b");
         assert!(editor.message().is_some_and(|m| m.is_error));
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
     }
 
     #[test]
     fn マクロの再生もrunから呼べる() {
         let mut editor = editor_at(96.0, 96.0);
         feed(&mut editor, "qai2l<Space><Esc>jq");
-        assert_eq!(editor.document.object_count(), 1);
+        assert_eq!(editor.document.leaf_count(), 1);
         editor
             .run(Action::PlayMacro {
                 register: 'a',
                 count: 2,
             })
             .unwrap();
-        assert_eq!(editor.document.object_count(), 3);
+        assert_eq!(editor.document.leaf_count(), 3);
         assert!(
             editor
                 .run(Action::PlayMacro {
@@ -3724,7 +3689,7 @@ mod movement_everywhere_tests {
     }
 
     fn last_path(editor: &Editor) -> Vec<PathEl> {
-        let object = editor.document.objects_in_z_order().last().unwrap();
+        let object = editor.document.objects().last().unwrap();
         match &object.shape {
             Shape::Path(path) => path.elements().to_vec(),
             other => panic!("パスではない: {other:?}"),
@@ -3735,12 +3700,7 @@ mod movement_everywhere_tests {
     fn ドローモードのwで飛んだ代表点に線が繋がる() {
         // 代表点が格子から外れていても、着地は丸めない (§3.2) ので端点にぴったり繋がる。
         let mut editor = editor_with_offgrid_line();
-        let anchor = editor
-            .document
-            .objects_in_z_order()
-            .next()
-            .unwrap()
-            .anchor();
+        let anchor = editor.document.objects().next().unwrap().anchor();
         assert_ne!(
             anchor.x % DEFAULT_GRID,
             0.0,
@@ -3765,12 +3725,7 @@ mod movement_everywhere_tests {
     #[test]
     fn ドローモードのbでも飛べる() {
         let mut editor = editor_with_offgrid_line();
-        let anchor = editor
-            .document
-            .objects_in_z_order()
-            .next()
-            .unwrap()
-            .anchor();
+        let anchor = editor.document.objects().next().unwrap().anchor();
         feed(&mut editor, "ib<Space><Esc>");
         assert_eq!(last_path(&editor).last(), Some(&PathEl::LineTo(anchor)));
     }
@@ -3833,7 +3788,7 @@ mod movement_everywhere_tests {
         let mut editor = editor_at(96.0, 96.0);
         feed(&mut editor, "iR4l4j<Space><Esc>");
         assert!(matches!(
-            editor.document.objects_in_z_order().next().unwrap().shape,
+            editor.document.objects().next().unwrap().shape,
             Shape::Rect(_)
         ));
     }
@@ -4003,7 +3958,7 @@ mod absolute_motion_tests {
     fn ドローモードとビジュアルモードでも効く() {
         let mut editor = editor_at(96.0, 96.0);
         feed(&mut editor, "i20|5G<Space><Esc>");
-        let object = editor.document.objects_in_z_order().next().unwrap();
+        let object = editor.document.objects().next().unwrap();
         assert_eq!(object.anchor(), Point::new(96.0, 96.0));
         assert_eq!(editor.cursor(), Point::new(160.0, 40.0));
 
@@ -4020,7 +3975,7 @@ mod absolute_motion_tests {
         feed(&mut editor, "i4l<Space><Esc>");
         editor.cursor = Point::new(104.0, 400.0);
         feed(&mut editor, "d5G");
-        assert_eq!(editor.document.object_count(), 0);
+        assert_eq!(editor.document.leaf_count(), 0);
     }
 }
 
@@ -4089,7 +4044,7 @@ mod point_hint_tests {
     fn 回転した矩形では回転後の角へ飛び丸めない() {
         let mut editor = editor_with_rect();
         feed(&mut editor, "R30l<Esc>");
-        let object = editor.document.objects_in_z_order().next().unwrap().clone();
+        let object = editor.document.objects().next().unwrap().clone();
         let Shape::Rect(rect) = object.shape else {
             panic!("矩形のまま");
         };
@@ -4119,7 +4074,7 @@ mod point_hint_tests {
         feed(&mut editor, "<Space>");
         // 右下の角から右へ伸ばす
         feed(&mut editor, "4l<Space><Esc>");
-        let object = editor.document.objects_in_z_order().last().unwrap();
+        let object = editor.document.objects().last().unwrap();
         let Shape::Path(path) = &object.shape else {
             panic!("パスになる");
         };
@@ -4237,5 +4192,428 @@ mod point_hint_tests {
             3,
             "線のほう (頂点2つと中点)"
         );
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    //! 木になったドキュメント (M11) の上での操作。グループの中の図形も、画面で見た位置で
+    //! 掴み、画面で見た向きに動く (§9 の「座標系の取り違えに注意」)。
+    use super::basics::feed;
+    use super::*;
+    use crate::document::{Group, Node, ROOT};
+
+    /// 図形の入ったグループを (200, 104) へ運び、90° 回した文書。
+    ///
+    /// - 0: グループの外の線 (40,40)-(56,40)
+    /// - 1: 線 (0,0)-(32,0) → キャンバスでは (200,104)-(200,136) の縦線
+    /// - 2: 矩形 (8,-48)-(40,-32) → キャンバスでは x 232..248, y 112..144
+    /// - 3: グループの外の線 (40,400)-(56,400)
+    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+      <g id="layer0">
+        <path d="M40,40 L56,40" stroke="#000000"/>
+        <g transform="translate(200 104) rotate(90)">
+          <path d="M0,0 L32,0" stroke="#000000"/>
+          <rect x="8" y="-48" width="32" height="16" stroke="#000000"/>
+        </g>
+        <path d="M40,400 L56,400" stroke="#000000"/>
+      </g>
+    </svg>"##;
+
+    fn editor() -> Editor {
+        Editor {
+            document: crate::svg::from_svg(SVG).unwrap(),
+            ..Editor::default()
+        }
+    }
+
+    fn leaf_id(editor: &Editor, n: usize) -> ObjectId {
+        editor.document.nth_leaf(n).unwrap().id
+    }
+
+    fn anchor(editor: &Editor, n: usize) -> Point {
+        editor.document.leaves().nth(n).unwrap().anchor()
+    }
+
+    fn close(a: Point, b: Point) -> bool {
+        (a - b).hypot() < 1e-6
+    }
+
+    fn layer(editor: &Editor) -> &Group {
+        editor.document.layers().next().unwrap()
+    }
+
+    fn group_id(editor: &Editor) -> ObjectId {
+        match &layer(editor).children[1] {
+            Node::Group(group) => group.id,
+            other => panic!("グループのはず: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 回したグループの中の線を画面で見た位置で掴む() {
+        let mut editor = editor();
+        editor.cursor = Point::new(200.0, 120.0);
+        assert_eq!(editor.object_under_cursor(), Some(leaf_id(&editor, 1)));
+        // 回す前の位置 (横線) には何もない。
+        editor.cursor = Point::new(216.0, 104.0);
+        assert_eq!(editor.object_under_cursor(), None);
+    }
+
+    #[test]
+    fn wは葉だけをグループの中まで前順で辿りキャンバスの代表点へ着く() {
+        let mut editor = editor();
+        editor.cursor = Point::new(0.0, 0.0);
+        let mut landed = Vec::new();
+        for _ in 0..4 {
+            feed(&mut editor, "w");
+            landed.push(editor.cursor());
+        }
+        let expected = [
+            Point::new(40.0, 40.0),
+            Point::new(200.0, 104.0),
+            Point::new(248.0, 112.0),
+            Point::new(40.0, 400.0),
+        ];
+        for (got, want) in landed.iter().zip(expected) {
+            assert!(close(*got, want), "{landed:?}");
+        }
+        feed(&mut editor, "bb");
+        assert!(close(editor.cursor(), Point::new(200.0, 104.0)));
+        // 飛んだ先でそのまま掴める。
+        feed(&mut editor, "x");
+        assert_eq!(editor.document.leaf_count(), 3);
+    }
+
+    #[test]
+    fn 通過ルールはグループの中の図形にも画面の位置で効く() {
+        let mut editor = editor();
+        // 縦線 (x=200, y 104..136) を横切る。
+        editor.cursor = Point::new(184.0, 120.0);
+        feed(&mut editor, "v4l");
+        assert_eq!(editor.selection(), &[leaf_id(&editor, 1)]);
+        feed(&mut editor, "<Esc>");
+        // 矩形を囲む (完全包含は画面で見た外接矩形で決まる)。
+        editor.cursor = Point::new(224.0, 104.0);
+        feed(&mut editor, "<C-v>4l6j");
+        assert_eq!(editor.selection(), &[leaf_id(&editor, 2)]);
+    }
+
+    #[test]
+    fn 消すと親のグループの中から消えundoで同じ場所へ戻る() {
+        let mut editor = editor();
+        let (line, group) = (leaf_id(&editor, 1), group_id(&editor));
+        editor.cursor = Point::new(200.0, 120.0);
+        feed(&mut editor, "x");
+        assert_eq!(
+            editor.document.location(leaf_id(&editor, 1)),
+            Some((group, 0))
+        );
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.location(line), Some((group, 0)));
+        assert!(close(anchor(&editor, 1), Point::new(200.0, 104.0)));
+    }
+
+    #[test]
+    fn 子がすべて消えるとグループごと消えundoで変換ごと戻る() {
+        let mut editor = editor();
+        let group = group_id(&editor);
+        let before = crate::svg::to_svg(&editor.document);
+        // 縦線と矩形を囲んで消す。
+        editor.cursor = Point::new(184.0, 96.0);
+        feed(&mut editor, "<C-v>9l7jd");
+        assert_eq!(editor.document.leaf_count(), 2);
+        assert!(!editor.document.contains(group), "空のグループは残さない");
+        assert_eq!(layer(&editor).children.len(), 2);
+        feed(&mut editor, "u");
+        assert_eq!(crate::svg::to_svg(&editor.document), before);
+        feed(&mut editor, "<C-r>");
+        assert!(!editor.document.contains(group));
+    }
+
+    #[test]
+    fn グループの中の図形をmで動かすと画面の向きに動く() {
+        let mut editor = editor();
+        let group = group_id(&editor);
+        editor.cursor = Point::new(200.0, 120.0);
+        feed(&mut editor, "m3l");
+        // プレビューも画面の向き。
+        let shown: Vec<Point> = editor.visible_leaves().map(|leaf| leaf.anchor()).collect();
+        assert!(close(shown[1], Point::new(224.0, 104.0)), "{shown:?}");
+        feed(&mut editor, "<Esc>");
+        assert!(close(anchor(&editor, 1), Point::new(224.0, 104.0)));
+        assert!(close(editor.cursor(), Point::new(224.0, 120.0)));
+        // グループの中に留まる。
+        assert_eq!(
+            editor.document.location(leaf_id(&editor, 1)),
+            Some((group, 0))
+        );
+        feed(&mut editor, "u");
+        assert!(close(anchor(&editor, 1), Point::new(200.0, 104.0)));
+    }
+
+    #[test]
+    fn グループの中の矩形を回しても矩形のまま中心も動かない() {
+        let mut editor = editor();
+        let center = |editor: &Editor| {
+            editor
+                .document
+                .leaf(leaf_id(editor, 2))
+                .unwrap()
+                .bounding_box()
+                .center()
+        };
+        let before = center(&editor);
+        editor.cursor = Point::new(248.0, 112.0);
+        feed(&mut editor, "R30l<Esc>");
+        let object = editor.document.nth_leaf(2).unwrap();
+        let Shape::Rect(rect) = object.shape else {
+            panic!("矩形のまま: {:?}", object.shape);
+        };
+        // 内側の座標での回転は 30°。画面では 90° + 30°。
+        assert!(
+            (rect.rotation - 30f64.to_radians()).abs() < 1e-9,
+            "{rect:?}"
+        );
+        assert!(close(center(&editor), before));
+    }
+
+    #[test]
+    fn グループの中の図形を画面の軸に沿って拡大する() {
+        let mut editor = editor();
+        editor.cursor = Point::new(248.0, 112.0);
+        // 画面で横に2倍。内側では縦の辺 (画面の横) が伸びる。
+        feed(&mut editor, "S100l<Esc>");
+        let b = editor
+            .document
+            .leaf(leaf_id(&editor, 2))
+            .unwrap()
+            .bounding_box();
+        assert!(
+            (b.width() - 32.0).abs() < 1e-6 && (b.height() - 32.0).abs() < 1e-6,
+            "{b:?}"
+        );
+        assert!(matches!(
+            editor.document.nth_leaf(2).unwrap().shape,
+            Shape::Rect(_)
+        ));
+    }
+
+    #[test]
+    fn ヤンクしたグループの中の図形は画面で見た姿で今のレイヤーへ貼る() {
+        let mut editor = editor();
+        editor.cursor = Point::new(248.0, 112.0);
+        feed(&mut editor, "yy");
+        editor.cursor = Point::new(400.0, 304.0);
+        feed(&mut editor, "P");
+        assert_eq!(editor.document.leaf_count(), 5);
+        let pasted = editor.document.nth_leaf(4).unwrap();
+        // 今のレイヤーの直下に入り、回転を焼き込んだ矩形になる。
+        assert_eq!(
+            editor
+                .document
+                .location(pasted.id)
+                .map(|(parent, _)| parent),
+            Some(layer(&editor).id)
+        );
+        let Shape::Rect(rect) = pasted.shape else {
+            panic!("矩形のまま")
+        };
+        assert!((rect.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert!(close(anchor(&editor, 4), Point::new(400.0, 304.0)));
+        let b = editor.document.leaf(pasted.id).unwrap().bounding_box();
+        assert!((b.width() - 16.0).abs() < 1e-9 && (b.height() - 32.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 重なり順はグループの中だけで変える() {
+        let mut editor = editor();
+        let (line, rect, group) = (leaf_id(&editor, 1), leaf_id(&editor, 2), group_id(&editor));
+        editor.cursor = Point::new(200.0, 120.0);
+        feed(&mut editor, ">>");
+        assert_eq!(editor.document.location(line), Some((group, 1)));
+        assert_eq!(editor.document.location(rect), Some((group, 0)));
+        // グループの端で止まり、レイヤーの次の線は追い越さない。
+        feed(&mut editor, ">>");
+        assert_eq!(
+            editor.message().map(|m| m.text.as_str()),
+            Some("already at the front")
+        );
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.location(line), Some((group, 0)));
+        assert_eq!(
+            editor.document.location(group).map(|(p, _)| p),
+            Some(layer(&editor).id)
+        );
+        assert_ne!(editor.document.location(group).map(|(p, _)| p), Some(ROOT));
+    }
+
+    #[test]
+    fn 注目点はキャンバス座標で出る() {
+        let mut editor = editor();
+        editor.cursor = Point::new(248.0, 112.0);
+        feed(&mut editor, "F");
+        let points: Vec<Point> = editor.hints().unwrap().hints.iter().map(|h| h.at).collect();
+        assert!(close(points[0], Point::new(248.0, 112.0)), "{points:?}");
+        assert!(
+            close(points[8], Point::new(240.0, 128.0)),
+            "中心: {points:?}"
+        );
+    }
+
+    #[test]
+    fn 変換を持つレイヤーへ描いても描いた位置に残る() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="moved" transform="translate(40 8) rotate(90)"><path d="M0,0 L8,0"/></g>
+        </svg>"##;
+        let mut editor = Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            ..Editor::default()
+        };
+        editor.cursor = Point::new(400.0, 304.0);
+        feed(&mut editor, "iR4l2j<Space><Esc>");
+        let leaf = editor.document.leaves().nth(1).unwrap();
+        // 内側の座標へ移して入れるが、画面では描いたとおり。
+        let b = leaf.bounding_box();
+        assert!(
+            close(Point::new(b.x0, b.y0), Point::new(400.0, 304.0)),
+            "{b:?}"
+        );
+        assert!(
+            close(Point::new(b.x1, b.y1), Point::new(432.0, 320.0)),
+            "{b:?}"
+        );
+        assert!(matches!(leaf.object.shape, Shape::Rect(_)));
+        assert_ne!(leaf.object.bounding_box(), b, "内側の座標で持つ");
+        // ペーストも同じ。
+        feed(&mut editor, "yyP");
+        let pasted = editor.document.leaves().nth(2).unwrap();
+        assert_eq!(pasted.bounding_box().size(), b.size());
+    }
+
+    #[test]
+    fn 編集したものを書き出して開き直してもグループの中に残る() {
+        let mut editor = editor();
+        editor.cursor = Point::new(200.0, 120.0);
+        feed(&mut editor, "m2j<Esc>:fill #ff0000<CR>");
+        let written = crate::svg::to_svg(&editor.document);
+        let reread = crate::svg::from_svg(&written).unwrap();
+        assert_eq!(crate::svg::to_svg(&reread), written);
+        let anchors: Vec<Point> = reread.leaves().map(|leaf| leaf.anchor()).collect();
+        assert!(close(anchors[1], Point::new(200.0, 120.0)), "{anchors:?}");
+        assert!(
+            written.contains("<g transform=\"translate(200 104) rotate(90)\">"),
+            "{written}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    //! 当たり判定とヒントの計測 (§9 の性能)。
+    //! `cargo test --release -- --ignored --nocapture 当たり判定の時間` で走らせる。
+    use super::*;
+    use std::fmt::Write as _;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    /// 楕円を `count` 個、格子に並べた SVG。`groups` が 1 より大きければ、その数の
+    /// `<g>` に分けて入れ、それぞれ少し回して平行移動する (木の辿りと逆変換の分を測る)。
+    fn ellipses_svg(count: usize, groups: usize) -> String {
+        let mut svg = String::from(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4000\" height=\"4000\"><g id=\"layer0\">",
+        );
+        let per_group = count.div_ceil(groups.max(1));
+        for i in 0..count {
+            if groups > 1 && i % per_group == 0 {
+                if i > 0 {
+                    svg.push_str("</g>");
+                }
+                svg.push_str("<g transform=\"translate(8 8) rotate(3)\">");
+            }
+            let (x, y) = ((i % 70) as f64 * 56.0 + 40.0, (i / 70) as f64 * 48.0 + 40.0);
+            write!(
+                svg,
+                "<ellipse cx=\"{x}\" cy=\"{y}\" rx=\"20\" ry=\"12\" stroke=\"#000000\"/>"
+            )
+            .unwrap();
+        }
+        if groups > 1 {
+            svg.push_str("</g>");
+        }
+        svg.push_str("</g></svg>");
+        svg
+    }
+
+    /// 頂点 `vertices` 個のジグザグのパスを `count` 個並べた SVG。
+    fn paths_svg(count: usize, vertices: usize) -> String {
+        let mut svg = String::from(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4000\" height=\"4000\"><g id=\"layer0\">",
+        );
+        for i in 0..count {
+            let (x0, y0) = ((i % 40) as f64 * 96.0 + 16.0, (i / 40) as f64 * 96.0 + 16.0);
+            let mut d = format!("M{x0},{y0}");
+            for v in 1..vertices {
+                let x = x0 + 64.0 * v as f64 / vertices as f64;
+                let y = y0 + if v % 2 == 0 { 0.0 } else { 16.0 };
+                write!(d, " L{x},{y}").unwrap();
+            }
+            write!(svg, "<path d=\"{d}\" stroke=\"#000000\"/>").unwrap();
+        }
+        svg.push_str("</g></svg>");
+        svg
+    }
+
+    fn editor_of(svg: &str) -> Editor {
+        Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            ..Editor::default()
+        }
+    }
+
+    fn per_call(label: &str, rounds: u32, mut f: impl FnMut()) {
+        f();
+        let t = Instant::now();
+        for _ in 0..rounds {
+            f();
+        }
+        let us = t.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+        println!("{label}: {us:.1}µs");
+    }
+
+    #[test]
+    #[ignore = "計測用。release で手で走らせる"]
+    fn 当たり判定の時間() {
+        for (label, groups) in [("平ら", 1), ("回したグループ 50 個", 50)] {
+            for count in [1000, 5000] {
+                let mut editor = editor_of(&ellipses_svg(count, groups));
+                let start = Point::new(1000.0, 1000.0);
+                per_call(&format!("楕円 {count} 個 ({label}) w 1回"), 200, || {
+                    editor.cursor = start;
+                    black_box(editor.run(Action::Move(Motion::NextObject(1)))).ok();
+                });
+                // `f` の中身。ラベルは 676 個までしか振れないので、代表点だけを測る。
+                per_call(
+                    &format!("楕円 {count} 個 ({label}) 代表点を全部"),
+                    200,
+                    || {
+                        let anchors: Vec<Point> =
+                            editor.document.leaves().map(|leaf| leaf.anchor()).collect();
+                        black_box(anchors);
+                    },
+                );
+            }
+        }
+        for vertices in [2, 20, 200] {
+            let mut editor = editor_of(&paths_svg(1000, vertices));
+            editor.cursor = Point::new(1000.0, 1000.0);
+            per_call(
+                &format!("パス 1000 個 頂点 {vertices} カーソル直下"),
+                200,
+                || {
+                    black_box(editor.object_under_cursor());
+                },
+            );
+        }
     }
 }

@@ -193,18 +193,11 @@ impl Editor {
         if shapes.is_empty() {
             return;
         }
-        // `append_placement` はドキュメントを変えないので、まとめて作ると全部が同じ
-        // 位置を指してしまう。並べる順に添字を振り直す。
-        let placements: Vec<Placement> = shapes
+        let nodes: Vec<Node> = shapes
             .into_iter()
-            .enumerate()
-            .map(|(i, shape)| {
-                let object = self.document.new_object(shape, self.default_style);
-                let mut placement = self.document.append_placement(object);
-                placement.index += i;
-                placement
-            })
+            .map(|shape| self.document.new_object(shape, self.default_style).into())
             .collect();
+        let placements = self.document.append_placements(nodes);
         self.history.push(
             EditCommand::new(CommandKind::Insert(placements)),
             &mut self.document,

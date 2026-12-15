@@ -50,7 +50,8 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - Lua の設定ファイルによるキー割り当て・既定値・ユーザー定義コマンド (下の「設定ファイル」)
 
 グループ化、曲線、画像、テキストはまだ無い。
-次はグループに取りかかり、そのあと画像、テキストの順に進める。
+グループは取りかかっている最中で、ドキュメントは木になった (SVG の `<g>` の入れ子と `transform` を読み書きできる)。束ねる・ほどく操作はまだ無い。
+そのあと画像、テキストの順に進める。
 マイルストーンの全体像と今後の課題は [vink-spec.md](vink-spec.md) の §7 と §8 を参照。
 
 ### 今動くキー
@@ -169,7 +170,9 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 これから描くものの色や線幅 (ペン) は `:set fill=` `:set stroke=` `:set strokewidth=` で変える。
 
 `:e` で読み込める SVG は素直なものに限られる。
-CSS による指定、`<use>` の展開、`transform` の連鎖、`<text>` や `<image>` には対応せず、読み取れない要素は飛ばす。
+CSS による指定、`<use>` の展開、`<text>` や `<image>` には対応せず、読み取れない要素は飛ばす。
+`<g>` の入れ子は入れ子のまま読み、線と塗りの属性は `<g>` から子へ継承する。
+`transform` は、グループでは平行移動と回転をグループが持ち、拡大縮小やせん断は中の図形の座標へ焼き込む。
 これは vink が図形を `<rect>` `<ellipse>` のまま往復させるために読み込みを自前で書いているためで、理由は [vink-spec.md](vink-spec.md) の §9「SVG 入出力」にある。
 
 ## 設定ファイル

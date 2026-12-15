@@ -2,14 +2,14 @@
 
 use super::*;
 
-/// ヤンクしたオブジェクトの控え。
+/// ヤンクしたものの控え。
 ///
-/// 位置は絶対座標のまま、z順に並べて保持する。`origin` はヤンクしたときのカーソルで、
-/// `p` の持ち手になる。絶対座標のまま持つので、どの持ち手で貼っても
-/// 複数オブジェクトの相対配置は保たれる (§4.1)。
+/// 祖先のグループの変換を焼き込んだキャンバス座標のまま、z順に並べて保持する。`origin` は
+/// ヤンクしたときのカーソルで、`p` の持ち手になる。絶対座標のまま持つので、どの持ち手で
+/// 貼っても複数オブジェクトの相対配置は保たれる (§4.1)。
 #[derive(Debug, Clone)]
 pub(super) struct Register {
-    pub(super) objects: Vec<Object>,
+    pub(super) nodes: Vec<Node>,
     pub(super) origin: Point,
 }
 
@@ -93,27 +93,27 @@ impl Editor {
 
     /// `>` / `<` — 対象を重なり順で `steps` 段だけ前 / 後ろへ動かす (§4.1)。
     ///
-    /// 並び替えは同じ親 (今はレイヤー) の中だけで行い、レイヤーはまたがない。端を越えたら
+    /// 並び替えは同じ親 (グループかレイヤー) の中だけで行い、親はまたがない。端を越えたら
     /// そこで止まる。対象どうしは追い越さないので、複数を動かしても互いの前後は保たれ、
     /// 先に端で止まったものの手前で次が止まる。1つも動かなければ履歴に積まない
     /// (積むと未保存扱いになる / §9)。
-    pub(super) fn restack(&mut self, targets: &[ZIndex], forward: bool, steps: u32) -> RunResult {
+    pub(super) fn restack(&mut self, targets: &[ObjectId], forward: bool, steps: u32) -> RunResult {
         let steps = usize::try_from(steps.max(1)).unwrap_or(usize::MAX);
         // 親ごとに (並び順, ID) を集める。
-        let mut by_parent: Vec<(usize, Vec<(usize, ObjectId)>)> = Vec::new();
-        for placement in self.placements_at(targets) {
-            let entry = (placement.index, placement.object.id);
-            match by_parent
-                .iter_mut()
-                .find(|(parent, _)| *parent == placement.layer)
-            {
+        let mut by_parent: Vec<(ObjectId, Vec<(usize, ObjectId)>)> = Vec::new();
+        for &id in targets {
+            let Some((parent, index)) = self.document.location(id) else {
+                continue;
+            };
+            let entry = (index, id);
+            match by_parent.iter_mut().find(|(p, _)| *p == parent) {
                 Some((_, members)) => members.push(entry),
-                None => by_parent.push((placement.layer, vec![entry])),
+                None => by_parent.push((parent, vec![entry])),
             }
         }
         let mut moves = Vec::new();
         for (parent, mut members) in by_parent {
-            let len = self.document.layers()[parent].objects.len();
+            let len = self.document.child_count(parent);
             if forward {
                 // 前にいるものから動かし、動いた先の1つ手前を次の上限にする。
                 members.sort_unstable_by_key(|&(index, _)| std::cmp::Reverse(index));
@@ -159,15 +159,10 @@ impl Editor {
         DONE
     }
 
-    pub(super) fn placements_at(&self, targets: &[ZIndex]) -> Vec<Placement> {
-        targets
-            .iter()
-            .filter_map(|&z| self.document.placement_at_z(z))
-            .collect()
-    }
-
-    pub(super) fn delete_at(&mut self, targets: &[ZIndex]) {
-        let placements = self.placements_at(targets);
+    /// 対象を消す。子がすべて消えるグループはグループごと消える
+    /// ([`Document::placements_for_delete`])。
+    pub(super) fn delete_at(&mut self, targets: &[ObjectId]) {
+        let placements = self.document.placements_for_delete(targets);
         if placements.is_empty() {
             return;
         }
@@ -181,14 +176,14 @@ impl Editor {
     ///
     /// §4.1 は「クリップボードへ」と書いているが、システムクリップボードとの連携は
     /// SVG 断片の受け渡し形式を決める必要があるので後回しにしてある (§9)。
-    pub(super) fn yank_at(&mut self, targets: &[ZIndex]) -> RunResult {
-        let objects: Vec<Object> = targets
+    pub(super) fn yank_at(&mut self, targets: &[ObjectId]) -> RunResult {
+        let nodes: Vec<Node> = targets
             .iter()
-            .filter_map(|&z| self.document.object_at_z(z).cloned())
+            .filter_map(|&id| self.document.canvas_node(id))
             .collect();
-        let count = objects.len();
+        let count = nodes.len();
         self.register = Some(Register {
-            objects,
+            nodes,
             origin: self.cursor,
         });
         info(format!("yanked {count} object(s)"))
@@ -213,22 +208,23 @@ impl Editor {
         let handle_point = match handle {
             PasteHandle::YankOrigin => register.origin,
             // 先頭は z順で最初のオブジェクト。レジスタは z順で詰めてある。
-            PasteHandle::Anchor => match register.objects.first() {
-                Some(object) => object.anchor(),
+            PasteHandle::Anchor => match register
+                .nodes
+                .first()
+                .and_then(|node| node.anchor(Affine::IDENTITY))
+            {
+                Some(anchor) => anchor,
                 None => return Err("register is empty".into()),
             },
         };
         let delta = self.cursor - handle_point;
 
-        let mut placements = Vec::new();
-        for (offset, source) in register.objects.iter().enumerate() {
-            let mut object = self.document.new_object(source.shape.clone(), source.style);
-            object.translate(delta);
-            let mut placement = self.document.append_placement(object);
-            // append_placement は挿入前の末尾を返すので、同時に足すぶんだけずらす。
-            placement.index += offset;
-            placements.push(placement);
+        let mut nodes = register.nodes;
+        for node in &mut nodes {
+            self.document.renumber(node);
+            node.translate(delta);
         }
+        let placements = self.document.append_placements(nodes);
         self.history.push(
             EditCommand::new(CommandKind::Insert(placements)),
             &mut self.document,
