@@ -11,28 +11,36 @@ use crate::document::ObjectId;
 /// ラベルに使う文字。home row を先に使い切る (§4.1)。
 const LABEL_ALPHABET: &[u8] = b"asdfghjklqwertyuiopzxcvbnm";
 
-/// この数までは1文字ラベルで足りる。
-const SINGLE_CHAR_LIMIT: usize = LABEL_ALPHABET.len();
-
 /// 候補の数だけラベルを作る。
 ///
-/// 候補が少なければ1文字、多ければ全部2文字にする。長さを混ぜると
-/// 「入力途中で確定できるか」が候補によって変わり、曖昧さが生まれるため (§5)。
+/// 長さは全部そろえ、候補が収まるいちばん短い長さにする。26個までは1文字、676 (26²) 個までは
+/// 2文字、それを超えたら3文字…。長さを混ぜると「入力途中で確定できるか」が候補によって
+/// 変わり、曖昧さが生まれるため (§5)。
 pub fn labels(count: usize) -> Vec<String> {
     if count == 0 {
         return Vec::new();
     }
-    let letter = |i: usize| LABEL_ALPHABET[i] as char;
-    if count <= SINGLE_CHAR_LIMIT {
-        return (0..count).map(|i| letter(i).to_string()).collect();
+    let base = LABEL_ALPHABET.len();
+    let mut len = 1;
+    let mut capacity = base;
+    while capacity < count {
+        len += 1;
+        capacity = capacity.saturating_mul(base);
     }
-    // 2文字。先頭の文字が同じものが並ぶように割り当てると、
+    // 26進数の各桁を文字にする。先頭の桁が同じものが並ぶように割り当てると、
     // 画面上で近い候補のラベルも近くなる。
     (0..count)
         .map(|i| {
-            let first = i / SINGLE_CHAR_LIMIT;
-            let second = i % SINGLE_CHAR_LIMIT;
-            format!("{}{}", letter(first), letter(second))
+            let mut digits = vec![0; len];
+            let mut rest = i;
+            for digit in digits.iter_mut().rev() {
+                *digit = rest % base;
+                rest /= base;
+            }
+            digits
+                .into_iter()
+                .map(|d| LABEL_ALPHABET[d] as char)
+                .collect()
         })
         .collect()
 }
@@ -141,6 +149,24 @@ mod tests {
         assert!(labels.iter().all(|l| l.chars().count() == 2));
         assert_eq!(labels[0], "aa");
         assert_eq!(labels[26], "sa", "27個目で先頭文字が繰り上がる");
+    }
+
+    #[test]
+    fn 二文字で足りなければ全部三文字ラベル() {
+        // 26² = 676 を超えると、以前は文字表の外を読んで落ちた。
+        let labels = labels(677);
+        assert!(labels.iter().all(|l| l.len() == 3));
+        assert_eq!(labels[0], "aaa");
+        assert_eq!(labels[676], "saa", "677個目で先頭文字が繰り上がる");
+        let unique: std::collections::HashSet<_> = labels.iter().collect();
+        assert_eq!(unique.len(), 677);
+    }
+
+    #[test]
+    fn ちょうど676個なら二文字のまま() {
+        let labels = labels(676);
+        assert!(labels.iter().all(|l| l.len() == 2));
+        assert_eq!(labels[675], "mm");
     }
 
     #[test]
