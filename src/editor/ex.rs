@@ -11,7 +11,7 @@ use peniko::Color;
 
 use super::{Action, CommandReturn, DONE, Editor, Error, ModeState, RunResult, TargetPolicy, info};
 use crate::cmdline::{self, ArgKind, Vocabulary};
-use crate::document::{Document, Object, StylePatch};
+use crate::document::{Document, Node, StylePatch};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
 use crate::input::{Display, TransformAmount, TransformVerb};
@@ -122,6 +122,19 @@ pub const EX_COMMANDS: &[ExCommand] = &[
         arg: ArgKind::Value,
         repeatable: false,
         run: |editor, arg| editor.resize_canvas(arg),
+    },
+    // グループ (§4.4)。既定のキーは無い。設定ファイルの `vink.map` で割り当てる。
+    ExCommand {
+        name: "group",
+        arg: ArgKind::None,
+        repeatable: true,
+        run: |editor, _| editor.group_targets(),
+    },
+    ExCommand {
+        name: "ungroup",
+        arg: ArgKind::None,
+        repeatable: true,
+        run: |editor, _| editor.ungroup_targets(),
     },
     // 数値指定の変形。基準点は対話版の大文字と同じく対象自身の中心。
     ExCommand {
@@ -482,20 +495,28 @@ impl Editor {
     /// 描いたばかりの図形を塗り替えてしまう (§9)。ペンは `:set` で変える。
     fn restyle(&mut self, patch: StylePatch) -> RunResult {
         let targets = self.resolve(TargetPolicy::Implicit)?;
-        let before: Vec<Object> = targets
+        // グループを指していれば、中のオブジェクトすべてに当てる。
+        let targets = self.document.outermost(&targets);
+        let before: Vec<Node> = targets
             .iter()
-            .filter_map(|&id| self.document.object_by_id(id).cloned())
+            .filter_map(|&id| self.document.node(id).cloned())
             .collect();
-        let after: Vec<Object> = before
+        let mut changed = false;
+        let after: Vec<Node> = before
             .iter()
-            .map(|object| Object {
-                style: patch.apply(object.style),
-                ..object.clone()
+            .map(|node| {
+                let mut node = node.clone();
+                node.for_each_object(&mut |object| {
+                    let style = patch.apply(object.style);
+                    changed |= style != object.style;
+                    object.style = style;
+                });
+                node
             })
             .collect();
         self.consume_selection();
         // 何も変わらないなら履歴に積まない。積むと未保存扱いになる (§9)。
-        if before.iter().zip(&after).all(|(b, a)| b.style == a.style) {
+        if !changed {
             return DONE;
         }
         self.history.push(

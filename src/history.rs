@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use kurbo::Size;
 
-use crate::document::{Document, Object, Placement, Reposition};
+use crate::document::{self, Document, Placement, Reposition};
 
 /// 編集の単位 (§3.1)。適用と逆適用ができる。
 #[allow(dead_code, reason = "timestamp を読むのは履歴リプレイ (§8) から")]
@@ -76,9 +76,12 @@ pub enum CommandKind {
     /// 変える前と後のスナップショットを ObjectId で差し替えるだけなので、逆適用は
     /// 必ず元の姿に戻る。逆行列で戻す形だと、倍率 0 で特異になり、せん断でパスへ
     /// 降格した矩形も矩形へ戻らない (§9)。並び順は変えない。
+    ///
+    /// 差し替えるのは節 (オブジェクトかグループ) で、グループは子ごと差し替わる。グループの
+    /// 移動や回転は変換だけが、拡大縮小は子の座標が変わる (§9)。
     Replace {
-        before: Vec<Object>,
-        after: Vec<Object>,
+        before: Vec<document::Node>,
+        after: Vec<document::Node>,
     },
     /// 同じ親の中での並び替え (§4.1 の `>` `<`)。z順が変わる。
     ///
@@ -94,9 +97,9 @@ pub enum CommandKind {
     Group(Vec<Command>),
 }
 
-fn replace_all(document: &mut Document, objects: &[Object]) {
-    for object in objects {
-        document.replace_object(object);
+fn replace_all(document: &mut Document, nodes: &[document::Node]) {
+    for node in nodes {
+        document.replace_node(node);
     }
 }
 
@@ -482,8 +485,8 @@ mod tests {
         after.shape = Shape::rect(kurbo::Rect::new(5.0, 5.0, 5.0, 5.0));
         history.push(
             Command::new(CommandKind::Replace {
-                before: vec![before.clone()],
-                after: vec![after.clone()],
+                before: vec![before.clone().into()],
+                after: vec![after.clone().into()],
             }),
             &mut document,
         );

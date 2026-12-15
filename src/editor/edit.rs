@@ -177,7 +177,10 @@ impl Editor {
     /// §4.1 は「クリップボードへ」と書いているが、システムクリップボードとの連携は
     /// SVG 断片の受け渡し形式を決める必要があるので後回しにしてある (§9)。
     pub(super) fn yank_at(&mut self, targets: &[ObjectId]) -> RunResult {
-        let nodes: Vec<Node> = targets
+        // グループとその中身を一緒に選んでいたら、グループだけを控える (中身が二重にならない)。
+        let nodes: Vec<Node> = self
+            .document
+            .outermost(targets)
             .iter()
             .filter_map(|&id| self.document.canvas_node(id))
             .collect();
@@ -187,6 +190,72 @@ impl Editor {
             origin: self.cursor,
         });
         info(format!("yanked {count} object(s)"))
+    }
+
+    /// `ids` を、それらの共通の親の中で新しいグループに束ねる (`:group` と作図のまとめ)。
+    ///
+    /// 取り除いてから入れる2つの編集を1つのコマンドにまとめる。undo はグループを抜いて
+    /// 元の居場所へ戻す ([`Document::grouping`])。
+    pub(super) fn group_objects(&mut self, ids: &[ObjectId]) -> Result<ObjectId, Error> {
+        let (removals, placement) = self.document.grouping(ids)?;
+        let group = placement.node.id();
+        self.history.push(
+            EditCommand::new(CommandKind::Group(vec![
+                EditCommand::new(CommandKind::Delete(removals)),
+                EditCommand::new(CommandKind::Insert(vec![placement])),
+            ])),
+            &mut self.document,
+        );
+        Ok(group)
+    }
+
+    /// `:group` — 暗黙の対象 (§3.2) を1つのグループに束ねる (§4.4)。
+    pub(super) fn group_targets(&mut self) -> RunResult {
+        let targets = self.resolve(TargetPolicy::Implicit)?;
+        self.group_objects(&targets)?;
+        self.consume_selection();
+        DONE
+    }
+
+    /// `:ungroup` — 暗黙の対象のグループをほどき、子を親へ戻す (§4.4)。
+    ///
+    /// 対象がグループならそれを、グループの中のオブジェクトならそれを囲むいちばん内側の
+    /// グループをほどく (ノーマルから打てば、カーソル直下の `ag` と同じもの)。図形は画面の上で
+    /// 動かない。全体で1つの undo 単位。
+    pub(super) fn ungroup_targets(&mut self) -> RunResult {
+        let targets = self.resolve(TargetPolicy::Implicit)?;
+        let mut groups: Vec<ObjectId> = Vec::new();
+        for id in targets {
+            let group = match self.document.node(id) {
+                Some(Node::Group(_)) => Some(id),
+                _ => self.document.enclosing_groups(id).first().copied(),
+            };
+            if let Some(group) = group
+                && !groups.contains(&group)
+            {
+                groups.push(group);
+            }
+        }
+        if groups.is_empty() {
+            return Err("not in a group".into());
+        }
+        // 外側から順にほどく。内側のグループは外側をほどいたあとも同じ ID で見つかる。
+        let groups = self.document.in_z_order(&groups);
+        self.consume_selection();
+        self.history.begin_group();
+        for group in groups {
+            if let Some((removal, children)) = self.document.ungrouping(group) {
+                self.history.push(
+                    EditCommand::new(CommandKind::Group(vec![
+                        EditCommand::new(CommandKind::Delete(vec![removal])),
+                        EditCommand::new(CommandKind::Insert(children)),
+                    ])),
+                    &mut self.document,
+                );
+            }
+        }
+        self.history.end_group();
+        DONE
     }
 
     /// `x` — カーソル直下のオブジェクトを削除する (`d` の短縮 / §4.1)。

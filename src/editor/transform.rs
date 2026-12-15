@@ -25,22 +25,23 @@ fn step_scale(current: f64, delta: f64) -> f64 {
 
 /// 変形の実行中だけ存在する状態 (§4.1 の `m` `s` `r` `S` `R`)。
 ///
-/// 確定するまでドキュメントには触らない。変形後の姿は `previews` に持ち、描画は
-/// ドキュメントの同じ ID のオブジェクトの代わりにそれを見せる (オーバーレイ)。
+/// 確定するまでドキュメントには触らない。変形後の姿はドキュメントの複製 `preview` に
+/// 書き込み、描画は変形中だけそちらを見せる (オーバーレイ)。対象はオブジェクトでも
+/// グループでもよい。
 /// 確定すると、変形前と変形後のスナップショットを1つの差し替えとして履歴に積む。
 #[derive(Debug, Clone)]
 pub(super) struct PendingTransform {
     pub(super) verb: TransformVerb,
     /// 変形の基準点。小文字はカーソル、大文字は対象自身の中心 (§4.1)。
     pub(super) pivot: Point,
-    /// 変形前の姿。プレビューの作り直しと、履歴の「変える前」に使う。形は自分の座標系
-    /// (親のグループの内側) のまま持つ。
-    pub(super) originals: Vec<Object>,
-    /// `originals` のそれぞれについて、自分の座標系からキャンバス座標への変換。
+    /// 変形前の姿 (オブジェクトかグループ)。プレビューの作り直しと、履歴の「変える前」に
+    /// 使う。親の座標系のまま持つ。
+    pub(super) originals: Vec<Node>,
+    /// `originals` のそれぞれについて、親の座標系からキャンバス座標への変換。
     /// 変形はキャンバス座標で指定するので、掛ける前にこれで内側の座標へ翻訳する。
     pub(super) worlds: Vec<Affine>,
-    /// いまの量を掛けた姿。描画と、履歴の「変えた後」に使う。
-    pub(super) previews: Vec<Object>,
+    /// いまの量を掛けた姿を書き込んだ、ドキュメントの複製。描画だけに使う。
+    pub(super) preview: Box<Document>,
     /// 開始時のカーソル。`m` はここから量だけ動いた位置へカーソルを運ぶ。
     pub(super) origin_cursor: Point,
     /// いまの量。
@@ -72,19 +73,22 @@ impl PendingTransform {
     /// 変形はキャンバス座標で決まるので、グループの中のオブジェクトにはグループの内側の
     /// 座標へ翻訳して掛ける (`world⁻¹ · 変形 · world`)。グループの変換は剛体なので、画面上の
     /// 回転は内側でも回転、画面上の軸に沿った拡大は内側では回した軸に沿った拡大になる。
-    fn transformed(&self) -> Vec<Object> {
+    ///
+    /// グループは剛体の部分 (`m` `r`) を自分の変換に取り込み、拡大縮小 (`s`) は子の座標へ
+    /// 焼き込む ([`Node::transform_by`])。
+    fn transformed(&self) -> Vec<Node> {
         let affine = self.affine();
         self.originals
             .iter()
             .zip(&self.worlds)
             .map(|(source, &world)| {
-                let mut object = source.clone();
+                let mut node = source.clone();
                 if world == Affine::IDENTITY {
-                    object.apply_affine(affine);
+                    node.transform_by(affine);
                 } else {
-                    object.apply_affine(world.inverse() * affine * world);
+                    node.transform_by(world.inverse() * affine * world);
                 }
-                object
+                node
             })
             .collect()
     }
@@ -118,29 +122,33 @@ impl Editor {
     /// 量を指定できる (§4.1)。対象が無ければエラーにし、モードも選択もそのまま残す。
     pub(super) fn start_transform(&mut self, verb: TransformVerb) -> Result<(), Error> {
         let targets = self.resolve(TargetPolicy::Implicit)?;
-        let leaves: Vec<_> = targets
-            .iter()
-            .filter_map(|&id| self.document.leaf(id))
-            .collect();
+        // グループとその中身を一緒に選んでいたら、グループだけを動かす (二重に掛けない)。
+        let targets = self.document.outermost(&targets);
         // 大文字は対象自身の中心、小文字はカーソルを基準点にする (§4.1)。中心は画面で見た
         // 外接矩形 (キャンバス座標) から取る。
         let pivot = if verb.pivots_at_center() {
-            let bounds = leaves
+            let bounds = targets
                 .iter()
-                .map(|leaf| leaf.bounding_box())
+                .filter_map(|&id| self.document.bounding_box(id))
                 .reduce(|a, b| a.union(b))
                 .unwrap_or_default();
             Point::new((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0)
         } else {
             self.cursor
         };
-        let originals: Vec<Object> = leaves.iter().map(|leaf| leaf.object.clone()).collect();
-        let worlds: Vec<Affine> = leaves.iter().map(Leaf::world).collect();
+        let originals: Vec<Node> = targets
+            .iter()
+            .filter_map(|&id| self.document.node(id).cloned())
+            .collect();
+        let worlds: Vec<Affine> = targets
+            .iter()
+            .filter_map(|&id| self.document.parent_world(id))
+            .collect();
         self.consume_selection();
         self.state = ModeState::Transform(PendingTransform {
             verb,
             pivot,
-            previews: originals.clone(),
+            preview: Box::new(self.document.clone()),
             originals,
             worlds,
             origin_cursor: self.cursor,
@@ -227,7 +235,9 @@ impl Editor {
         let Some(pending) = self.transform_mut() else {
             return;
         };
-        pending.previews = pending.transformed();
+        for node in pending.transformed() {
+            pending.preview.replace_node(&node);
+        }
         // `m` は「掴んで運ぶ」ので、対象と一緒にカーソルも動く (§9)。
         if pending.verb == TransformVerb::Move {
             let to = pending.origin_cursor + pending.amount.delta;
@@ -268,17 +278,12 @@ impl Editor {
 
     /// 描画する葉を z順に並べたもの。キャンバス座標への変換が付いてくる。
     ///
-    /// 変形中は、対象をドキュメントの姿ではなくプレビューの姿で返す。ドキュメントは
-    /// 確定するまで変形前のまま (§9)。プレビューは同じ居場所の中身だけを差し替える。
-    pub fn visible_leaves(&self) -> impl Iterator<Item = Leaf<'_>> {
-        let previews: &[Object] = self
-            .transform()
-            .map_or(&[], |pending| pending.previews.as_slice());
-        self.document.leaves().map(move |leaf| {
-            match previews.iter().find(|preview| preview.id == leaf.id()) {
-                Some(preview) => leaf.with_object(preview),
-                None => leaf,
-            }
-        })
+    /// 変形中は、ドキュメントではなくプレビューを書き込んだ複製から返す。ドキュメントは
+    /// 確定するまで変形前のまま (§9)。
+    pub fn visible_leaves(&self) -> Leaves<'_> {
+        match self.transform() {
+            Some(pending) => pending.preview.leaves(),
+            None => self.document.leaves(),
+        }
     }
 }

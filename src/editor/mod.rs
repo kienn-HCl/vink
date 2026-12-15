@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
 
 use crate::cmdline::CommandLine;
-use crate::document::{Document, Leaf, Node, Object, ObjectId, Reposition, Shape, Style};
+use crate::document::{Document, Leaves, Node, ObjectId, Reposition, Shape, Style};
 use crate::hint::{HintOutcome, HintState, HintTarget};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
@@ -496,6 +496,7 @@ impl Editor {
             SimpleAction::FinishAndContinue => self.finish_and_continue(),
             SimpleAction::SetDrawKind(kind) => self.set_draw_kind(kind),
             SimpleAction::Undo => return self.undo(),
+            SimpleAction::SelectGroup => return self.select_group(count),
             SimpleAction::Redo => return self.redo(),
             // ドキュメントを変える単発の編集は `.` の対象になる (§4.1)。
             SimpleAction::DeleteUnderCursor => {

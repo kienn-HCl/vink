@@ -340,12 +340,13 @@ impl Painter {
             );
         }
         for id in editor.selection() {
-            let Some(leaf) = editor.document.leaf(*id) else {
+            // グループは中の葉すべてを囲む。
+            let Some(bounds) = editor.document.bounding_box(*id) else {
                 continue;
             };
             // 枠は図形に密着させず、線の太さぶん外へ広げて見分けやすくする。画面で見た
             // 外接矩形 (キャンバス座標) に掛ける。
-            let bounds = leaf.bounding_box().inflate(4.0, 4.0);
+            let bounds = bounds.inflate(4.0, 4.0);
             frame.stroke(&stroke, transform, self.theme.selection, &bounds);
         }
         if let Some(rect) = editor.visual_rect() {
@@ -562,6 +563,12 @@ impl Painter {
         // 倍率は等倍でないときだけ出す (§6)。
         if let Some(zoom) = zoom_label(editor.view.zoom()) {
             put(&format!(" | {zoom}"), self.theme.status_info);
+        }
+        // カーソル直下の図形がグループの中にあれば、何段の中かを出す (§6)。`ag` が効く手がかり。
+        match editor.group_depth_at_cursor() {
+            0 => {}
+            1 => put(" | group", self.theme.status_foreground),
+            depth => put(&format!(" | group {depth}"), self.theme.status_foreground),
         }
         // 選択数は選んでいるときだけ出す (§6)。
         let selected = editor.selection().len();
