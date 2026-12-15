@@ -1,6 +1,7 @@
 //! ドローモード (§4.2)。確定した点の列から図形を組み立てる。
 
 use super::*;
+use crate::history::HistoryMark;
 
 /// ドローモード中だけ存在する状態 (§4.2、頂点方式)。
 ///
@@ -24,6 +25,9 @@ pub(super) struct DrawState {
     /// `o` で入った作図で、まだ新しいレイヤーを作っていない。最初に何かを確定するときに
     /// 作る。何も描かずに抜ければ、空のレイヤーは残らない (§4.2)。
     pub(super) open_layer: bool,
+    /// `i` (または `o`) を押したときの履歴の位置。`ESC` で、ここから後の編集を1つの
+    /// undo 単位にまとめる (§4.2。vim の挿入と同じ)。
+    pub(super) undo_mark: HistoryMark,
 }
 
 /// 2点を対角とする外接矩形から図形を作る。潰れているあいだは `None`。
@@ -45,13 +49,14 @@ pub(super) fn shape_between(kind: DrawKind, from: Point, to: Point) -> Option<Sh
 }
 
 impl DrawState {
-    fn new(start: Point) -> Self {
+    fn new(start: Point, undo_mark: HistoryMark) -> Self {
         Self {
             points: vec![start],
             steps: Vec::new(),
             kind: DrawKind::Path,
             made: Vec::new(),
             open_layer: false,
+            undo_mark,
         }
     }
 
@@ -133,14 +138,14 @@ impl Editor {
 
     /// `i` — カーソル位置を最初の確定点として描き始める。
     pub(super) fn start_path(&mut self) {
-        self.state = ModeState::Draw(DrawState::new(self.cursor));
+        self.state = ModeState::Draw(DrawState::new(self.cursor, self.history.mark()));
     }
 
     /// `o` — 新しいレイヤーを作ってそこから描き始める (§4.2)。
     ///
     /// レイヤーは今のレイヤーのすぐ上に、最初に何かを確定したときに作る。
     pub(super) fn start_path_on_new_layer(&mut self) {
-        let mut draw = DrawState::new(self.cursor);
+        let mut draw = DrawState::new(self.cursor, self.history.mark());
         draw.open_layer = true;
         self.state = ModeState::Draw(draw);
     }
@@ -237,8 +242,8 @@ impl Editor {
     /// `ESC` — 確定してノーマルモードへ戻る。未確定の候補は破棄する。
     ///
     /// `i` からの一回の作図で2つ以上できていれば、1つのグループに束ねる (§4.2)。1つなら
-    /// 素の図形のまま。最後の区切りの確定と束ねるのを1つの undo 単位にするので、`u` 1回で
-    /// `ESC` を押す前 (最後の区切りを描く前) の状態に戻る。
+    /// 素の図形のまま。`i` から `ESC` までの編集 (区切りごとの確定と束ねること) を1つの
+    /// undo 単位にまとめるので、`u` 1回で作図を始める前に戻る (vim の挿入と同じ)。
     pub(super) fn finish_path(&mut self) {
         let Some(mut draw) = self.take_draw() else {
             return;
@@ -253,6 +258,7 @@ impl Editor {
             let _ = self.group_objects(&made);
         }
         self.history.end_group();
+        self.history.squash_since(draw.undo_mark);
     }
 
     /// `Enter` — ここで区切る。候補を捨て、カーソル位置を新しい確定点にする。
@@ -273,6 +279,7 @@ impl Editor {
         if let Some(next) = self.draw_mut() {
             next.made = made;
             next.open_layer = draw.open_layer;
+            next.undo_mark = draw.undo_mark;
         }
     }
 }
