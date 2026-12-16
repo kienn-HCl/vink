@@ -1862,7 +1862,10 @@ mod basics {
         let mut editor = editor_at(96.0, 96.0);
         feed(&mut editor, ":set stroke=#ff0000<CR>:set strokewidth=4<CR>");
         feed(&mut editor, ":set fill=#00ff00<CR>");
-        assert_eq!(editor.default_style.stroke, Color::from_rgb8(255, 0, 0));
+        assert_eq!(
+            editor.default_style.stroke,
+            Some(Color::from_rgb8(255, 0, 0))
+        );
         assert_eq!(editor.default_style.stroke_width, 4.0);
         assert_eq!(editor.default_style.fill, Some(Color::from_rgb8(0, 255, 0)));
         assert!(!editor.is_modified(), "ペンはドキュメントの編集ではない");
@@ -1870,7 +1873,7 @@ mod basics {
         // 以後に描くものへ効く
         feed(&mut editor, "il<Space><Esc>");
         let style = editor.document.nth_leaf(0).unwrap().style;
-        assert_eq!(style.stroke, Color::from_rgb8(255, 0, 0));
+        assert_eq!(style.stroke, Some(Color::from_rgb8(255, 0, 0)));
         assert_eq!(style.stroke_width, 4.0);
         assert_eq!(style.fill, Some(Color::from_rgb8(0, 255, 0)));
 
@@ -1899,11 +1902,30 @@ mod basics {
     }
 
     #[test]
+    fn 線もnoneで無しにできる() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, ":set stroke=none<CR>");
+        assert_eq!(editor.default_style.stroke, None);
+        feed(
+            &mut editor,
+            ":set fill=#ff0000<CR>i2l2j<Space>R2l2j<Space><Esc>",
+        );
+        assert_eq!(editor.document.nth_leaf(0).unwrap().style.stroke, None);
+        // 既にあるものは :stroke で。色を戻せば線が付く。
+        feed(&mut editor, "gg0w:stroke #00ff00 3<CR>");
+        let style = editor.document.nth_leaf(0).unwrap().style;
+        assert_eq!(style.stroke, Some(Color::from_rgb8(0, 255, 0)));
+        assert_eq!(style.stroke_width, 3.0);
+        feed(&mut editor, ":stroke none<CR>");
+        assert_eq!(editor.document.nth_leaf(0).unwrap().style.stroke, None);
+    }
+
+    #[test]
     fn ペンの不正な値はエラーになる() {
         let mut editor = editor_at(96.0, 96.0);
         for bad in [
             ":set fill=red<CR>",
-            ":set stroke=none<CR>",
+            ":set stroke=red<CR>",
             ":set strokewidth=0<CR>",
             ":set strokewidth=abc<CR>",
         ] {
@@ -1964,8 +1986,8 @@ mod basics {
         feed(&mut editor, ":stroke #ff0000<CR>");
         let styles: Vec<Style> = editor.document.objects().map(|o| o.style).collect();
         let red = Color::from_rgb8(255, 0, 0);
-        assert_eq!(styles[0].stroke, red);
-        assert_eq!(styles[1].stroke, red);
+        assert_eq!(styles[0].stroke, Some(red));
+        assert_eq!(styles[1].stroke, Some(red));
         assert_eq!(styles[0].stroke_width, 2.0, "線幅は各自のまま");
         assert_eq!(styles[1].stroke_width, 6.0, "線幅は各自のまま");
         assert_eq!(styles[0].fill, None, "塗りは各自のまま");
@@ -2413,7 +2435,7 @@ mod ex_repeat_tests {
         let mut editor = editor_with_rects(2);
         feed(&mut editor, ":stroke #00ff00 5<CR>w.");
         let style = editor.document.nth_leaf(1).unwrap().style;
-        assert_eq!(style.stroke, GREEN);
+        assert_eq!(style.stroke, Some(GREEN));
         assert_eq!(style.stroke_width, 5.0);
     }
 

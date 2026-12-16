@@ -142,9 +142,9 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 | `:q` / `:q!` | 終了 / 未保存の変更を破棄して終了 |
 | `:wq` | 保存して終了 |
 | `:fill #RRGGBB` / `:fill none` | 対象の塗りを指定 / 塗りなし |
-| `:stroke #RRGGBB [幅]` | 対象の線の色と幅を指定 |
+| `:stroke #RRGGBB [幅]` / `:stroke none` | 対象の線の色と幅を指定 / 線なし |
 | `:set fill=#RRGGBB` / `fill=none` | 以後に描くものの塗り |
-| `:set stroke=#RRGGBB` / `strokewidth=N` | 以後に描くものの線の色 / 線幅 |
+| `:set stroke=#RRGGBB` / `stroke=none` / `strokewidth=N` | 以後に描くものの線の色 / 線なし / 線幅 |
 | `:set gridwidth=N` | グリッド幅を変える |
 | `:set ruler` / `noruler` / `ruler!` | カーソルからの相対目盛りの表示 |
 | `:set grid` / `nogrid` / `grid!` | グリッド線の表示 |
@@ -177,7 +177,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 これから描くものの色や線幅 (ペン) は `:set fill=` `:set stroke=` `:set strokewidth=` で変える。
 
 `:e` で読み込める SVG は素直なものに限られる。
-CSS による指定、`<use>` の展開、`<text>` や `<image>` には対応せず、読み取れない要素は飛ばす。
+`style` 属性の線と塗り (`style="fill:...;stroke:..."`) は読むが、CSS のスタイルシート (`<style>` 要素やクラス指定)、`<use>` の展開、`<text>` や `<image>` には対応せず、読み取れない要素は飛ばす。
 `<g>` の入れ子は入れ子のまま読み、線と塗りの属性は `<g>` から子へ継承する。
 `transform` は、グループでは平行移動と回転をグループが持ち、拡大縮小やせん断は中の図形の座標へ焼き込む。
 これは vink が図形を `<rect>` `<ellipse>` のまま往復させるために読み込みを自前で書いているためで、理由は [vink-spec.md](vink-spec.md) の §9「SVG 入出力」にある。

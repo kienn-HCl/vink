@@ -90,7 +90,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 - **M6 (仕上げ) 完了** — `gv`、スタイル指定 (`:fill` `:stroke`)、SVG 読み込み
   (`:e` `:e!` `:enew`)、図形挿入。矩形と楕円はパスに畳まず `Shape::Rect` /
   `Shape::Ellipse` として保持し、SVG へ `<rect>` `<ellipse>` として書き出す。
-  読み込みは usvg ではなく自前 (roxmltree + `BezPath::from_svg`) —
+  読み込みは usvg ではなく自前 (roxmltree + `BezPath::from_svg`、色と塗りの値は svgtypes) —
   理由は仕様書 §9 の「SVG 入出力」。
 - **M7 (操作の詰め) 完了** — 変形の確定を `ESC` へ (取り消しは `u`)。矩形も回転を
   持ち `<rect transform="rotate(...)">` として出る。代表点は式で出す。

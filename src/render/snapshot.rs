@@ -143,7 +143,7 @@ fn 回したグループの中を描く() {
         <g transform="translate(400 304) rotate(30)">
           <rect x="0" y="0" width="64" height="32" fill="#88aaee" stroke="#000000" stroke-width="2"/>
           <g transform="rotate(-60)">
-            <ellipse cx="80" cy="0" rx="24" ry="12" stroke="#cc3333" stroke-width="3"/>
+            <ellipse cx="80" cy="0" rx="24" ry="12" fill="none" stroke="#cc3333" stroke-width="3"/>
           </g>
         </g>
       </g>

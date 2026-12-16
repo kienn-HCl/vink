@@ -34,7 +34,8 @@ pub struct ObjectId(pub u64);
 /// 線と塗りの指定。`:stroke` `:fill` で変更する (§4.4)。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Style {
-    pub stroke: Color,
+    /// `None` は線なし (`stroke="none"`)。塗りと同じ形。
+    pub stroke: Option<Color>,
     pub stroke_width: f64,
     pub fill: Option<Color>,
 }
@@ -42,7 +43,7 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
-            stroke: Color::BLACK,
+            stroke: Some(Color::BLACK),
             stroke_width: 2.0,
             fill: None,
         }
@@ -55,7 +56,8 @@ impl Default for Style {
 /// 線の色だけを変えたつもりで線幅や塗りまで揃ってしまうことがない。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct StylePatch {
-    pub stroke: Option<Color>,
+    /// 外側の `None` は「変えない」、`Some(None)` は「線なしにする」。
+    pub stroke: Option<Option<Color>>,
     pub stroke_width: Option<f64>,
     /// 外側の `None` は「変えない」、`Some(None)` は「塗りなしにする」。
     pub fill: Option<Option<Color>>,

@@ -364,12 +364,9 @@ impl Painter {
         if let Some(fill) = style.fill {
             frame.fill(transform, fill, shape);
         }
-        frame.stroke(
-            &Stroke::new(style.stroke_width),
-            transform,
-            style.stroke,
-            shape,
-        );
+        if let Some(stroke) = style.stroke {
+            frame.stroke(&Stroke::new(style.stroke_width), transform, stroke, shape);
+        }
     }
 
     /// コマンドラインの補完候補を、縦に並べたポップアップで出す (§6)。

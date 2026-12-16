@@ -191,14 +191,14 @@ const VALUE_SETTINGS: &[ValueSetting] = &[
     ValueSetting {
         name: "fill",
         set: |editor, value| {
-            editor.default_style.fill = parse_fill(value).ok_or_else(|| bad_color(value))?;
+            editor.default_style.fill = parse_paint(value).ok_or_else(|| bad_color(value))?;
             DONE
         },
     },
     ValueSetting {
         name: "stroke",
         set: |editor, value| {
-            editor.default_style.stroke = parse_color(value).ok_or_else(|| bad_color(value))?;
+            editor.default_style.stroke = parse_paint(value).ok_or_else(|| bad_color(value))?;
             DONE
         },
     },
@@ -385,7 +385,7 @@ impl Editor {
     ///
     /// ドキュメントの編集ではないので履歴には積まない (vim の `:set` も undo できない)。
     fn set_option(&mut self, argument: Option<&str>) -> RunResult {
-        const USAGE: &str = "usage: :set gridwidth=N | fill=#RRGGBB|none | stroke=#RRGGBB \
+        const USAGE: &str = "usage: :set gridwidth=N | fill=#RRGGBB|none | stroke=#RRGGBB|none \
                              | strokewidth=N | [no]grid[!] | [no]ruler[!]";
         let argument = argument.ok_or(USAGE)?;
         if let Some((name, value)) = argument.split_once('=') {
@@ -469,20 +469,20 @@ impl Editor {
     /// `:fill #RRGGBB` / `:fill none` — 対象の塗り (§4.4)。
     fn set_fill(&mut self, argument: Option<&str>) -> RunResult {
         let argument = argument.ok_or("usage: :fill #RRGGBB | :fill none")?;
-        let fill = parse_fill(argument).ok_or_else(|| bad_color(argument))?;
+        let fill = parse_paint(argument).ok_or_else(|| bad_color(argument))?;
         self.restyle(StylePatch {
             fill: Some(fill),
             ..StylePatch::default()
         })
     }
 
-    /// `:stroke #RRGGBB [width]` — 対象の線 (§4.4)。
+    /// `:stroke #RRGGBB [width]` / `:stroke none` — 対象の線 (§4.4)。
     fn set_stroke(&mut self, argument: Option<&str>) -> RunResult {
-        let argument = argument.ok_or("usage: :stroke #RRGGBB [width]")?;
+        let argument = argument.ok_or("usage: :stroke #RRGGBB [width] | :stroke none")?;
         let mut parts = argument.split_whitespace();
         let color = parts
             .next()
-            .and_then(parse_color)
+            .and_then(parse_paint)
             .ok_or_else(|| bad_color(argument))?;
         let width = match parts.next() {
             Some(text) => Some(
@@ -632,8 +632,8 @@ fn parse_positive(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| *v > 0.0)
 }
 
-/// 塗りの指定を読む。`none` は塗りなし (§4.4)。読めなければ `None`。
-fn parse_fill(text: &str) -> Option<Option<Color>> {
+/// 塗りや線の指定を読む。`#RRGGBB` か、`none` で「無し」(§4.4)。読めなければ `None`。
+fn parse_paint(text: &str) -> Option<Option<Color>> {
     match text.trim() {
         "none" => Some(None),
         color => parse_color(color).map(Some),

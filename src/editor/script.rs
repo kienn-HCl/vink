@@ -548,7 +548,7 @@ end)
         assert!(editor.message().is_none(), "{:?}", editor.message());
         let object = editor.document.objects().next().unwrap();
         assert_eq!(object.style.fill, Some(ACCENT));
-        assert_eq!(object.style.stroke, INK);
+        assert_eq!(object.style.stroke, Some(INK));
         assert_eq!(object.style.stroke_width, 3.0);
     }
 
@@ -572,7 +572,7 @@ end)
         let object = editor.document.objects().next().unwrap();
         assert_eq!(
             (object.style.fill, object.style.stroke),
-            (Some(ACCENT), INK)
+            (Some(ACCENT), Some(INK))
         );
         assert_eq!(object.anchor(), drawn.0 + kurbo::Vec2::new(8.0, 0.0));
     }
@@ -582,10 +582,11 @@ end)
         let mut editor = configured(ACCENT_COMMAND);
         two_lines(&mut editor);
         feed(&mut editor, ":Accent<CR>4k.");
-        let strokes: Vec<Color> = editor.document.objects().map(|o| o.style.stroke).collect();
+        let strokes: Vec<Option<Color>> =
+            editor.document.objects().map(|o| o.style.stroke).collect();
         // `.` が `:stroke` だけでなく `:Accent` 全体を繰り返している。
         assert_eq!(fills(&editor), [Some(ACCENT), Some(ACCENT)]);
-        assert_eq!(strokes, [INK, INK]);
+        assert_eq!(strokes, [Some(INK), Some(INK)]);
     }
 
     #[test]
@@ -593,12 +594,15 @@ end)
         let mut editor = configured(ACCENT_COMMAND);
         two_lines(&mut editor);
         feed(&mut editor, "v4k:Accent<CR>");
-        let styles: Vec<(Option<Color>, Color)> = editor
+        let styles: Vec<(Option<Color>, Option<Color>)> = editor
             .document
             .objects()
             .map(|o| (o.style.fill, o.style.stroke))
             .collect();
-        assert_eq!(styles, [(Some(ACCENT), INK), (Some(ACCENT), INK)]);
+        assert_eq!(
+            styles,
+            [(Some(ACCENT), Some(INK)), (Some(ACCENT), Some(INK))]
+        );
         assert_eq!(editor.mode(), Mode::Normal);
     }
 
@@ -620,14 +624,14 @@ end)
             two_lines(&mut editor);
             feed(&mut editor, &format!("v4k{keys}"));
             assert!(editor.message().is_none(), "{:?}", editor.message());
-            let styles: Vec<(Option<Color>, Color)> = editor
+            let styles: Vec<(Option<Color>, Option<Color>)> = editor
                 .document
                 .objects()
                 .map(|o| (o.style.fill, o.style.stroke))
                 .collect();
             assert_eq!(
                 styles,
-                [(Some(fill), stroke), (Some(fill), stroke)],
+                [(Some(fill), Some(stroke)), (Some(fill), Some(stroke))],
                 "{keys}"
             );
             // 終わったら選択を消費してノーマルへ。`gv` で戻せる。
@@ -648,12 +652,15 @@ end)
         feed(&mut editor, "u");
         assert_eq!(fills(&editor), [None, None]);
         feed(&mut editor, "ga4k.");
-        let styles: Vec<(Option<Color>, Color)> = editor
+        let styles: Vec<(Option<Color>, Option<Color>)> = editor
             .document
             .objects()
             .map(|o| (o.style.fill, o.style.stroke))
             .collect();
-        assert_eq!(styles, [(Some(ACCENT), INK), (Some(ACCENT), INK)]);
+        assert_eq!(
+            styles,
+            [(Some(ACCENT), Some(INK)), (Some(ACCENT), Some(INK))]
+        );
         // 補完には出さない。
         let vocabulary = editor.vocabulary();
         assert!(!vocabulary.commands.iter().any(|(n, _)| n.starts_with('<')));
