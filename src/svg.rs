@@ -132,8 +132,10 @@ pub fn from_svg(text: &str) -> Result<Document, ReadError> {
         document.canvas = view_box;
     }
 
-    // `<svg>` に書いた線と塗りも子へ継承する。
-    let base = parse_style(root, &Style::default());
+    // `<svg>` に書いた線と塗りも子へ継承する。何も書いていなければ SVG の初期値
+    // (塗りは黒、線は無し、線の太さは 1) から始める。vink の新しく描くものの既定
+    // (ペン) を当てると、他のツールで作ったファイルの見た目が変わってしまう (§9)。
+    let base = parse_style(root, &SVG_INITIAL_STYLE);
     let mut layers: Vec<Group> = Vec::new();
     for node in root.children().filter(roxmltree::Node::is_element) {
         if node.has_tag_name("g") {
@@ -158,6 +160,13 @@ pub fn from_svg(text: &str) -> Result<Document, ReadError> {
     document.replace_layers(layers);
     Ok(document)
 }
+
+/// SVG の線と塗りの初期値。属性が何も書かれていない要素はこう描かれる。
+const SVG_INITIAL_STYLE: Style = Style {
+    stroke: None,
+    stroke_width: 1.0,
+    fill: Some(Color::BLACK),
+};
 
 /// 子の要素を読む。`bake` は親が自分の変換に持てなかった残りで、子の座標へ焼き込む。
 fn read_children(
@@ -319,35 +328,63 @@ fn parse_points(text: &str) -> Vec<Point> {
     pairs.iter().map(|&[x, y]| Point::new(x, y)).collect()
 }
 
-/// 線と塗りを読む。書いていない属性は親 (`inherited`) から継承する (§9)。
+/// 線と塗りを読む。書いていない指定は親 (`inherited`) から継承する (§9)。
 ///
-/// 塗りの `none` は塗りなし。読めない線の指定は継承した値のまま、読めない塗りの指定は
-/// 塗りなしにする。
+/// 指定は属性 (`fill="#..."`) と `style` 属性 (`style="fill:#...;stroke-width:2"`) の両方から
+/// 読み、両方にあれば `style` を優先する (SVG の規則。Inkscape は既定で `style` に書く)。
+/// `style` は「名前: 値」の並びとしてだけ読み、CSS のセレクタや `!important` は扱わない。
+/// 色は svgtypes で読むので、`#abc`、`rgb(...)`、`black` のような名前も通る。読めない指定と
+/// グラデーションなどの参照 (`url(#...)`、代わりの色があればそれ) は継承した値のままにする。
 fn parse_style(node: roxmltree::Node, inherited: &Style) -> Style {
+    let declarations = style_declarations(node);
+    let value = |name: &str| {
+        declarations
+            .iter()
+            .rev()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| *value)
+            .or_else(|| node.attribute(name))
+    };
     Style {
-        stroke: node
-            .attribute("stroke")
-            .and_then(parse_hex)
+        stroke: value("stroke")
+            .and_then(parse_paint)
             .unwrap_or(inherited.stroke),
-        stroke_width: node
-            .attribute("stroke-width")
-            .and_then(|v| v.trim().parse().ok())
+        stroke_width: value("stroke-width")
+            .and_then(parse_length)
             .unwrap_or(inherited.stroke_width),
-        fill: match node.attribute("fill") {
-            Some(value) => parse_hex(value),
-            None => inherited.fill,
-        },
+        fill: value("fill")
+            .and_then(parse_paint)
+            .unwrap_or(inherited.fill),
     }
 }
 
-/// `#RRGGBB` を読む。他の色表記には対応しない。
-fn parse_hex(text: &str) -> Option<Color> {
-    let hex = text.trim().strip_prefix('#')?;
-    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
+/// `style` 属性を「名前: 値」の並びに分ける。
+fn style_declarations<'a>(node: roxmltree::Node<'a, 'a>) -> Vec<(&'a str, &'a str)> {
+    node.attribute("style")
+        .map(|style| {
+            style
+                .split(';')
+                .filter_map(|declaration| {
+                    let (name, value) = declaration.split_once(':')?;
+                    Some((name.trim(), value.trim()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 塗りや線の指定を読む。`Some(None)` は「無し」、`None` は読めない (継承した値のまま)。
+fn parse_paint(text: &str) -> Option<Option<Color>> {
+    use svgtypes::{Paint, PaintFallback};
+    let rgb = |c: svgtypes::Color| Color::from_rgb8(c.red, c.green, c.blue);
+    match Paint::from_str(text.trim()).ok()? {
+        Paint::None => Some(None),
+        Paint::Color(color) => Some(Some(rgb(color))),
+        Paint::FuncIRI(_, Some(PaintFallback::Color(color))) => Some(Some(rgb(color))),
+        Paint::FuncIRI(_, Some(PaintFallback::None)) => Some(None),
+        // inherit・currentColor・参照先だけのもの・context-* は、継承した値のまま。
+        _ => None,
     }
-    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
-    Some(Color::from_rgb8(byte(0)?, byte(2)?, byte(4)?))
 }
 
 /// `width="800"` のような長さを読む。単位付きは px 相当としてそのまま扱う。
@@ -394,14 +431,12 @@ impl std::fmt::Display for ReadError {
 /// SVG の既定は端が平ら (`butt`)・角が尖り (`miter`) なので、書かないと
 /// 他のツールで開いたときに見た目が変わる。
 fn style_attrs(style: &Style) -> String {
-    let fill = match style.fill {
-        Some(color) => hex(color),
-        None => "none".to_owned(),
-    };
+    let paint = |color: Option<Color>| color.map_or_else(|| "none".to_owned(), hex);
     format!(
-        "fill=\"{fill}\" stroke=\"{}\" stroke-width=\"{}\" \
+        "fill=\"{}\" stroke=\"{}\" stroke-width=\"{}\" \
          stroke-linecap=\"round\" stroke-linejoin=\"round\"",
-        hex(style.stroke),
+        paint(style.fill),
+        paint(style.stroke),
         style.stroke_width
     )
 }
@@ -572,7 +607,7 @@ mod tests {
         path.move_to(Point::ZERO);
         path.line_to(Point::new(40.0, 0.0));
         let style = Style {
-            stroke: Color::from_rgb8(0x12, 0x34, 0x56),
+            stroke: Some(Color::from_rgb8(0x12, 0x34, 0x56)),
             stroke_width: 3.0,
             fill: Some(Color::from_rgb8(0xab, 0xcd, 0xef)),
         };
@@ -892,7 +927,8 @@ mod tests {
         let document = from_svg(svg).unwrap();
         let object = document.nth_leaf(0).unwrap();
         assert_eq!(object.bounding_box(), Rect::new(20.0, 30.0, 50.0, 30.0));
-        assert!((object.style.stroke_width - 6.0).abs() < 1e-9);
+        // 書いていない線の太さは SVG の初期値 1 で、拡大の3倍が焼き込まれる。
+        assert!((object.style.stroke_width - 3.0).abs() < 1e-9);
     }
 
     #[test]
@@ -915,17 +951,17 @@ mod tests {
             styles,
             vec![
                 Style {
-                    stroke: red,
+                    stroke: Some(red),
                     stroke_width: 5.0,
                     fill: Some(green)
                 },
                 Style {
-                    stroke: blue,
+                    stroke: Some(blue),
                     stroke_width: 5.0,
                     fill: Some(green)
                 },
                 Style {
-                    stroke: blue,
+                    stroke: Some(blue),
                     stroke_width: 1.0,
                     fill: None
                 },
@@ -952,5 +988,100 @@ mod tests {
     fn 色は6桁のhexになる() {
         assert_eq!(hex(Color::BLACK), "#000000");
         assert_eq!(hex(Color::from_rgb8(0x12, 0xab, 0xff)), "#12abff");
+    }
+
+    fn styles_of(svg: &str) -> Vec<Style> {
+        from_svg(svg).unwrap().objects().map(|o| o.style).collect()
+    }
+
+    #[test]
+    fn 何も書いていない図形はsvgの初期値で読む() {
+        // 塗りは黒、線は無し、線の太さは 1。vink のペンの既定を当てると見た目が変わる。
+        let styles = styles_of(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                 <circle cx="50" cy="50" r="20"/>
+               </svg>"##,
+        );
+        assert_eq!(
+            styles,
+            vec![Style {
+                stroke: None,
+                stroke_width: 1.0,
+                fill: Some(Color::BLACK),
+            }]
+        );
+    }
+
+    #[test]
+    fn style属性を読み属性より優先する() {
+        let styles = styles_of(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                 <path d="M0,0 L10,0" stroke="#0000ff" style="fill:none;stroke:#ff0000;stroke-width:6px"/>
+               </svg>"##,
+        );
+        assert_eq!(styles[0].stroke, Some(Color::from_rgb8(255, 0, 0)));
+        assert_eq!(styles[0].stroke_width, 6.0);
+        assert_eq!(styles[0].fill, None);
+    }
+
+    #[test]
+    fn gのstyle属性も子へ継承する() {
+        let styles = styles_of(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                 <g style="fill:none;stroke:#00ff00;stroke-width:2">
+                   <path d="M0,0 L10,0"/>
+                   <path d="M0,10 L10,10" style="stroke:none"/>
+                 </g>
+               </svg>"##,
+        );
+        assert_eq!(styles[0].stroke, Some(Color::from_rgb8(0, 255, 0)));
+        assert_eq!(styles[0].fill, None);
+        assert_eq!(styles[1].stroke, None, "子の style で線を消せる");
+    }
+
+    #[test]
+    fn いろいろな色の書き方を読む() {
+        let styles = styles_of(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                 <path d="M0,0 L1,0" fill="red"/>
+                 <path d="M0,0 L1,0" fill="#0f0"/>
+                 <path d="M0,0 L1,0" fill="rgb(0, 0, 255)"/>
+                 <path d="M0,0 L1,0" fill="url(#gradient) #123456"/>
+                 <path d="M0,0 L1,0" fill="url(#gradient)"/>
+               </svg>"##,
+        );
+        let fills: Vec<Option<Color>> = styles.iter().map(|s| s.fill).collect();
+        assert_eq!(
+            fills,
+            vec![
+                Some(Color::from_rgb8(255, 0, 0)),
+                Some(Color::from_rgb8(0, 255, 0)),
+                Some(Color::from_rgb8(0, 0, 255)),
+                Some(Color::from_rgb8(0x12, 0x34, 0x56)),
+                // 参照先しか無いもの (グラデーション) は読めないので、継承した初期値の黒。
+                Some(Color::BLACK),
+            ]
+        );
+    }
+
+    #[test]
+    fn 線の無しも往復する() {
+        let mut document = Document::default();
+        let mut path = BezPath::new();
+        path.move_to(Point::ZERO);
+        path.line_to(Point::new(10.0, 10.0));
+        let style = Style {
+            stroke: None,
+            stroke_width: 2.0,
+            fill: Some(Color::from_rgb8(1, 2, 3)),
+        };
+        let object = document.new_object(Shape::Path(path), style);
+        let placements = document.append_placements(vec![object.into()]);
+        for placement in &placements {
+            document.insert_placement(placement);
+        }
+        let svg = to_svg(&document);
+        assert!(svg.contains("stroke=\"none\""), "{svg}");
+        assert_eq!(styles_of(&svg), vec![style]);
     }
 }
