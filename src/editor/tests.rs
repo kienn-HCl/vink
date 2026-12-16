@@ -4575,14 +4575,62 @@ mod group_tests {
     }
 
     #[test]
-    fn 束ねたあとのundoは最後の区切りとまとめを一度に戻す() {
+    fn iからescまでの作図はundo一回で丸ごと戻る() {
+        // vim の挿入と同じく、区切りをまたいだ一回の作図と束ねることが1つの undo 単位。
         let mut editor = basics::editor_at(96.0, 96.0);
         feed(&mut editor, "i2l<Space><CR>2j2l<Space><Esc>");
         assert_eq!(top_level(&editor), "g2");
         feed(&mut editor, "u");
-        assert_eq!(top_level(&editor), "o", "最初の区切りは素の図形で残る");
+        assert_eq!(top_level(&editor), "", "区切りの前の図形も一緒に消える");
         feed(&mut editor, "<C-r>");
         assert_eq!(top_level(&editor), "g2");
+    }
+
+    #[test]
+    fn 区切りが三つでもundo一回で戻る() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space><CR>2j<Space><CR>2l<Space><Esc>");
+        assert_eq!(top_level(&editor), "g3");
+        feed(&mut editor, "u");
+        assert_eq!(top_level(&editor), "");
+        feed(&mut editor, "u");
+        assert_eq!(
+            top_level(&editor),
+            "",
+            "作図の前には何も無いので、それ以上は戻らない"
+        );
+    }
+
+    #[test]
+    fn 一つしか描かなかった作図もundo一回で戻る() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space>2j<Space><Esc>");
+        assert_eq!(top_level(&editor), "o");
+        feed(&mut editor, "u");
+        assert_eq!(top_level(&editor), "");
+    }
+
+    #[test]
+    fn 作図のundoはその前の編集を巻き込まない() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        feed(&mut editor, "4ji2l<Space><CR>2j<Space><Esc>");
+        assert_eq!(top_level(&editor), "o g2");
+        feed(&mut editor, "u");
+        assert_eq!(top_level(&editor), "o", "前の作図は残る");
+        feed(&mut editor, "u");
+        assert_eq!(top_level(&editor), "");
+    }
+
+    #[test]
+    fn 作図を含むマクロの再生もundo一回で戻る() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "qai2l<Space><CR>2j<Space><Esc>4jq");
+        assert_eq!(top_level(&editor), "g2");
+        feed(&mut editor, "@a");
+        assert_eq!(top_level(&editor), "g2 g2");
+        feed(&mut editor, "u");
+        assert_eq!(top_level(&editor), "g2", "再生した分だけが戻る");
     }
 
     #[test]
@@ -4954,6 +5002,15 @@ mod layer_tests {
         feed(&mut editor, "<C-r>");
         assert_eq!(layers(&editor), named(&[("layer0", 0), ("layer1", 1)]));
         assert_eq!(editor.layer_label().as_deref(), Some("layer1"));
+    }
+
+    #[test]
+    fn oの作図は区切りをまたいでもレイヤーごとundo一回で消える() {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "o2l<Space><CR>2j<Space><Esc>");
+        assert_eq!(layers(&editor), named(&[("layer0", 0), ("layer1", 2)]));
+        feed(&mut editor, "u");
+        assert_eq!(layers(&editor), named(&[("layer0", 0)]));
     }
 
     #[test]

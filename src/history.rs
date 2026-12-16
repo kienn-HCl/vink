@@ -164,6 +164,15 @@ struct GroupRecording {
     depth: u32,
 }
 
+/// 履歴の今の位置の控え。`History::squash_since` で、ここから後に積んだ編集を1つにまとめる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryMark {
+    /// 木の上の位置。`None` は何も適用していない状態。
+    Node(Option<usize>),
+    /// グループ記録中 (マクロ再生など) だったときの、溜まっていた編集の数。
+    InGroup(usize),
+}
+
 /// 最後に保存したときの状態が、木のどこにあるか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SavePoint {
@@ -264,6 +273,62 @@ impl History {
             } else {
                 SavePoint::Nowhere
             };
+        }
+    }
+
+    /// 今の位置を控える。
+    pub fn mark(&self) -> HistoryMark {
+        match &self.group {
+            Some(group) => HistoryMark::InGroup(group.commands.len()),
+            None => HistoryMark::Node(self.current),
+        }
+    }
+
+    /// `mark` から後に積んだ編集を、1つの undo 単位にまとめ直す。
+    ///
+    /// ドローモードの `i` から `ESC` までを1回の `u` で戻すのに使う (§4.2。vim の挿入と同じ)。
+    /// 作図の途中で区切りごとに積んだノードはそのまま古い枝として残し、それらのコマンドを
+    /// 順に並べた1つのノードを `mark` の子として足す。適用済みなので、ドキュメントには触らない。
+    /// redo は最後に作られた枝を辿るので、まとめたほうが選ばれる。
+    pub fn squash_since(&mut self, mark: HistoryMark) {
+        match (mark, self.group.as_mut()) {
+            (HistoryMark::InGroup(start), Some(group)) => {
+                if group.commands.len() <= start + 1 {
+                    return;
+                }
+                let tail = group.commands.split_off(start);
+                group.commands.push(Command::new(CommandKind::Group(tail)));
+            }
+            (HistoryMark::Node(start), None) => {
+                // 現在位置から mark まで親を辿る。辿り着けなければ (途中で undo した等) 何もしない。
+                let mut chain = Vec::new();
+                let mut at = self.current;
+                while at != start {
+                    let Some(index) = at else {
+                        return;
+                    };
+                    chain.push(index);
+                    at = self.nodes[index].parent;
+                }
+                if chain.len() <= 1 {
+                    return;
+                }
+                chain.reverse();
+                let saved_inside =
+                    matches!(self.saved, SavePoint::At(Some(i)) if chain.contains(&i));
+                let commands = chain
+                    .iter()
+                    .map(|&index| self.nodes[index].command.clone())
+                    .collect();
+                self.current = start;
+                self.push_node(Command::new(CommandKind::Group(commands)));
+                if saved_inside {
+                    // 作図の途中で保存していた状態は、まとめたあとのどのノードとも一致しない。
+                    self.saved = SavePoint::Nowhere;
+                }
+            }
+            // 記録の開け閉めをまたいだ控えは使えない。まとめずにおく。
+            _ => {}
         }
     }
 
@@ -673,5 +738,38 @@ mod tests {
         assert_eq!(xs(&document), vec![0.0, 200.0, 100.0, 300.0]);
         history.undo(&mut document);
         assert_eq!(shape_of(&document), original);
+    }
+
+    #[test]
+    fn squash_sinceは控えから後のノードを一つにまとめる() {
+        let (mut history, mut document) = (History::default(), Document::default());
+        add(&mut history, &mut document, 0.0);
+        let mark = history.mark();
+        for x in [100.0, 200.0, 300.0] {
+            add(&mut history, &mut document, x);
+        }
+        history.squash_since(mark);
+        assert!(history.undo(&mut document));
+        assert_eq!(xs(&document), vec![0.0], "控えから後の3つが1回で戻る");
+        assert!(
+            history.redo(&mut document),
+            "まとめたノードが最後の枝なので辿れる"
+        );
+        assert_eq!(xs(&document), vec![0.0, 100.0, 200.0, 300.0]);
+    }
+
+    #[test]
+    fn 記録中のsquash_sinceは溜めた編集の後ろだけをまとめる() {
+        let (mut history, mut document) = (History::default(), Document::default());
+        history.begin_group();
+        add(&mut history, &mut document, 0.0);
+        let mark = history.mark();
+        add(&mut history, &mut document, 100.0);
+        add(&mut history, &mut document, 200.0);
+        history.squash_since(mark);
+        // 記録中の undo はグループの中で1つずつ戻す。まとめた2つは1回で戻る。
+        assert!(history.undo(&mut document));
+        assert_eq!(xs(&document), vec![0.0]);
+        history.end_group();
     }
 }
