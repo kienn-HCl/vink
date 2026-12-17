@@ -280,6 +280,26 @@ impl Editor {
                 }
                 points
             }
+            Motion::EndOfObject(count) => {
+                // vim の `e` と同じく、乗っているオブジェクトの末尾にまだいなければそこへ、
+                // もう末尾にいれば次のオブジェクトの末尾へ (§9)。カウントぶん繰り返す。
+                // どれにも乗っていなければ `w` と同じく先頭から数える。
+                let mut points = Vec::new();
+                let mut at = self.object_under_cursor();
+                let mut position = from;
+                for _ in 0..count.max(1) {
+                    let current = at.and_then(|id| self.document.leaf(id)).filter(|leaf| {
+                        (self.clamp_to_canvas(leaf.end_point()) - position).hypot() > 1e-9
+                    });
+                    let Some(leaf) = current.or_else(|| self.document.next_leaf(at)) else {
+                        break;
+                    };
+                    position = self.clamp_to_canvas(leaf.end_point());
+                    points.push(position);
+                    at = Some(leaf.id());
+                }
+                points
+            }
         }
     }
 

@@ -174,6 +174,7 @@ const MOVEMENT: &[(&str, Bind)] = &[
     ("l", Bind::Motion(MotionKind::Right)),
     ("w", Bind::Motion(MotionKind::NextObject)),
     ("b", Bind::Motion(MotionKind::PrevObject)),
+    ("e", Bind::Motion(MotionKind::EndOfObject)),
     ("gg", Bind::Motion(MotionKind::ColumnStart)),
     ("G", Bind::Motion(MotionKind::ColumnEnd)),
     ("0", Bind::Motion(MotionKind::LineStart)),

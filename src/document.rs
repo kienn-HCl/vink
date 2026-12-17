@@ -293,6 +293,38 @@ impl Object {
         }
     }
 
+    /// 末尾 (§4.1 の `e` の飛び先)。代表点 ([`Object::anchor`]) と対になる点。
+    ///
+    /// - パス: 最後の頂点。閉じたパスでは閉じる直前の頂点
+    /// - 矩形: 代表点の対角の角
+    /// - 楕円: 代表点の反対側 (自分の軸の左端)
+    ///
+    /// 矩形と楕円は輪郭のパスが始点へ戻って閉じるので、「輪郭の最後の点」を採ると楕円では
+    /// 代表点と同じ点になり、`e` が `w` と同じ所にしか行けない。矩形の最後の頂点も始点の
+    /// 隣の角で、作図の終わりとは関係がない。代表点の向かい側を採れば、`w` と `e` で
+    /// 図形の両端を行き来できる (§9)。どれも輪郭の上にある。
+    pub fn end_point(&self) -> Point {
+        match &self.shape {
+            Shape::Path(path) => path
+                .elements()
+                .iter()
+                .rev()
+                .find_map(|element| match *element {
+                    PathEl::MoveTo(p) | PathEl::LineTo(p) => Some(p),
+                    PathEl::QuadTo(_, p) => Some(p),
+                    PathEl::CurveTo(_, _, p) => Some(p),
+                    PathEl::ClosePath => None,
+                })
+                .unwrap_or_else(|| self.anchor()),
+            Shape::Rect(rect) => rect.corners()[2],
+            Shape::Ellipse(ellipse) => {
+                let (radii, rotation) = ellipse.radii_and_rotation();
+                let (sin, cos) = rotation.sin_cos();
+                ellipse.center() - Vec2::new(radii.x * cos, radii.x * sin)
+            }
+        }
+    }
+
     /// 注目点 (§4.1 の `F`)。図形どうしを繋ぐときに狙う点で、自分の座標系で返す
     /// (キャンバス座標は [`Leaf::snap_points`])。
     ///
@@ -783,6 +815,11 @@ impl<'a> Leaf<'a> {
     /// 代表点 (§4.1)。キャンバス座標。
     pub fn anchor(&self) -> Point {
         self.world.apply(self.object.anchor())
+    }
+
+    /// 末尾 (§4.1 の `e`)。キャンバス座標。
+    pub fn end_point(&self) -> Point {
+        self.world.apply(self.object.end_point())
     }
 
     /// 注目点 (§4.1 の `F`)。キャンバス座標。
@@ -2029,6 +2066,74 @@ mod anchor_tests {
                 rotation,
             )));
         }
+    }
+
+    fn object(shape: Shape) -> Object {
+        Object {
+            id: ObjectId(0),
+            shape,
+            style: Style::default(),
+        }
+    }
+
+    #[test]
+    fn 矩形の末尾は代表点の対角で輪郭の上にある() {
+        for rotation in [0.0_f64, 0.3, 1.2, -0.8, std::f64::consts::PI] {
+            let rect = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), rotation);
+            let object = object(Shape::Rect(rect));
+            let (anchor, end) = (object.anchor(), object.end_point());
+            assert!(
+                (anchor.midpoint(end) - rect.center()).hypot() < 1e-9,
+                "回転 {rotation}: 代表点 {anchor:?} と末尾 {end:?} が対角にない"
+            );
+            assert!(
+                object.distance_to(end) < 1e-6,
+                "回転 {rotation}: 輪郭から離れている"
+            );
+        }
+    }
+
+    #[test]
+    fn 楕円の末尾は代表点の反対側で輪郭の上にある() {
+        for rotation in [0.0_f64, 0.3, 1.2, -0.8, std::f64::consts::PI] {
+            let center = Point::new(544.0, 344.0);
+            let object = object(Shape::Ellipse(Ellipse::new(
+                center,
+                Vec2::new(48.0, 32.0),
+                rotation,
+            )));
+            let (anchor, end) = (object.anchor(), object.end_point());
+            assert!(
+                (anchor.midpoint(end) - center).hypot() < 1e-9,
+                "回転 {rotation}: 代表点 {anchor:?} と末尾 {end:?} が中心を挟んでいない"
+            );
+            assert!(
+                object.distance_to(end) < 1e-6,
+                "回転 {rotation}: 輪郭から離れている"
+            );
+        }
+    }
+
+    #[test]
+    fn パスの末尾は最後の頂点() {
+        let mut path = BezPath::new();
+        path.move_to(Point::new(8.0, 16.0));
+        path.line_to(Point::new(24.0, 16.0));
+        path.curve_to(
+            Point::new(30.0, 20.0),
+            Point::new(30.0, 30.0),
+            Point::new(24.0, 40.0),
+        );
+        assert_eq!(
+            object(Shape::Path(path.clone())).end_point(),
+            Point::new(24.0, 40.0)
+        );
+        // 閉じたパスでは閉じる直前の頂点
+        path.close_path();
+        assert_eq!(
+            object(Shape::Path(path)).end_point(),
+            Point::new(24.0, 40.0)
+        );
     }
 
     #[test]

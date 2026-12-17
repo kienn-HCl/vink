@@ -604,6 +604,129 @@ mod basics {
         assert_eq!(editor.cursor(), Point::new(80.0, 80.0));
     }
 
+    /// `draw_line_at(x, y)` で描いた線の末尾。右へ 2グリッドの終点。
+    fn end_of(x: f64, y: f64) -> Point {
+        Point::new(x + 2.0 * DEFAULT_GRID, y)
+    }
+
+    #[test]
+    fn eで乗っているオブジェクトの末尾へ飛ぶ() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 200.0);
+
+        // 始点に乗っていれば、そのオブジェクトの末尾へ
+        editor.cursor = anchor_of(96.0, 96.0);
+        feed(&mut editor, "e");
+        assert_eq!(editor.cursor(), end_of(96.0, 96.0));
+        // 末尾にいれば、次のオブジェクトの末尾へ
+        feed(&mut editor, "e");
+        assert_eq!(editor.cursor(), end_of(296.0, 200.0));
+        // 最後のオブジェクトの末尾では止まる
+        feed(&mut editor, "e");
+        assert_eq!(editor.cursor(), end_of(296.0, 200.0));
+    }
+
+    #[test]
+    fn どこにも乗っていなければeは先頭のオブジェクトの末尾へ() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 200.0);
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "e");
+        assert_eq!(editor.cursor(), end_of(96.0, 96.0));
+    }
+
+    #[test]
+    fn eはカウントで飛ばせる() {
+        let mut editor = Editor::default();
+        for i in 0..3 {
+            draw_line_at(&mut editor, 96.0 + f64::from(i) * 200.0, 96.0);
+        }
+        // 始点から 2e: 1回目で自分の末尾、2回目で次の末尾 (vim の 2e と同じ)
+        editor.cursor = anchor_of(96.0, 96.0);
+        feed(&mut editor, "2e");
+        assert_eq!(editor.cursor(), end_of(296.0, 96.0));
+        // 乗っていない位置からの 3e は3つ目の末尾
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "3e");
+        assert_eq!(editor.cursor(), end_of(496.0, 96.0));
+    }
+
+    #[test]
+    fn 繋いで描いた線はeで順に辿れる() {
+        // 前の線の末尾は次の線の始点でもある。そこでは次の線に乗っているとみなす (§9)。
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space><CR>2j<Space><Esc>");
+        assert_eq!(editor.document.leaf_count(), 2);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "e");
+        assert_eq!(editor.cursor(), Point::new(112.0, 96.0));
+        feed(&mut editor, "e");
+        assert_eq!(editor.cursor(), Point::new(112.0, 112.0));
+    }
+
+    #[test]
+    fn オブジェクトが無ければeは動かない() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "e");
+        assert_eq!(editor.cursor(), Point::new(80.0, 80.0));
+    }
+
+    #[test]
+    fn wとeで矩形と楕円の両端を行き来する() {
+        let mut editor = editor_with_shapes(vec![
+            Shape::rect(Rect::new(80.0, 80.0, 160.0, 120.0)),
+            Shape::Ellipse(Ellipse::new(
+                Point::new(400.0, 304.0),
+                Vec2::new(48.0, 32.0),
+                0.0,
+            )),
+        ]);
+        editor.cursor = Point::new(8.0, 400.0);
+        feed(&mut editor, "w");
+        assert_eq!(editor.cursor(), Point::new(80.0, 80.0), "矩形の代表点");
+        feed(&mut editor, "e");
+        assert_eq!(editor.cursor(), Point::new(160.0, 120.0), "対角の角");
+        feed(&mut editor, "w");
+        assert_eq!(editor.cursor(), Point::new(448.0, 304.0), "楕円の右端");
+        feed(&mut editor, "e");
+        assert_eq!(editor.cursor(), Point::new(352.0, 304.0), "楕円の左端");
+        // 末尾の上でもその図形を掴める
+        feed(&mut editor, "x");
+        assert_eq!(editor.document.leaf_count(), 1);
+    }
+
+    #[test]
+    fn deは末尾までの線分が掠めたものを消す() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        draw_line_at(&mut editor, 296.0, 200.0);
+        editor.cursor = anchor_of(96.0, 96.0);
+        feed(&mut editor, "de");
+        assert_eq!(anchors(&editor), vec![anchor_of(296.0, 200.0)]);
+    }
+
+    #[test]
+    fn eはジャンプリストに積む() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "e<C-o>");
+        assert_eq!(editor.cursor(), Point::new(0.0, 400.0));
+    }
+
+    #[test]
+    fn 作図中のeで既存の線の末尾へ繋ぐ() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 200.0);
+        feed(&mut editor, "ie<Space><Esc>");
+        assert_eq!(editor.document.leaf_count(), 2);
+        let last = editor.document.nth_leaf(1).unwrap();
+        assert_eq!(last.end_point(), end_of(96.0, 96.0));
+    }
+
     #[test]
     fn dwで次のオブジェクトを削除する() {
         let mut editor = Editor::default();
