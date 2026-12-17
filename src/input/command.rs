@@ -24,6 +24,8 @@ pub enum MotionKind {
     NextObject,
     /// `b` — 前のオブジェクトへ。
     PrevObject,
+    /// `e` — いまのオブジェクトの末尾へ。すでに末尾にいれば次のオブジェクトの末尾へ。
+    EndOfObject,
     /// `gg` — 現在列(現在のx座標)の上端。カウント付きの `{N}gg` はグリッドの N 行目。
     ColumnStart,
     /// `G` — 現在列(現在のx座標)の下端。カウント付きの `{N}G` はグリッドの N 行目。
@@ -52,7 +54,7 @@ impl MotionKind {
     /// カウントを適用して確定したモーションにする。`count` は打たれたカウントで、
     /// 打たれていなければ `None`。
     ///
-    /// 相対的に動くもの (hjkl と `w` `b`) はカウントを倍数に取り、無ければ 1。
+    /// 相対的に動くもの (hjkl と `w` `b` `e`) はカウントを倍数に取り、無ければ 1。
     /// `gg` `G` はカウントがあれば N 行目へ、無ければ端へ飛ぶ (vim の `{N}G` と
     /// `G` の関係)。`|` はカウントを列番号に取る。それ以外の端へ飛ぶもの (`0` `$`
     /// `H` `M` `L` `g0` `gm` `g$`) はカウントを捨てる (§9)。
@@ -65,6 +67,7 @@ impl MotionKind {
             Self::Right => Motion::Right(times),
             Self::NextObject => Motion::NextObject(times),
             Self::PrevObject => Motion::PrevObject(times),
+            Self::EndOfObject => Motion::EndOfObject(times),
             Self::ColumnStart => count.map_or(Motion::ColumnStart, Motion::Row),
             Self::ColumnEnd => count.map_or(Motion::ColumnEnd, Motion::Row),
             Self::ToColumn => Motion::Column(count.unwrap_or(0)),
@@ -89,6 +92,7 @@ pub enum Motion {
     Right(u32),
     NextObject(u32),
     PrevObject(u32),
+    EndOfObject(u32),
     ColumnStart,
     ColumnEnd,
     LineStart,
