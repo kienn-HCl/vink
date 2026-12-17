@@ -338,6 +338,7 @@ mod basics {
                 Shape::Path(_) => "path",
                 Shape::Rect(_) => "rect",
                 Shape::Ellipse(_) => "ellipse",
+                Shape::Image(_) => "image",
             })
             .collect();
         assert_eq!(kinds, vec!["rect", "path"]);
@@ -5336,5 +5337,180 @@ mod bench {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    //! 画像の配置と変形 (M12)。
+    use super::basics::{editor_at, feed};
+    use super::*;
+    use crate::document::Shape;
+
+    /// 一時ディレクトリに PNG を書き、そのパスを返す。名前はテストごとに変える。
+    fn png_file(name: &str, width: u16, height: u16) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("vink-{name}-{}.png", std::process::id()));
+        std::fs::write(&path, crate::image::tests::png(width, height)).unwrap();
+        path
+    }
+
+    fn image_count(editor: &Editor) -> usize {
+        editor
+            .document
+            .objects()
+            .filter(|object| matches!(object.shape, Shape::Image(_)))
+            .count()
+    }
+
+    fn first_leaf(editor: &Editor) -> (Point, Point) {
+        let leaf = editor.document.leaves().next().expect("葉がある");
+        (leaf.anchor(), leaf.end_point())
+    }
+
+    fn close(a: Point, b: Point) -> bool {
+        (a - b).hypot() < 1e-6
+    }
+
+    #[test]
+    fn imageはカーソルを左上にして置きundoで消える() {
+        let path = png_file("place", 32, 24);
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, &format!(":image {}<CR>", path.display()));
+
+        let message = editor.message().expect("知らせが出る");
+        assert!(!message.is_error, "{}", message.text);
+        assert!(message.text.contains("32x24"), "{}", message.text);
+        assert_eq!(image_count(&editor), 1);
+        assert_eq!(
+            first_leaf(&editor),
+            (Point::new(80.0, 80.0), Point::new(112.0, 104.0)),
+            "代表点は左上、末尾は右下。1 画素がキャンバスの 1 単位"
+        );
+        assert!(editor.is_modified());
+
+        feed(&mut editor, "u");
+        assert_eq!(image_count(&editor), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 読めないファイルはエラーで何も置かない() {
+        let path = std::env::temp_dir().join(format!("vink-not-image-{}.png", std::process::id()));
+        std::fs::write(&path, b"plain text").unwrap();
+        let mut editor = editor_at(80.0, 80.0);
+
+        for command in [
+            format!(":image {}<CR>", path.display()),
+            ":image /nonexistent/vink.png<CR>".to_owned(),
+            ":image<CR>".to_owned(),
+        ] {
+            feed(&mut editor, &command);
+            assert!(editor.message().is_some_and(|m| m.is_error), "{command}");
+        }
+        assert_eq!(editor.document.leaf_count(), 0);
+        assert!(!editor.is_modified());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 画像は縁で掴んで動かせる() {
+        let path = png_file("move", 32, 24);
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, &format!(":image {}<CR>", path.display()));
+
+        feed(&mut editor, "m4l<CR>");
+        assert_eq!(first_leaf(&editor).0, Point::new(112.0, 80.0));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 画像の中ほどでは掴まない() {
+        // 塗った図形と同じく縁だけで当たる。下敷きにした画像が操作を吸わないように (§9)。
+        let path = png_file("inside", 64, 64);
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, &format!(":image {}<CR>", path.display()));
+
+        editor.cursor = Point::new(112.0, 112.0);
+        feed(&mut editor, "x");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(image_count(&editor), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 画像を回すと向きごと回る() {
+        let path = png_file("rotate", 32, 24);
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, &format!(":image {}<CR>", path.display()));
+
+        // 左上を支点に時計回りに 90°。右下 (+32, +24) は (-24, +32) へ移る。
+        feed(&mut editor, "r90l<CR>");
+        let (anchor, end) = first_leaf(&editor);
+        assert!(close(anchor, Point::new(80.0, 80.0)), "{anchor:?}");
+        assert!(close(end, Point::new(56.0, 112.0)), "{end:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 画像を拡大すると縦横とも伸びる() {
+        let path = png_file("scale", 32, 24);
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, &format!(":image {}<CR>", path.display()));
+
+        feed(&mut editor, ":scale 200%<CR>");
+        let bounds = editor.document.leaves().next().unwrap().bounding_box();
+        assert!((bounds.width() - 64.0).abs() < 1e-6, "{bounds:?}");
+        assert!((bounds.height() - 48.0).abs() < 1e-6, "{bounds:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 画像はwとeとyとpで他の図形と同じに扱える() {
+        let path = png_file("motions", 32, 24);
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, &format!(":image {}<CR>", path.display()));
+
+        editor.cursor = Point::new(0.0, 0.0);
+        feed(&mut editor, "w");
+        assert_eq!(editor.cursor, Point::new(80.0, 80.0));
+        feed(&mut editor, "e");
+        assert_eq!(editor.cursor, Point::new(112.0, 104.0));
+
+        feed(&mut editor, "yy");
+        editor.cursor = Point::new(200.0, 200.0);
+        feed(&mut editor, "p");
+        assert_eq!(image_count(&editor), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 画像を書き出して開き直しても同じ画像が戻る() {
+        let png = png_file("roundtrip", 32, 24);
+        let svg = std::env::temp_dir().join(format!("vink-image-{}.svg", std::process::id()));
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, &format!(":image {}<CR>", png.display()));
+        feed(&mut editor, "r90l<CR>");
+        feed(&mut editor, &format!(":w {}<CR>", svg.display()));
+        let before = editor.document.objects().next().unwrap().shape.clone();
+
+        feed(&mut editor, ":enew!<CR>");
+        assert_eq!(editor.document.leaf_count(), 0);
+        feed(&mut editor, &format!(":e {}<CR>", svg.display()));
+
+        let after = editor.document.objects().next().unwrap().shape.clone();
+        let (Shape::Image(before), Shape::Image(after)) = (before, after) else {
+            panic!("画像のまま戻るはず");
+        };
+        assert_eq!(before.data, after.data);
+        for (a, b) in before
+            .affine
+            .as_coeffs()
+            .iter()
+            .zip(after.affine.as_coeffs())
+        {
+            assert!((a - b).abs() < 1e-6);
+        }
+        let _ = std::fs::remove_file(&png);
+        let _ = std::fs::remove_file(&svg);
     }
 }

@@ -25,6 +25,12 @@ roxmltree = "0.21.1"
 mlua = { version = "0.12.3", features = ["lua54", "vendored"] }
 # SVG の属性値 (色・塗り) を読む。図形をパスへ均す usvg とは違い、値の解析だけを借りる (§9)。
 svgtypes = "0.16.2"
+# 配置する画像 (M12)。PNG は vello_cpu が持っている png クレートで読み、JPEG はこれで読む。
+# 純 Rust で C のビルドが要らない。image クレートは対応形式が多すぎて重いので入れない (§9)。
+zune-jpeg = "0.5.17"
+zune-core = "0.5.5"
+# SVG に画像を埋め込む data URI の base64 (§9 の「M12 の設計」)。
+base64 = "0.23.1"
 
 # 依存クレートは debug ビルドでも最適化する。vello_cpu は最適化なしだと 1コマ 0.5 秒かかり、
 # `cargo run` で触れなくなる。vink 自身は最適化しないので、手元の再ビルドは速いまま。

@@ -301,6 +301,8 @@ impl Painter {
                 Shape::Ellipse(ellipse) => {
                     self.stroke_shape(frame, transform, ellipse, &object.style);
                 }
+                // 画像はスタイルを持たない。線も塗りも描かない (§9)。
+                Shape::Image(image) => frame.image(transform * image.affine, image.data.pixmap()),
             }
         }
         // 作図中の確定済みは、確定したときと同じスタイルで見せる。

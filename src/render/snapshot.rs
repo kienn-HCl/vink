@@ -153,3 +153,27 @@ fn 回したグループの中を描く() {
     // カーソル (400, 304) は矩形の角。`v` でそれを選ぶ。
     assert_rendered("group", render_from(editor, "v"));
 }
+
+/// 回して拡大した画像の上に線を引く (M12)。画素の並びと向き、上に重なる線、
+/// 選択の枠が入る。画像は左上の1画素だけが赤で、残りは青。
+#[test]
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "Editor のほかのフィールドは非公開で、初期化子には書けない"
+)]
+fn 回した画像の上に描く() {
+    let png = crate::image::ImageData::decode(crate::image::tests::png(4, 3)).expect("読める");
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="layer0">
+            <image transform="translate(400 300) rotate(20)" width="128" height="96" href="{}"/>
+            <path d="M320,380 L560,380" stroke="#000000" stroke-width="3"/>
+          </g>
+        </svg>"##,
+        png.to_data_uri()
+    );
+    let mut editor = Editor::default();
+    editor.document = crate::svg::from_svg(&svg).expect("読める");
+    // カーソルは最初キャンバスの中央 (400, 300)。画像の左上の角に当たるので `v` で選べる。
+    assert_rendered("image", render_from(editor, "v"));
+}

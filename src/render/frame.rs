@@ -5,9 +5,12 @@
 
 use kurbo::{Affine, Shape, Stroke};
 use peniko::{Color, FontData};
+use std::sync::Arc;
+
+use peniko::ImageSampler;
 use vello_cpu::{
-    Glyph, Level, Pixmap, RasterizerSettings, RenderContext, RenderMode, RenderSettings, Resources,
-    TargetInit,
+    Glyph, Image, ImageSource, Level, Pixmap, RasterizerSettings, RenderContext, RenderMode,
+    RenderSettings, Resources, TargetInit,
 };
 
 /// 曲線を線分に均すときの許容誤差 (画面px)。vello (GPU 版) と同じ値。
@@ -117,6 +120,27 @@ impl Frame {
     }
 
     /// グリフ列を描く。`transform` はベースラインの左端を原点とする座標系。
+    /// 画像を描く (M12)。`transform` は画素の座標 (左上が原点、1 画素が 1 単位) から
+    /// 画面への変換。
+    ///
+    /// 画像の範囲の矩形を、画像そのものを塗りにして塗る。塗りは図形と同じ座標で効くので、
+    /// 塗りの変換は恒等のままでよい。
+    pub fn image(&mut self, transform: Affine, pixmap: &Arc<Pixmap>) {
+        let rect = kurbo::Rect::new(
+            0.0,
+            0.0,
+            f64::from(pixmap.width()),
+            f64::from(pixmap.height()),
+        );
+        self.context.set_transform(transform);
+        self.context.reset_paint_transform();
+        self.context.set_paint(Image {
+            image: ImageSource::Pixmap(Arc::clone(pixmap)),
+            sampler: ImageSampler::default(),
+        });
+        self.context.fill_rect(&rect);
+    }
+
     pub fn glyphs(
         &mut self,
         font: &FontData,
@@ -168,6 +192,20 @@ mod tests {
             (pixel.r, pixel.g, pixel.b, pixel.a),
             (0x12, 0x34, 0x56, 0xff)
         );
+    }
+
+    #[test]
+    fn 画像の画素がそのまま出る() {
+        let data = crate::image::ImageData::decode(crate::image::tests::png(2, 2)).unwrap();
+        let mut frame = Frame::with_level(4, 4, Level::baseline());
+        frame.begin(4, 4);
+        // 2倍に拡大して描く。左上の 2x2 が赤、残りは青。
+        frame.image(Affine::scale(2.0), data.pixmap());
+        let pixmap = frame.render();
+        let top_left = pixmap.sample(0, 0);
+        let bottom_right = pixmap.sample(3, 3);
+        assert_eq!((top_left.r, top_left.b), (0xff, 0x00));
+        assert_eq!((bottom_right.r, bottom_right.b), (0x00, 0xff));
     }
 
     #[test]

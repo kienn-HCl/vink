@@ -6,7 +6,7 @@
 
 //! vink — vim的なモーダル操作で描くキーボード主体のベクターお絵かきツール。
 //!
-//! 仕様は `vink-spec.md` を参照。現在の実装範囲は M11 (グループ) まで。
+//! 仕様は `vink-spec.md` を参照。現在の実装範囲は M11 (グループ) までと、M12 (画像) の配置。
 
 mod app;
 mod cmdline;
@@ -14,6 +14,7 @@ mod document;
 mod editor;
 mod hint;
 mod history;
+mod image;
 mod input;
 mod mode;
 mod panic_log;
