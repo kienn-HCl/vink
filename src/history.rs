@@ -35,6 +35,7 @@ impl Command {
             CommandKind::Replace { after, .. } => replace_all(document, after),
             CommandKind::Reorder(moves) => reorder_all(document, moves, |m| m.to),
             CommandKind::Resize { to, .. } => document.set_canvas(*to),
+            CommandKind::Background { after, .. } => document.set_background(after.clone()),
             CommandKind::Group(commands) => {
                 for command in commands {
                     command.apply(document);
@@ -50,6 +51,7 @@ impl Command {
             CommandKind::Replace { before, .. } => replace_all(document, before),
             CommandKind::Reorder(moves) => reorder_all(document, moves, |m| m.from),
             CommandKind::Resize { from, .. } => document.set_canvas(*from),
+            CommandKind::Background { before, .. } => document.set_background(before.clone()),
             CommandKind::Group(commands) => {
                 // 積んだ順の逆から戻す。
                 for command in commands.iter().rev() {
@@ -90,6 +92,11 @@ pub enum CommandKind {
     Reorder(Vec<Reposition>),
     /// キャンバスサイズの変更 (§4.4 の `:resize`)。
     Resize { from: Size, to: Size },
+    /// 下敷きの差し替え (§4.4 の `:background` `:nobackground`、M12)。`None` は下敷き無し。
+    Background {
+        before: Option<document::Image>,
+        after: Option<document::Image>,
+    },
     /// 複数の編集をまとめて1つの undo 単位にしたもの (§3.1)。
     ///
     /// マクロ再生のように、一度の打鍵が内部で何度も編集を起こす場合に使う。

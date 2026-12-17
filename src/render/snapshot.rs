@@ -177,3 +177,27 @@ fn 回した画像の上に描く() {
     // カーソルは最初キャンバスの中央 (400, 300)。画像の左上の角に当たるので `v` で選べる。
     assert_rendered("image", render_from(editor, "v"));
 }
+
+/// トレース用の下敷き (M12) の上に線を引く。下敷きは紙の色で半分に薄まり、グリッドと線は
+/// その上に出る。左上の赤い画素で向きが分かる。
+#[test]
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "Editor のほかのフィールドは非公開で、初期化子には書けない"
+)]
+fn 下敷きの上に描く() {
+    let png = crate::image::ImageData::decode(crate::image::tests::png(4, 3)).expect("読める");
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <image data-vink="background" opacity="0.5" width="800" height="600" href="{}"/>
+          <g id="layer0">
+            <path d="M120,420 L680,180" stroke="#000000" stroke-width="3"/>
+          </g>
+        </svg>"##,
+        png.to_data_uri()
+    );
+    let mut editor = Editor::default();
+    editor.document = crate::svg::from_svg(&svg).expect("読める");
+    assert!(editor.document.background.is_some());
+    assert_rendered("background", render_from(editor, ""));
+}

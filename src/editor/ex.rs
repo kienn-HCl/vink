@@ -104,6 +104,19 @@ pub const EX_COMMANDS: &[ExCommand] = &[
         repeatable: false,
         run: |editor, arg| editor.insert_image(arg),
     },
+    // トレース用の下敷きを敷く・外す (M12)。対象を取らないので `.` の対象にしない。
+    ExCommand {
+        name: "background",
+        arg: ArgKind::Path,
+        repeatable: false,
+        run: |editor, arg| editor.set_background(arg),
+    },
+    ExCommand {
+        name: "nobackground",
+        arg: ArgKind::None,
+        repeatable: false,
+        run: |editor, _| editor.remove_background(),
+    },
     // 設定ファイルを読み直す (M10)。引数があればそのファイルを今の状態に足して読む。
     ExCommand {
         name: "source",
@@ -474,6 +487,53 @@ impl Editor {
         ))
     }
 
+    /// `:background [file]` — トレース用の下敷きを敷く (M12)。
+    ///
+    /// 縦横比を保ってキャンバスに収まる最大の大きさにし、中央に置く。写真を写すのが用途なので、
+    /// 置いてから合わせる手間を省く。すでに下敷きがあれば差し替える。引数が無ければ今の下敷きの
+    /// 大きさを知らせる。
+    fn set_background(&mut self, argument: Option<&str>) -> RunResult {
+        let Some(argument) = argument else {
+            let image = self.document.background.as_ref().ok_or("no background")?;
+            let size = image.data.size();
+            return info(format!("background: {}x{}", size.width, size.height));
+        };
+        let path = PathBuf::from(argument);
+        let data = ImageData::read_file(&path)
+            .map_err(|error| Error::from(format!("can't read {}: {error}", path.display())))?;
+        let size = data.size();
+        let image = Image {
+            affine: fit_into(size, self.document.canvas),
+            data: Arc::new(data),
+        };
+        self.history.push(
+            EditCommand::new(CommandKind::Background {
+                before: self.document.background.clone(),
+                after: Some(image),
+            }),
+            &mut self.document,
+        );
+        info(format!(
+            "background: {} ({}x{})",
+            path.display(),
+            size.width,
+            size.height
+        ))
+    }
+
+    /// `:nobackground` — 下敷きを外す (M12)。`u` で戻る。
+    fn remove_background(&mut self) -> RunResult {
+        let before = self.document.background.clone().ok_or("no background")?;
+        self.history.push(
+            EditCommand::new(CommandKind::Background {
+                before: Some(before),
+                after: None,
+            }),
+            &mut self.document,
+        );
+        DONE
+    }
+
     /// `:enew` — 白紙から始める (§4.4)。
     fn new_document(&mut self, force: bool) -> RunResult {
         if !force && self.is_modified() {
@@ -735,4 +795,14 @@ fn layer_list(layers: &[(ObjectId, String)], active: ObjectId) -> String {
         text.push_str("  ...");
     }
     text
+}
+
+/// 画素で `size` の画像を、縦横比を保ったまま `canvas` に収まる最大の大きさにして中央に置く変換。
+fn fit_into(size: Size, canvas: Size) -> kurbo::Affine {
+    let scale = (canvas.width / size.width).min(canvas.height / size.height);
+    let offset = kurbo::Vec2::new(
+        (canvas.width - size.width * scale) / 2.0,
+        (canvas.height - size.height * scale) / 2.0,
+    );
+    kurbo::Affine::translate(offset) * kurbo::Affine::scale(scale)
 }

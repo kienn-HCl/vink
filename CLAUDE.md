@@ -129,11 +129,14 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   ビジュアルで重ねると外へ広げる)、`:group` `:ungroup` (既定のキー無し)。グループの `m` `r` は変換を、`s` は
   子の座標を変える。レイヤーは最小限: 今のレイヤー (`Document::active_layer`) へ描き、`o` で上に新しい
   レイヤーを作って描く (最初の確定のときに作る)、`:layer` で一覧と切り替え。移動・表示・ロックは §8。
-- **M12 (画像) の前半完了** — `:image file` で PNG / JPEG を置く。画像は `Shape::Image` で、一般のアフィン変換
+- **M12 (画像) 完了** — `:image file` で PNG / JPEG を置く。画像は `Shape::Image` で、一般のアフィン変換
   (画素 → 親の座標) と `Arc<ImageData>` (元のバイト列と復号した `Pixmap`) を持つ。矩形と違い半回転や鏡映を畳まない。
   当たり判定は縁だけ。SVG には元のバイト列を base64 の data URI で `<image href>` に埋め込み、読むときは
   `xlink:href` とファイル参照 (SVG からの相対パス) も受ける。JPEG は zune-jpeg、PNG は vello_cpu の `from_png`。
-- **次は M12 の後半 (トレース用の下敷き `:background`)、そのあと M13 (テキスト)。** 仕様書 §7 の「MVP のあと」にある。
+  トレース用の下敷き (`:background` / `:nobackground`) は `Document::background` に1枚だけ、木の外に持つ (モーション・ヒント・
+  オペレータから見えない)。キャンバスに収めて中央に敷き、紙の色を半分重ねてグリッドと図形より下に描く。差し替えは
+  `CommandKind::Background` で履歴に積む。SVG では `<svg>` 直下の先頭の `<image data-vink="background">`。
+- **次は M13 (テキスト)。** 仕様書 §7 の「MVP のあと」にある。
   まだ実装していないものは §1〜§6 の本文にマイルストーン番号を添えてある。
 
 ### モジュール構成

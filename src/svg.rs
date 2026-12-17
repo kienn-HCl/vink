@@ -34,6 +34,9 @@ pub fn to_svg(document: &Document) -> String {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" \
          viewBox=\"0 0 {width} {height}\">"
     );
+    if let Some(background) = &document.background {
+        let _ = write_image(&mut out, "  ", background, BACKGROUND_ATTRS);
+    }
     for layer in document.layers() {
         write_group(&mut out, layer, 1);
     }
@@ -94,7 +97,7 @@ fn write_object(out: &mut String, object: &Object, depth: usize) {
                 rotate_attr(rotation, center)
             )
         }
-        Shape::Image(image) => write_image(out, &indent, image),
+        Shape::Image(image) => write_image(out, &indent, image, ""),
     };
 }
 
@@ -103,7 +106,9 @@ fn write_object(out: &mut String, object: &Object, depth: usize) {
 /// 幅と高さは画素の数のままにし、配置は `transform` が持つ。平行移動だけなら `x` `y` で、
 /// それ以外は `matrix(...)` で出す。参照先の属性は SVG 2 の `href` で書く。スタイルは
 /// 画像に効かないので書かない。
-fn write_image(out: &mut String, indent: &str, image: &Image) -> std::fmt::Result {
+///
+/// `extra` は `<image` の直後に足す属性 (先頭に空白を含める)。下敷きの印に使う。
+fn write_image(out: &mut String, indent: &str, image: &Image, extra: &str) -> std::fmt::Result {
     let size = image.data.size();
     let [a, b, c, d, e, f] = image.affine.as_coeffs();
     let placement = if (a, b, c, d) == (1.0, 0.0, 0.0, 1.0) {
@@ -123,12 +128,18 @@ fn write_image(out: &mut String, indent: &str, image: &Image) -> std::fmt::Resul
     };
     writeln!(
         out,
-        "{indent}<image{placement} width=\"{}\" height=\"{}\" href=\"{}\"/>",
+        "{indent}<image{extra}{placement} width=\"{}\" height=\"{}\" href=\"{}\"/>",
         number(size.width),
         number(size.height),
         image.data.to_data_uri()
     )
 }
+
+/// トレース用の下敷き (§4.4 の `:background`) に付ける属性。
+///
+/// `<svg>` 直下でこの印を持つ `<image>` だけを下敷きとして読み戻す。`opacity` は他のツールで
+/// 開いたときも vink と同じく薄く見せるためのもので、読むときは見ない。
+const BACKGROUND_ATTRS: &str = " data-vink=\"background\" opacity=\"0.5\"";
 
 /// SVG 文書としてファイルに書き出す。
 pub fn write_file(document: &Document, path: &Path) -> io::Result<()> {
@@ -181,7 +192,16 @@ fn read_svg(text: &str, base: Option<&Path>) -> Result<Document, ReadError> {
     let base_style = parse_style(root, &SVG_INITIAL_STYLE);
     let mut layers: Vec<Group> = Vec::new();
     for node in root.children().filter(roxmltree::Node::is_element) {
-        if node.has_tag_name("g") {
+        if node.has_tag_name("image") && node.attribute("data-vink") == Some("background") {
+            // 下敷きは木に入れない。2つ以上あれば最後のものを使う。
+            if let Some(Shape::Image(image)) = parse_image(node, base) {
+                let transform = parse_transform(node.attribute("transform"));
+                document.background = Some(Image {
+                    affine: transform * image.affine,
+                    data: image.data,
+                });
+            }
+        } else if node.has_tag_name("g") {
             let name = node
                 .attribute("id")
                 .filter(|id| !id.is_empty())
@@ -1261,6 +1281,44 @@ mod tests {
         let source = document_with_image(affine, 4, 3);
         let read = only_image(&from_svg(&to_svg(&source)).unwrap()).affine;
         assert_eq!(read, affine);
+    }
+
+    #[test]
+    fn 下敷きは印付きでsvg直下の先頭に書き下敷きとして読み戻す() {
+        let mut source = document_with_image(Affine::translate((40.0, 24.0)), 4, 3);
+        let data = ImageData::decode(crate::image::tests::png(8, 6)).unwrap();
+        let affine = Affine::translate((0.0, 50.0)) * Affine::scale(100.0);
+        source.background = Some(Image {
+            affine,
+            data: Arc::new(data),
+        });
+        let svg = to_svg(&source);
+        let first = svg.lines().nth(2).expect("<svg> の次の行");
+        assert!(
+            first
+                .starts_with(r#"  <image data-vink="background" opacity="0.5" transform="matrix("#),
+            "図形より下に描かれるよう先頭に置く: {svg}"
+        );
+
+        let read = from_svg(&svg).unwrap();
+        let background = read.background.clone().expect("下敷きとして読む");
+        assert_eq!(background.affine, affine);
+        assert_eq!(background.data, source.background.unwrap().data);
+        assert_eq!(read.leaf_count(), 1, "下敷きは図形に数えない");
+        assert_eq!(only_image(&read).affine, Affine::translate((40.0, 24.0)));
+    }
+
+    #[test]
+    fn 印の無いsvg直下の画像は図形として読む() {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                 <image opacity="0.5" width="4" height="3" href="{}"/>
+               </svg>"#,
+            png_data_uri(4, 3)
+        );
+        let read = from_svg(&svg).unwrap();
+        assert!(read.background.is_none());
+        assert_eq!(read.leaf_count(), 1);
     }
 
     fn png_data_uri(width: u16, height: u16) -> String {
