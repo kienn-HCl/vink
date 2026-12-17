@@ -27,7 +27,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 
 ## 現在の状態
 
-開発初期であり、M11 (グループ) まで実装した。
+開発初期であり、M11 (グループ) までと、M12 (画像) の配置まで実装した。
 線と図形を描き、オブジェクトを選んで編集や変形をして、SVG として読み書きできる。
 
 - グリッド付きキャンバスの表示
@@ -44,6 +44,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - 線と塗りの指定 (`:fill` `:stroke`)
 - グループ: 一回の作図で描いたものをまとめる、`ag` で指す (`dag` `yag` `vag`)、`:group` `:ungroup`
 - レイヤー: `o` で新しいレイヤーに描く、`:layer` で一覧と切り替え
+- 画像 (PNG / JPEG) の配置 (`:image`)。他のオブジェクトと同じく動かす・回す・拡大縮小できる。SVG には埋め込んで書き出す
 - `:w` での保存と `:e` での読み込み
 - コマンドラインの入力履歴と補完
 - ズームとパン (`zi` `zo` `zz`)、画面に対する移動 (`H` `M` `L` `g0` `gm` `g$`)
@@ -52,8 +53,8 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - Linux と Windows のバイナリの配布 (下の「入手」)
 - Lua の設定ファイルによるキー割り当て・既定値・ユーザー定義コマンド (下の「設定ファイル」)
 
-曲線、画像、テキストはまだ無い。
-次は画像、そのあとテキストの順に進める。
+曲線とテキスト、トレース用の下敷き画像はまだ無い。
+次は下敷き画像、そのあとテキストの順に進める。
 マイルストーンの全体像と今後の課題は [vink-spec.md](vink-spec.md) の §7 と §8 を参照。
 
 ### 今動くキー
@@ -151,6 +152,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 | `:set ruler` / `noruler` / `ruler!` | カーソルからの相対目盛りの表示 |
 | `:set grid` / `nogrid` / `grid!` | グリッド線の表示 |
 | `:resize WxH` | キャンバスサイズを変える |
+| `:image file` | PNG か JPEG の画像を、左上をカーソルに合わせて置く。1 画素が 1 単位の大きさで、`s` `r` などで変形できる。掴むときは画像の縁にカーソルを置く |
 | `:move X Y` / `:scale N%` / `:rotate N` | 対象を数値指定で変形する。基準点は対象の中心 |
 | `:source [file]` | 設定ファイルを読み直す。`file` を渡せば、そのファイルを今の設定に足して読む |
 

@@ -19,10 +19,13 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Shape as _, Size, Vec2};
 use kurbo::{ParamCurve as _, ParamCurveNearest as _, PathEl, PathSeg};
 use peniko::Color;
+
+use crate::image::ImageData;
 
 /// キャンバスサイズの既定値。仕様に定めがないので暫定 (§9)。`:resize WxH` で変更する (M4)。
 pub const DEFAULT_CANVAS: Size = Size::new(800.0, 600.0);
@@ -187,6 +190,69 @@ pub enum Shape {
     Path(BezPath),
     Rect(RotatedRect),
     Ellipse(Ellipse),
+    /// 配置した画像 (M12)。
+    Image(Image),
+}
+
+/// 配置した画像 (M12)。
+///
+/// 画素の座標 (左上が原点、1 画素が 1 単位) を親の座標へ運ぶ変換 `affine` を持つ。変換は
+/// 一般のアフィン変換で、回転も軸ごとの拡大もせん断も、合成してそのまま持つ。矩形のように
+/// 「回転 + 軸平行な形」へ分解しないのは、画像は鏡映や半回転で見た目が変わるので、分解して
+/// 向きの情報を捨てられないため (§9)。SVG では `<image transform="matrix(...)">` になる。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub affine: Affine,
+    /// 画素と元のバイト列。複製しても画素は共有する。
+    pub data: Arc<ImageData>,
+}
+
+impl Image {
+    /// 左上を `origin` に置き、1 画素を 1 単位にした画像。
+    pub fn at(origin: Point, data: Arc<ImageData>) -> Self {
+        Self {
+            affine: Affine::translate(origin.to_vec2()),
+            data,
+        }
+    }
+
+    /// 画素の座標での画像の範囲。
+    pub fn pixel_rect(&self) -> Rect {
+        self.data.size().to_rect()
+    }
+
+    /// 4つの角。左上・右上・右下・左下 (画素の座標で見た向き) の順で、変換後の位置で返す。
+    pub fn corners(&self) -> [Point; 4] {
+        let r = self.pixel_rect();
+        [
+            self.affine * Point::new(r.x0, r.y0),
+            self.affine * Point::new(r.x1, r.y0),
+            self.affine * Point::new(r.x1, r.y1),
+            self.affine * Point::new(r.x0, r.y1),
+        ]
+    }
+
+    /// 縁 (4つの角を結んだ閉じたパス)。当たり判定はこの縁で取る (§9)。
+    pub fn to_path(&self) -> BezPath {
+        let corners = self.corners();
+        let mut path = BezPath::new();
+        path.move_to(corners[0]);
+        for corner in &corners[1..] {
+            path.line_to(*corner);
+        }
+        path.close_path();
+        path
+    }
+
+    pub fn bounding_box(&self) -> Rect {
+        let corners = self.corners();
+        corners
+            .iter()
+            .skip(1)
+            .fold(Rect::from_points(corners[0], corners[0]), |acc, p| {
+                acc.union_pt(*p)
+            })
+    }
 }
 
 impl Shape {
@@ -201,6 +267,7 @@ impl Shape {
             Shape::Path(path) => path.clone(),
             Shape::Rect(rect) => rect.to_path(),
             Shape::Ellipse(ellipse) => ellipse.to_path(PATH_TOLERANCE),
+            Shape::Image(image) => image.to_path(),
         }
     }
 
@@ -209,13 +276,15 @@ impl Shape {
             Shape::Path(path) => path.bounding_box(),
             Shape::Rect(rect) => rect.bounding_box(),
             Shape::Ellipse(ellipse) => ellipse.bounding_box(),
+            Shape::Image(image) => image.bounding_box(),
         }
     }
 
     /// 変換を適用する。
     ///
     /// 楕円はどんなアフィン変換でも楕円のままだが、矩形はせん断が入ると
-    /// 平行四辺形になる。そのときだけパスへ落とす。
+    /// 平行四辺形になる。そのときだけパスへ落とす。画像は変換を合成して持つので、
+    /// どんな変換でも画像のまま。
     pub fn transformed(&self, affine: Affine) -> Shape {
         match self {
             Shape::Path(path) => {
@@ -242,6 +311,10 @@ impl Shape {
                     Shape::Ellipse(transformed)
                 }
             }
+            Shape::Image(image) => Shape::Image(Image {
+                affine: affine * image.affine,
+                data: Arc::clone(&image.data),
+            }),
         }
     }
 }
@@ -290,6 +363,8 @@ impl Object {
                 let (sin, cos) = rotation.sin_cos();
                 ellipse.center() + Vec2::new(radii.x * cos, radii.x * sin)
             }
+            // 画像の左上 (画素の原点)。置いたときにカーソルがあった位置。
+            Shape::Image(image) => image.corners()[0],
         }
     }
 
@@ -298,6 +373,7 @@ impl Object {
     /// - パス: 最後の頂点。閉じたパスでは閉じる直前の頂点
     /// - 矩形: 代表点の対角の角
     /// - 楕円: 代表点の反対側 (自分の軸の左端)
+    /// - 画像: 代表点 (左上) の対角の右下
     ///
     /// 矩形と楕円は輪郭のパスが始点へ戻って閉じるので、「輪郭の最後の点」を採ると楕円では
     /// 代表点と同じ点になり、`e` が `w` と同じ所にしか行けない。矩形の最後の頂点も始点の
@@ -322,6 +398,7 @@ impl Object {
                 let (sin, cos) = rotation.sin_cos();
                 ellipse.center() - Vec2::new(radii.x * cos, radii.x * sin)
             }
+            Shape::Image(image) => image.corners()[2],
         }
     }
 
@@ -332,6 +409,7 @@ impl Object {
     ///   文字になり、繋ぐ先は中点より端点のほうが多いため)。閉じたパスの閉じる辺も数える
     /// - 矩形: 4つの角、4辺の中点、中心。回転した矩形では回転後の位置
     /// - 楕円: 四分点4つ (自分の軸の右・下・左・上) と中心。回転した楕円では回転後の位置
+    /// - 画像: 矩形と同じく、4つの角、4辺の中点、中心
     ///
     /// 格子からは外れうる。丸めるのは呼び出し側の仕事ではない (着地は丸めない、§3.2)。
     pub fn snap_points(&self) -> Vec<Point> {
@@ -353,15 +431,8 @@ impl Object {
                 vertices.extend(midpoints);
                 vertices
             }
-            Shape::Rect(rect) => {
-                let corners = rect.corners();
-                let mut points = corners.to_vec();
-                for i in 0..4 {
-                    points.push(corners[i].midpoint(corners[(i + 1) % 4]));
-                }
-                points.push(rect.center());
-                points
-            }
+            Shape::Rect(rect) => corners_midpoints_center(rect.corners()),
+            Shape::Image(image) => corners_midpoints_center(image.corners()),
             Shape::Ellipse(ellipse) => {
                 let (radii, rotation) = ellipse.radii_and_rotation();
                 let center = ellipse.center();
@@ -410,6 +481,16 @@ impl Object {
     pub fn apply_affine(&mut self, affine: Affine) {
         self.shape = self.shape.transformed(affine);
     }
+}
+
+/// 四角形の注目点。4つの角、4辺の中点、中心 (角の平均) の順。
+fn corners_midpoints_center(corners: [Point; 4]) -> Vec<Point> {
+    let mut points = corners.to_vec();
+    for i in 0..4 {
+        points.push(corners[i].midpoint(corners[(i + 1) % 4]));
+    }
+    points.push(corners[0].midpoint(corners[2]));
+    points
 }
 
 /// 距離計算の許容誤差。カーソル判定はグリッド単位なので、これで十分細かい。

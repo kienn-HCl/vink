@@ -10,11 +10,13 @@
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Ellipse, Point, Rect, Size, Vec2};
 use peniko::Color;
 
-use crate::document::{Document, Group, Node, Object, Rigid, Shape, Style};
+use crate::document::{Document, Group, Image, Node, Object, Rigid, Shape, Style};
+use crate::image::ImageData;
 
 /// SVG 文書として直列化する。
 ///
@@ -92,7 +94,40 @@ fn write_object(out: &mut String, object: &Object, depth: usize) {
                 rotate_attr(rotation, center)
             )
         }
+        Shape::Image(image) => write_image(out, &indent, image),
     };
+}
+
+/// 画像を `<image>` として書く (M12)。画素は data URI で埋め込む (§9)。
+///
+/// 幅と高さは画素の数のままにし、配置は `transform` が持つ。平行移動だけなら `x` `y` で、
+/// それ以外は `matrix(...)` で出す。参照先の属性は SVG 2 の `href` で書く。スタイルは
+/// 画像に効かないので書かない。
+fn write_image(out: &mut String, indent: &str, image: &Image) -> std::fmt::Result {
+    let size = image.data.size();
+    let [a, b, c, d, e, f] = image.affine.as_coeffs();
+    let placement = if (a, b, c, d) == (1.0, 0.0, 0.0, 1.0) {
+        let mut attrs = String::new();
+        if e != 0.0 {
+            let _ = write!(attrs, " x=\"{}\"", number(e));
+        }
+        if f != 0.0 {
+            let _ = write!(attrs, " y=\"{}\"", number(f));
+        }
+        attrs
+    } else {
+        format!(
+            " transform=\"matrix({})\"",
+            [a, b, c, d, e, f].map(number).join(" ")
+        )
+    };
+    writeln!(
+        out,
+        "{indent}<image{placement} width=\"{}\" height=\"{}\" href=\"{}\"/>",
+        number(size.width),
+        number(size.height),
+        image.data.to_data_uri()
+    )
 }
 
 /// SVG 文書としてファイルに書き出す。
@@ -101,9 +136,11 @@ pub fn write_file(document: &Document, path: &Path) -> io::Result<()> {
 }
 
 /// SVG ファイルを読み込む (§4.4 の `:e`)。
+///
+/// `<image>` がファイルを参照していれば、相対パスは SVG ファイルのあるディレクトリから引く。
 pub fn read_file(path: &Path) -> Result<Document, ReadError> {
     let text = std::fs::read_to_string(path).map_err(ReadError::Io)?;
-    from_svg(&text)
+    read_svg(&text, path.parent())
 }
 
 /// SVG 文書からドキュメントを組み立てる。
@@ -115,7 +152,13 @@ pub fn read_file(path: &Path) -> Result<Document, ReadError> {
 /// `<svg>` 直下の `<g>` がレイヤー、その中の `<g>` がグループになる。`transform` は
 /// 剛体の部分をグループに持たせ、残り (拡大縮小・せん断) は子の座標へ焼き込む (§9)。
 /// 線と塗りの属性は `<g>` から子へ継承する。
+#[cfg(test)]
 pub fn from_svg(text: &str) -> Result<Document, ReadError> {
+    read_svg(text, None)
+}
+
+/// [`from_svg`] の本体。`base` は `<image>` の相対パスを引く起点 (無ければカレント)。
+fn read_svg(text: &str, base: Option<&Path>) -> Result<Document, ReadError> {
     let xml = roxmltree::Document::parse(text).map_err(ReadError::Parse)?;
     let root = xml.root_element();
     if !root.has_tag_name("svg") {
@@ -135,7 +178,7 @@ pub fn from_svg(text: &str) -> Result<Document, ReadError> {
     // `<svg>` に書いた線と塗りも子へ継承する。何も書いていなければ SVG の初期値
     // (塗りは黒、線は無し、線の太さは 1) から始める。vink の新しく描くものの既定
     // (ペン) を当てると、他のツールで作ったファイルの見た目が変わってしまう (§9)。
-    let base = parse_style(root, &SVG_INITIAL_STYLE);
+    let base_style = parse_style(root, &SVG_INITIAL_STYLE);
     let mut layers: Vec<Group> = Vec::new();
     for node in root.children().filter(roxmltree::Node::is_element) {
         if node.has_tag_name("g") {
@@ -146,10 +189,12 @@ pub fn from_svg(text: &str) -> Result<Document, ReadError> {
             let mut layer = document.new_layer(name);
             let (rigid, rest) = Rigid::split(parse_transform(node.attribute("transform")));
             layer.transform = rigid;
-            let style = parse_style(node, &base);
-            layer.children = read_children(node, &mut document, &style, rest);
+            let style = parse_style(node, &base_style);
+            layer.children = read_children(node, &mut document, &style, rest, base);
             layers.push(layer);
-        } else if let Some(read) = read_node(node, &mut document, &base, Affine::IDENTITY) {
+        } else if let Some(read) =
+            read_node(node, &mut document, &base_style, Affine::IDENTITY, base)
+        {
             // グループに入っていない図形は最初のレイヤーへまとめる。
             if layers.is_empty() {
                 layers.push(document.new_layer("layer0"));
@@ -174,11 +219,12 @@ fn read_children(
     document: &mut Document,
     inherited: &Style,
     bake: Affine,
+    base: Option<&Path>,
 ) -> Vec<Node> {
     parent
         .children()
         .filter(roxmltree::Node::is_element)
-        .filter_map(|node| read_node(node, document, inherited, bake))
+        .filter_map(|node| read_node(node, document, inherited, bake, base))
         .collect()
 }
 
@@ -192,6 +238,7 @@ fn read_node(
     document: &mut Document,
     inherited: &Style,
     bake: Affine,
+    base: Option<&Path>,
 ) -> Option<Node> {
     let mut style = parse_style(node, inherited);
     let affine = bake * parse_transform(node.attribute("transform"));
@@ -202,10 +249,14 @@ fn read_node(
             .attribute("id")
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
-        group.children = read_children(node, document, &style, rest);
+        group.children = read_children(node, document, &style, rest, base);
         return (!group.children.is_empty()).then_some(Node::Group(group));
     }
-    let mut shape = parse_shape(node)?;
+    let mut shape = if node.has_tag_name("image") {
+        parse_image(node, base)?
+    } else {
+        parse_shape(node)?
+    };
     if affine != Affine::IDENTITY {
         shape = shape.transformed(affine);
         let factor = affine.determinant().abs().sqrt();
@@ -262,9 +313,73 @@ fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
             }
             Some(Shape::Path(path))
         }
-        // テキストや画像は vink のドキュメントモデルに対応物がない (§3.1)。
+        // テキストは vink のドキュメントモデルに対応物がない (§3.1、M13)。
         _ => None,
     }
+}
+
+/// `<image>` を読む (M12)。読めなければ `None` (要素ごと飛ばす)。
+///
+/// 参照先は `href` と、SVG 1.1 の `xlink:href` の両方を見る。data URI ならそれを、そうで
+/// なければファイルのパスとして `base` から引く (http などは読まない)。読んだ画像は
+/// 書き出すときに埋め込む。
+///
+/// `x` `y` `width` `height` の枠へ、`preserveAspectRatio` に従って収める。`none` なら枠いっぱい
+/// に引き伸ばし、それ以外は縦横比を保って枠の中央に収める (SVG の既定の `xMidYMid meet`)。
+/// 寄せる位置と `slice` の違いは扱わない。幅か高さが無ければ画素の数を使う。
+fn parse_image(node: roxmltree::Node, base: Option<&Path>) -> Option<Shape> {
+    const XLINK: &str = "http://www.w3.org/1999/xlink";
+    let href = node
+        .attribute("href")
+        .or_else(|| node.attribute((XLINK, "href")))?
+        .trim();
+    let data = if href.starts_with("data:") {
+        ImageData::from_data_uri(href).ok()?
+    } else {
+        if href.contains("://") && !href.starts_with("file://") {
+            return None;
+        }
+        let path = Path::new(href.strip_prefix("file://").unwrap_or(href));
+        let path = match base {
+            Some(base) if path.is_relative() => base.join(path),
+            _ => path.to_path_buf(),
+        };
+        ImageData::read_file(&path).ok()?
+    };
+    // 位置は負でもよいが、大きさは正のものだけ読む (0 以下は描かれない)。
+    let position = |name: &str| {
+        node.attribute(name)
+            .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    let pixels = data.size();
+    let (x, y) = (position("x"), position("y"));
+    let width = match node.attribute("width") {
+        Some(value) => parse_length(value)?,
+        None => pixels.width,
+    };
+    let height = match node.attribute("height") {
+        Some(value) => parse_length(value)?,
+        None => pixels.height,
+    };
+    let (sx, sy) = (width / pixels.width, height / pixels.height);
+    let stretch = node
+        .attribute("preserveAspectRatio")
+        .is_some_and(|value| value.trim() == "none");
+    let fit = if stretch {
+        Affine::translate((x, y)) * Affine::scale_non_uniform(sx, sy)
+    } else {
+        let scale = sx.min(sy);
+        let offset = Vec2::new(
+            (width - pixels.width * scale) / 2.0,
+            (height - pixels.height * scale) / 2.0,
+        );
+        Affine::translate(Vec2::new(x, y) + offset) * Affine::scale(scale)
+    };
+    Some(Shape::Image(Image {
+        affine: fit,
+        data: Arc::new(data),
+    }))
 }
 
 /// `transform` 属性を1つのアフィン変換に読む。
@@ -1083,5 +1198,145 @@ mod tests {
         let svg = to_svg(&document);
         assert!(svg.contains("stroke=\"none\""), "{svg}");
         assert_eq!(styles_of(&svg), vec![style]);
+    }
+
+    /// 画像1つだけのドキュメント。
+    fn document_with_image(affine: Affine, width: u16, height: u16) -> Document {
+        let mut document = Document::default();
+        let data = ImageData::decode(crate::image::tests::png(width, height)).unwrap();
+        let shape = Shape::Image(Image {
+            affine,
+            data: Arc::new(data),
+        });
+        let object = document.new_object(shape, Style::default());
+        for placement in document.append_placements(vec![object.into()]) {
+            document.insert_placement(&placement);
+        }
+        document
+    }
+
+    fn only_image(document: &Document) -> Image {
+        match &document.nth_leaf(0).expect("画像が1つある").shape {
+            Shape::Image(image) => image.clone(),
+            other => panic!("画像のはず: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 画像は元のバイト列ごと埋め込んで往復する() {
+        let source = document_with_image(Affine::translate((40.0, 24.0)), 4, 3);
+        let svg = to_svg(&source);
+        assert!(
+            svg.contains(
+                r#"<image x="40" y="24" width="4" height="3" href="data:image/png;base64,"#
+            ),
+            "{svg}"
+        );
+        // 画像はスタイルを持たない (§9)。
+        let line = svg.lines().find(|line| line.contains("<image")).unwrap();
+        assert!(!line.contains("fill") && !line.contains("stroke"), "{line}");
+
+        let image = only_image(&from_svg(&svg).unwrap());
+        assert_eq!(image.affine, Affine::translate((40.0, 24.0)));
+        assert_eq!(image.data, only_image(&source).data, "バイト列が変わらない");
+    }
+
+    #[test]
+    fn 回した画像は行列で往復する() {
+        let affine = Affine::translate((100.0, 50.0)) * Affine::rotate(0.5) * Affine::scale(2.0);
+        let source = document_with_image(affine, 4, 3);
+        let svg = to_svg(&source);
+        assert!(svg.contains("transform=\"matrix("), "{svg}");
+
+        let read = only_image(&from_svg(&svg).unwrap()).affine.as_coeffs();
+        for (got, want) in read.iter().zip(affine.as_coeffs()) {
+            assert!((got - want).abs() < 1e-6, "{read:?} != {affine:?}");
+        }
+    }
+
+    #[test]
+    fn 鏡像の画像も向きを保つ() {
+        // 矩形と違い、裏返しや半回転を畳まない。画像は向きで見た目が変わる。
+        let affine = Affine::translate((10.0, 10.0)) * Affine::FLIP_X;
+        let source = document_with_image(affine, 4, 3);
+        let read = only_image(&from_svg(&to_svg(&source)).unwrap()).affine;
+        assert_eq!(read, affine);
+    }
+
+    fn png_data_uri(width: u16, height: u16) -> String {
+        ImageData::decode(crate::image::tests::png(width, height))
+            .unwrap()
+            .to_data_uri()
+    }
+
+    #[test]
+    fn xlink_hrefの画像も読む() {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+                 <image x="8" y="8" width="8" height="6" xlink:href="{}"/>
+               </svg>"#,
+            png_data_uri(4, 3)
+        );
+        let image = only_image(&from_svg(&svg).unwrap());
+        assert_eq!(
+            image.bounding_box(),
+            Rect::new(8.0, 8.0, 16.0, 14.0),
+            "画素の 2 倍の大きさで置かれる"
+        );
+    }
+
+    #[test]
+    fn 縦横比が違えば中央に収め_noneなら引き伸ばす() {
+        let uri = png_data_uri(4, 2);
+        let read = |extra: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg">
+                     <image width="40" height="40" {extra} href="{uri}"/>
+                   </svg>"#
+            );
+            only_image(&from_svg(&svg).unwrap()).bounding_box()
+        };
+        assert_eq!(
+            read(""),
+            Rect::new(0.0, 10.0, 40.0, 30.0),
+            "既定は収めて中央"
+        );
+        assert_eq!(
+            read(r#"preserveAspectRatio="none""#),
+            Rect::new(0.0, 0.0, 40.0, 40.0)
+        );
+    }
+
+    #[test]
+    fn 相対パスの画像はsvgの置き場所から引く() {
+        let dir = std::env::temp_dir().join(format!("vink-image-ref-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pic.png"), crate::image::tests::png(4, 3)).unwrap();
+        let svg_path = dir.join("doc.svg");
+        std::fs::write(
+            &svg_path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="pic.png"/></svg>"#,
+        )
+        .unwrap();
+
+        let document = read_file(&svg_path).unwrap();
+        assert_eq!(
+            only_image(&document).bounding_box(),
+            Rect::new(0.0, 0.0, 4.0, 3.0)
+        );
+        // 書き出すときは埋め込みになる。
+        assert!(to_svg(&document).contains("href=\"data:image/png;base64,"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ネット上の画像や壊れた画像は読み飛ばす() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg">
+                       <image href="https://example.com/a.png" width="4" height="4"/>
+                       <image href="data:image/png;base64,AAAA" width="4" height="4"/>
+                       <rect width="4" height="4"/>
+                     </svg>"#;
+        let document = from_svg(svg).unwrap();
+        assert_eq!(document.leaf_count(), 1, "矩形だけが残る");
     }
 }

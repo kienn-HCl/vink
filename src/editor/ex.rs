@@ -5,6 +5,7 @@
 //! 同じく [`VALUE_SETTINGS`] と [`Display::ALL`] から引く。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use kurbo::{Point, Size};
 use peniko::Color;
@@ -13,8 +14,9 @@ use super::{
     Action, CommandReturn, DONE, Editor, Error, ModeState, ObjectId, RunResult, TargetPolicy, info,
 };
 use crate::cmdline::{self, ArgKind, Vocabulary};
-use crate::document::{Document, Node, StylePatch};
+use crate::document::{Document, Image, Node, Shape, Style, StylePatch};
 use crate::history::{Command as EditCommand, CommandKind, History};
+use crate::image::ImageData;
 use crate::input::key::{Key, KeyCode};
 use crate::input::{Display, TransformAmount, TransformVerb};
 use crate::svg;
@@ -93,6 +95,14 @@ pub const EX_COMMANDS: &[ExCommand] = &[
         arg: ArgKind::None,
         repeatable: false,
         run: |editor, _| editor.new_document(true),
+    },
+    // 画像をカーソルの位置へ置く (M12)。ドキュメントを変えるが、暗黙の対象を取らないので
+    // `.` の対象にしない (`:resize` と同じ)。
+    ExCommand {
+        name: "image",
+        arg: ArgKind::Path,
+        repeatable: false,
+        run: |editor, arg| editor.insert_image(arg),
     },
     // 設定ファイルを読み直す (M10)。引数があればそのファイルを今の状態に足して読む。
     ExCommand {
@@ -437,6 +447,31 @@ impl Editor {
         let read = format!("read {}: {count} object(s)", path.display());
         self.document.file = Some(path);
         info(read)
+    }
+
+    /// `:image file` — 画像を読み、左上をカーソルに合わせて今のレイヤーの一番上へ置く (M12)。
+    ///
+    /// 1 画素をキャンバスの 1 単位にした大きさで置く。大きさは置いたあとで `s` や `:scale` で
+    /// 変える。置くのは1回の undo で戻る。
+    fn insert_image(&mut self, argument: Option<&str>) -> RunResult {
+        let path = PathBuf::from(argument.ok_or("usage: :image <file.png|file.jpg>")?);
+        let data = ImageData::read_file(&path)
+            .map_err(|error| Error::from(format!("can't read {}: {error}", path.display())))?;
+        let size = data.size();
+        let shape = Shape::Image(Image::at(self.cursor, Arc::new(data)));
+        let object = self.document.new_object(shape, Style::default());
+        let placements = self.document.append_placements(vec![Node::Object(object)]);
+        self.history.push(
+            EditCommand::new(CommandKind::Insert(placements)),
+            &mut self.document,
+        );
+        self.consume_selection();
+        info(format!(
+            "image: {} ({}x{})",
+            path.display(),
+            size.width,
+            size.height
+        ))
     }
 
     /// `:enew` — 白紙から始める (§4.4)。
