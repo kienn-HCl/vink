@@ -190,7 +190,7 @@ mod basics {
     // --- 図形挿入 (§4.2 の `R` `C`) ---
 
     /// レイヤーを差し替えて図形を並べる。z順は引数の順。
-    fn editor_with_shapes(shapes: Vec<Shape>) -> Editor {
+    pub(super) fn editor_with_shapes(shapes: Vec<Shape>) -> Editor {
         let mut editor = Editor::default();
         let mut layer = editor.document.new_layer("layer0");
         for shape in shapes {
@@ -7114,5 +7114,153 @@ mod point_edit_tests {
             canvas(&editor).elements()[1].end_point().unwrap(),
             before.elements()[1].end_point().unwrap()
         ));
+    }
+}
+
+mod segment_tests {
+    //! `~` (区間の直線と曲線の切り替え) (§4.1)。
+    use super::basics::{editor_at, editor_with_shapes, feed};
+    use super::*;
+    use kurbo::{ParamCurve, PathEl};
+
+    fn only_path(editor: &Editor) -> BezPath {
+        let objects: Vec<&Object> = editor.document.objects().collect();
+        assert_eq!(objects.len(), 1, "{objects:?}");
+        match &objects[0].shape {
+            Shape::Path(path) => path.clone(),
+            other => panic!("パスのはず: {other:?}"),
+        }
+    }
+
+    fn kinds(path: &BezPath) -> String {
+        path.elements()
+            .iter()
+            .map(|el| match el {
+                PathEl::MoveTo(_) => 'M',
+                PathEl::LineTo(_) => 'L',
+                PathEl::QuadTo(..) => 'Q',
+                PathEl::CurveTo(..) => 'C',
+                PathEl::ClosePath => 'Z',
+            })
+            .collect()
+    }
+
+    fn collinear_opposite(u: Vec2, v: Vec2) -> bool {
+        u.cross(v).abs() < 1e-6 * u.hypot() * v.hypot() && u.dot(v) < 0.0
+    }
+
+    #[test]
+    fn 直線の区間を曲げてもう一度押すと直線に戻る() {
+        let mut editor = editor_at(80.0, 80.0);
+        // (80,80) → (112,80) → (112,112) → (144,112)
+        feed(&mut editor, "i4l<Space>4j<Space>4l<Space><Esc>");
+        let before = only_path(&editor);
+        editor.cursor = Point::new(112.0, 96.0);
+        feed(&mut editor, "~");
+        let bent = only_path(&editor);
+        assert_eq!(kinds(&bent), "MLCL");
+        // 端点は変わらない。
+        assert_eq!(
+            bent.elements()[2].end_point(),
+            before.elements()[2].end_point()
+        );
+        assert_eq!(bent.elements()[1], before.elements()[1]);
+        assert_eq!(bent.elements()[3], before.elements()[3]);
+        feed(&mut editor, "~");
+        assert_eq!(only_path(&editor), before);
+        feed(&mut editor, "uu");
+        assert_eq!(only_path(&editor), before);
+        feed(&mut editor, "<C-r>");
+        assert_eq!(only_path(&editor), bent);
+    }
+
+    #[test]
+    fn 前後の無い直線は進む向きの左へ膨らむ() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i12l<Space><Esc>");
+        editor.cursor = Point::new(128.0, 80.0);
+        feed(&mut editor, "~");
+        let path = only_path(&editor);
+        let PathEl::CurveTo(c1, c2, end) = path.elements()[1] else {
+            panic!("{path:?}")
+        };
+        assert_eq!(end, Point::new(176.0, 80.0));
+        // 右へ進む線は上 (y が小さいほう) へ、弦の 1/4 だけ膨らむ。
+        let middle = kurbo::CubicBez::new(Point::new(80.0, 80.0), c1, c2, end).eval(0.5);
+        assert!((middle.y - (80.0 - 24.0)).abs() < 1e-9, "{middle:?}");
+    }
+
+    #[test]
+    fn 曲線の区間は端点を結ぶ直線になる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iB4l4k<Space>4l4j<Space>4l4k<Space><Esc>");
+        editor.cursor = Point::new(144.0, 80.0);
+        feed(&mut editor, "~");
+        let path = only_path(&editor);
+        assert_eq!(kinds(&path), "MCLC");
+        assert_eq!(path.elements()[2], PathEl::LineTo(Point::new(144.0, 80.0)));
+    }
+
+    #[test]
+    fn 曲線の隣の直線を曲げると継ぎ目がなめらかになる() {
+        let mut editor = editor_at(80.0, 80.0);
+        // 曲線2区間のあとに直線。
+        feed(&mut editor, "iB4l4k<Space>4l4j<Space>P4l<Space><Esc>");
+        editor.cursor = Point::new(160.0, 80.0);
+        feed(&mut editor, "~");
+        let path = only_path(&editor);
+        assert_eq!(kinds(&path), "MCCC");
+        let (PathEl::CurveTo(_, c2, joint), PathEl::CurveTo(c1, _, _)) =
+            (path.elements()[2], path.elements()[3])
+        else {
+            unreachable!()
+        };
+        assert!(
+            collinear_opposite(c2 - joint, c1 - joint),
+            "{c2:?} {joint:?} {c1:?}"
+        );
+    }
+
+    #[test]
+    fn ドットで別の区間にも繰り返せる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i4l<Space>4j<Space>4l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 80.0);
+        feed(&mut editor, "~");
+        editor.cursor = Point::new(128.0, 112.0);
+        feed(&mut editor, ".");
+        assert_eq!(kinds(&only_path(&editor)), "MCLC");
+    }
+
+    #[test]
+    fn パス以外の上ではエラーになり何も変えない() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iR4l4j<Space><Esc>");
+        let before = format!("{:?}", editor.document.objects().collect::<Vec<_>>());
+        editor.cursor = Point::new(80.0, 80.0);
+        feed(&mut editor, "~");
+        assert_eq!(
+            format!("{:?}", editor.document.objects().collect::<Vec<_>>()),
+            before
+        );
+    }
+
+    #[test]
+    fn 閉じる線も曲げられる() {
+        let mut path = BezPath::new();
+        path.move_to((80.0, 80.0));
+        path.line_to((144.0, 80.0));
+        path.line_to((144.0, 144.0));
+        path.close_path();
+        let mut editor = editor_with_shapes(vec![Shape::Path(path)]);
+        // 閉じる線 (144,144) → (80,80) の上。
+        editor.cursor = Point::new(112.0, 112.0);
+        feed(&mut editor, "~");
+        let bent = only_path(&editor);
+        assert_eq!(kinds(&bent), "MLLCZ");
+        assert_eq!(bent.elements()[3].end_point(), Some(Point::new(80.0, 80.0)));
+        // 戻すと閉じる線は明示した直線になる (形は同じ)。
+        feed(&mut editor, "~");
+        assert_eq!(kinds(&only_path(&editor)), "MLLLZ");
     }
 }

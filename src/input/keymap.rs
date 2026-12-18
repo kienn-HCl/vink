@@ -279,6 +279,7 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("<C-v>", Bind::Simple(SimpleAction::VisualBlock)),
     ("gv", Bind::Simple(SimpleAction::RestoreSelection)),
     ("B", Bind::Simple(SimpleAction::EditPoints)),
+    ("~", Bind::Simple(SimpleAction::ToggleSegment)),
 ];
 
 /// ノーマルモードでオペレータが目的語を待っているあいだの割り当て (vim の operator-pending)。

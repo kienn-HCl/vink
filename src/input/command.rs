@@ -168,6 +168,8 @@ impl TransformVerb {
 /// 目的語を取らない単発の動作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimpleAction {
+    /// `~` — カーソル直下の区間の直線と曲線を切り替える (§4.1)。
+    ToggleSegment,
     /// `B` — カーソル直下のパスの頂点と制御点の編集に入る (§4.7)。
     EditPoints,
     /// 制御点の編集中の `c` — 掴んだ制御点だけを動かすか、反対側も揃えるかを切り替える。
