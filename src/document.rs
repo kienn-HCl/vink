@@ -620,15 +620,22 @@ const DISTANCE_ACCURACY: f64 = 0.1;
 fn segment_to_line_distance(segment: PathSeg, line: Line) -> f64 {
     match segment {
         PathSeg::Line(other) => line_to_line_distance(other, line),
-        // 曲線 (§8) はまだ作れない。導入するときに専用の判定へ差し替える。
-        // それまでは端点と中点で粗く見ておく。
-        other => [0.0, 0.5, 1.0]
-            .into_iter()
-            .map(|t| line.nearest(other.eval(t), DISTANCE_ACCURACY).distance_sq)
-            .fold(f64::INFINITY, f64::min)
-            .sqrt(),
+        // 曲線は細かい弦に分けて線分同士で測る。カーソルはグリッド単位で動くので、この細かさで足りる。
+        curve => {
+            let mut from = curve.eval(0.0);
+            let mut nearest = f64::INFINITY;
+            for i in 1..=CURVE_CHORDS {
+                let to = curve.eval(i as f64 / CURVE_CHORDS as f64);
+                nearest = nearest.min(line_to_line_distance(Line::new(from, to), line));
+                from = to;
+            }
+            nearest
+        }
     }
 }
+
+/// 曲線を通過ルールで測るときの弦の数。
+const CURVE_CHORDS: usize = 32;
 
 /// 線分同士の最短距離。交差していれば 0。
 fn line_to_line_distance(a: Line, b: Line) -> f64 {

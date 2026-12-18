@@ -157,6 +157,9 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   `:layerdelete`、`:layerhide` `:layershow` `:layerlock` `:layerunlock`。どれも既定のキー無し。隠したレイヤーとロックしたレイヤーは
   `Document::leaves` が飛ばすのでモーション・ヒント・選択・オペレータから見えず、描画は `Document::drawn_leaves` (隠したものだけ飛ばす) を辿る。
   名前・表示・ロックの変更は `CommandKind::Layer` で履歴に積む。SVG では `display="none"` と Inkscape の `sodipodi:insensitive`。
+- **M14 (曲線) の1つ目** — ドローモードの `B` (`DrawKind::Curve`) で、続けて打った点をすべて通るなめらかな曲線を描く
+  (Catmull-Rom を3次ベジェに直す。`draw.rs` の `append_segments`)。`P` と続ければ1本のパスに繋がる (`DrawKind::is_line`)。
+  候補を見せるあいだはカーソルを次の点とみなして直前の区間も曲げる (`DrawState::next_curve_point`)。通過ルールは曲線を弦に分けて測る。
   まだ実装していないものは §1〜§6 の本文にマイルストーン番号を添えてある。
 
 ### モジュール構成
@@ -221,7 +224,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   「ただ移動する」だけで副作用を持たせない。ドローモードで形が確定するのは `Space` を
   打った瞬間 (`Editor::place_vertex`)。
 - **描けるものの種類を増やす** → `command.rs` の `DrawKind` に variant を足し、
-  `editor/draw.rs` の `shape_between` に「2点からどんな形を作るか」を書く。作図状態は
+  `editor/draw.rs` の `shape_between` に「2点からどんな形を作るか」を書く (パスに繋がる線の種類なら `is_line` と `append_segments`)。作図状態は
   「確定した点の列 + 各点の種類」なので、候補の表示も取り消しも自動的に効く。
 - **ビューの操作を増やす** → `command.rs` の `ViewAction` に variant を足し、`editor/mod.rs` の
   `apply_view` に腕を足す。座標変換は `view.rs` に閉じていて、描画もエディタも同じ式を引く。
