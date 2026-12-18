@@ -1,6 +1,7 @@
 //! 対象の決め方 (§3.2) — カーソル直下、モーションの通過ルール、ビジュアルの選択集合。
 
 use super::*;
+use crate::document::Leaf;
 
 /// 操作が対象をどう決めるか (§3.2)。対象を取る操作はどれもこのどちらかを宣言する。
 ///
@@ -108,7 +109,7 @@ impl Editor {
                 let rect = Rect::from_points(anchor, cursor);
                 self.document
                     .leaves()
-                    .filter(|leaf| leaf.is_within(rect))
+                    .filter(|leaf| self.in_focus(leaf) && leaf.is_within(rect))
                     .map(|leaf| leaf.id())
                     .collect()
             }
@@ -172,7 +173,7 @@ impl Editor {
             .last_selection
             .iter()
             .copied()
-            .filter(|&id| self.document.contains(id))
+            .filter(|&id| self.document.contains(id) && self.id_in_focus(id))
             .collect();
         if restored.is_empty() {
             return Err("no previous selection".into());
@@ -202,9 +203,29 @@ impl Editor {
     /// カーソル直下のオブジェクト (木の葉)。複数あればカーソルに近いほう、
     /// 同距離なら z順で上のものを採る。
     pub(super) fn object_under_cursor(&self) -> Option<ObjectId> {
+        self.nearest_under_cursor(|_| true)
+    }
+
+    /// カーソル直下のうち、操作の対象に取れるもの。`:set focus` のあいだは今のレイヤーの
+    /// 図形だけ (§4.4)。ほかのレイヤーの図形が手前にあっても、その奥の今のレイヤーの図形を採る。
+    pub(super) fn target_under_cursor(&self) -> Option<ObjectId> {
+        self.nearest_under_cursor(|leaf| self.in_focus(leaf))
+    }
+
+    /// 葉が操作の対象に取れるか。`:set focus` のあいだは今のレイヤーの葉だけ (§4.4)。
+    fn in_focus(&self, leaf: &Leaf) -> bool {
+        !self.focus || leaf.layer() == Some(self.document.active_layer())
+    }
+
+    /// ID で指したものが操作の対象に取れるか。選択集合を絞るのに使う。
+    fn id_in_focus(&self, id: ObjectId) -> bool {
+        !self.focus || self.document.layer_of(id) == Some(self.document.active_layer())
+    }
+
+    fn nearest_under_cursor(&self, accept: impl Fn(&Leaf) -> bool) -> Option<ObjectId> {
         let radius = self.hit_radius();
         let mut best: Option<(ObjectId, f64)> = None;
-        for leaf in self.document.leaves() {
+        for leaf in self.document.leaves().filter(|leaf| accept(leaf)) {
             // 図形ではなくカーソルのほうをオブジェクトの座標系へ移して測る (§9)。グループの
             // 変換は剛体なので、許容半径も外接矩形による粗い判定もそのまま使える。
             let cursor = leaf.to_local(self.cursor);
@@ -308,6 +329,7 @@ impl Editor {
         let radius = self.hit_radius();
         self.document
             .leaves()
+            .filter(|leaf| self.in_focus(leaf))
             .filter(|leaf| {
                 // カーソルの線分をオブジェクトの座標系へ移して測る (§9)。
                 let line = Line::new(leaf.to_local(from), leaf.to_local(to));
@@ -395,7 +417,7 @@ impl Editor {
     /// カーソル直下の葉を囲むグループを、内側から外側へ。レイヤーは含めない。
     fn groups_at_cursor(&self) -> Result<Vec<ObjectId>, Error> {
         let leaf = self
-            .object_under_cursor()
+            .target_under_cursor()
             .ok_or("no object under the cursor")?;
         let groups = self.document.enclosing_groups(leaf);
         if groups.is_empty() {
@@ -446,8 +468,14 @@ impl Editor {
         let targets: Vec<ObjectId> = match selection {
             // 選択が空でもカーソル直下には落ちない。`<C-v>` で何も囲まずに `d` を
             // 押して、カーソル直下が消えてしまわないように (§9)。消えたものは落とす。
-            Some(selection) => self.document.in_z_order(selection),
-            None => self.object_under_cursor().into_iter().collect(),
+            // `:set focus` のあいだは今のレイヤーの外を落とす。選んだあとにレイヤーを切り替えても、
+            // ほかのレイヤーの図形には効かない。
+            Some(selection) => {
+                let mut ids = self.document.in_z_order(selection);
+                ids.retain(|&id| self.id_in_focus(id));
+                ids
+            }
+            None => self.target_under_cursor().into_iter().collect(),
         };
         if targets.is_empty() {
             return Err(match selection {

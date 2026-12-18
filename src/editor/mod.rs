@@ -233,6 +233,10 @@ pub struct Editor {
     /// 格子は規則的なので、いくつ離れているか読めれば `15j` で正確に動ける。
     /// vim の `relativenumber` と同じ役目。
     pub relative_ruler: bool,
+    /// 今のレイヤーに絞るか (§4.4 の `:set focus`)。ほかのレイヤーの図形を薄く描き、
+    /// 選択とオペレータ (カーソル直下・通過ルール・矩形選択) を今のレイヤーの図形に限る。
+    /// モーションとヒントはほかのレイヤーにも止まる (描くときにつなげられるように)。
+    pub focus: bool,
     register: Option<Register>,
     /// コマンドラインの入力状態 — 文字列・履歴・補完 (§4.4)。
     command_line: CommandLine,
@@ -267,6 +271,7 @@ impl Default for Editor {
             text_size: crate::text::DEFAULT_SIZE,
             show_grid: true,
             relative_ruler: false,
+            focus: false,
             register: None,
             command_line: CommandLine::default(),
             message: None,

@@ -43,7 +43,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - カーソルからの相対目盛り(`15j` のようにカウントを打つのに使う)
 - 線と塗りの指定 (`:fill` `:stroke`)
 - グループ: 一回の作図で描いたものをまとめる、`ag` で指す (`dag` `yag` `vag`)、`:group` `:ungroup`
-- レイヤー: `o` で新しいレイヤーに描く、`:layer` で一覧と切り替え、`:tolayer` で図形を別のレイヤーへ移す、並べ替え・名前の変更・削除・隠す・ロック
+- レイヤー: `o` で新しいレイヤーに描く、`:layer` で一覧と切り替え、`:tolayer` で図形を別のレイヤーへ移す、並べ替え・名前の変更・削除・隠す・ロック、`:set focus` で今のレイヤーに絞る
 - 画像 (PNG / JPEG) の配置 (`:image`)。他のオブジェクトと同じく動かす・回す・拡大縮小できる。SVG には埋め込んで書き出す
 - トレース用の下敷き画像 (`:background`)。キャンバスに収めて薄く敷き、上から線を写せる
 - 文字 (`:text`)。日本語を含む。フォント (同梱の Noto Sans JP か OS のフォント) と大きさを選べ、他のオブジェクトと同じく動かす・回す・拡大縮小できる。`t` でキャンバスの上に直接打て、改行もできる。既にある文字は `a` で打ち足し、`c` で打ち直せる。SVG には `<text>` で書き出す。IME で日本語を打てる
@@ -177,6 +177,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 | `:set font=名前` / `fontsize=N` | 以後に置く文字のフォント / 大きさ。既定は Noto Sans JP の 24 |
 | `:set ruler` / `noruler` / `ruler!` | カーソルからの相対目盛りの表示 |
 | `:set grid` / `nogrid` / `grid!` | グリッド線の表示 |
+| `:set focus` / `nofocus` / `focus!` | 今のレイヤーに絞る。ほかのレイヤーの図形を薄く描き、選択とオペレータを今のレイヤーの図形に限る (移動はほかのレイヤーにも止まる) |
 | `:resize WxH` | キャンバスサイズを変える |
 | `:image file` | PNG か JPEG の画像を、左上をカーソルに合わせて置く。1 画素が 1 単位の大きさで、`s` `r` などで変形できる。掴むときは画像の縁にカーソルを置く |
 | `:background file` / `:nobackground` | 写すための下敷き画像 (PNG / JPEG) を敷く / 外す。キャンバスに収まる大きさで中央に置き、薄く描く。図形ではないので掴めない。引数なしの `:background` は今の下敷きの大きさを知らせる |

@@ -5234,6 +5234,95 @@ mod layer_tests {
 }
 
 #[cfg(test)]
+mod focus_tests {
+    //! `:set focus` (§4.4): 今のレイヤーのほかを薄く描き、選択とオペレータを今のレイヤーに限る。
+    use super::basics::feed;
+    use super::*;
+
+    /// 今のレイヤーにある葉の y の一覧 (下から)。
+    fn ys_in(editor: &Editor, index: usize) -> Vec<f64> {
+        let layer = editor.document.layers().nth(index).unwrap().id;
+        editor
+            .document
+            .leaves_in(layer)
+            .map(|leaf| leaf.bounding_box().y0)
+            .collect()
+    }
+
+    fn message(editor: &Editor) -> Option<&str> {
+        editor.message().map(|m| m.text.as_str())
+    }
+
+    /// layer0 に y = 96 の線、layer1 に y = 160 の線。今のレイヤーは layer1、カーソルは
+    /// layer0 の線の始点。
+    fn two_layers() -> Editor {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 160.0);
+        feed(&mut editor, "o2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        editor
+    }
+
+    #[test]
+    fn focusのあいだはほかのレイヤーの図形を対象に取らない() {
+        let mut editor = two_layers();
+        feed(&mut editor, ":set focus<CR>");
+        assert!(editor.focus);
+        feed(&mut editor, "x");
+        assert_eq!(message(&editor), Some("no object under the cursor"));
+        assert_eq!(ys_in(&editor, 0), vec![96.0]);
+        // 切ると元どおり効く。
+        feed(&mut editor, ":set focus!<CR>x");
+        assert!(!editor.focus);
+        assert_eq!(ys_in(&editor, 0), Vec::<f64>::new());
+    }
+
+    #[test]
+    fn focusのあいだも移動はほかのレイヤーに止まる() {
+        let mut editor = two_layers();
+        editor.cursor = Point::new(0.0, 0.0);
+        feed(&mut editor, ":set focus<CR>w");
+        assert_eq!(editor.cursor, Point::new(96.0, 96.0));
+        feed(&mut editor, "w");
+        assert_eq!(editor.cursor, Point::new(96.0, 160.0));
+    }
+
+    #[test]
+    fn focusのあいだは重なっていても今のレイヤーの図形を採る() {
+        let mut editor = two_layers();
+        // layer1 の線を layer0 の線に重ねてから、今のレイヤーを下の layer0 へ。
+        editor.cursor = Point::new(96.0, 160.0);
+        feed(&mut editor, "m8k<Esc>:layer 1<CR>:set focus<CR>");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "x");
+        assert_eq!(ys_in(&editor, 0), Vec::<f64>::new());
+        assert_eq!(ys_in(&editor, 1), vec![96.0]);
+    }
+
+    #[test]
+    fn focusのあいだはビジュアルの選択も今のレイヤーに限る() {
+        let mut editor = two_layers();
+        feed(&mut editor, ":set focus<CR>v8jd");
+        assert_eq!(ys_in(&editor, 0), vec![96.0]);
+        assert_eq!(ys_in(&editor, 1), Vec::<f64>::new());
+        feed(&mut editor, "u");
+        // 矩形選択も同じ。
+        editor.cursor = Point::new(80.0, 80.0);
+        feed(&mut editor, "<C-v>6l12jd");
+        assert_eq!(ys_in(&editor, 0), vec![96.0]);
+        assert_eq!(ys_in(&editor, 1), Vec::<f64>::new());
+    }
+
+    #[test]
+    fn focusを入れる前に選んだものもほかのレイヤーの分は落とす() {
+        let mut editor = two_layers();
+        feed(&mut editor, "v8j<Esc>:set focus<CR>gvd");
+        assert_eq!(ys_in(&editor, 0), vec![96.0]);
+        assert_eq!(ys_in(&editor, 1), Vec::<f64>::new());
+    }
+}
+
 mod layer_ops_tests {
     //! レイヤーの操作の残り (§4.4): `:tolayer` `:layermove` `:layername` `:layerdelete`、
     //! 表示とロック。

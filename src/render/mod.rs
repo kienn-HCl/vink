@@ -43,6 +43,9 @@ const RULER_TICK: f64 = 4.0;
 const RULER_GAP: f64 = 2.0;
 /// 下敷きの上に重ねる紙の色の不透明度。0.5 で下敷きが半分の濃さに見える。
 const BACKGROUND_WASH: f32 = 0.5;
+/// `:set focus` のあいだ、今のレイヤーのほかの図形を描く不透明度 (§4.4)。形は読めて、今のレイヤーと
+/// 見分けがつく濃さ。
+const FOCUS_DIM: f32 = 0.3;
 /// 補完候補1行ぶんの高さ (文字サイズに対する倍率)。
 const COMPLETION_LINE_HEIGHT: f64 = 1.5;
 /// 補完候補を一度に出す最大の行数。これを超えると窓をずらす。
@@ -299,10 +302,23 @@ impl Painter {
         // 既にある文字に打っているあいだは、その文字は打っている途中の姿で描く (draw_typing)。
         // `a` でパスを継ぎ足しているあいだも、そのパスは継ぎ足した姿で描く (作図中の確定済み)。
         let hidden = [editor.typing_target(), editor.extending_target()];
+        // `:set focus` のあいだは、今のレイヤーのほかを薄く描く (§4.4)。レイヤーは z順で
+        // ひと続きに出てくるので、薄める区間の出入りでだけ層を積み直す。
+        let active = editor.focus.then(|| editor.document.active_layer());
+        let mut dimmed = false;
         for leaf in editor.visible_leaves() {
             let object = leaf.object;
             if hidden.contains(&Some(object.id)) {
                 continue;
+            }
+            let dim = active.is_some_and(|active| leaf.layer() != Some(active));
+            if dim != dimmed {
+                if dim {
+                    frame.push_opacity(FOCUS_DIM);
+                } else {
+                    frame.pop_layer();
+                }
+                dimmed = dim;
             }
             // グループの変換は剛体なので、線の太さは変わらない (§9)。
             let transform = if leaf.is_untransformed() {
@@ -335,6 +351,9 @@ impl Painter {
                     }
                 }
             }
+        }
+        if dimmed {
+            frame.pop_layer();
         }
         // 作図中の確定済みは、確定したときと同じスタイルで見せる。
         for (shape, style) in editor.drawing_pieces() {

@@ -157,6 +157,8 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   `:layerdelete`、`:layerhide` `:layershow` `:layerlock` `:layerunlock`。どれも既定のキー無し。隠したレイヤーとロックしたレイヤーは
   `Document::leaves` が飛ばすのでモーション・ヒント・選択・オペレータから見えず、描画は `Document::drawn_leaves` (隠したものだけ飛ばす) を辿る。
   名前・表示・ロックの変更は `CommandKind::Layer` で履歴に積む。SVG では `display="none"` と Inkscape の `sodipodi:insensitive`。
+  `:set focus` で今のレイヤーに絞る (`Editor::focus`)。対象の取り方 (`target_under_cursor`・通過ルール・矩形選択・選択集合) だけを絞り、
+  モーションは絞らない。描画はほかのレイヤーのひと続きを `Frame::push_opacity` で薄める。葉のレイヤーは `Leaf::layer`。
 - **M14 (曲線) の1つ目** — ドローモードの `B` (`DrawKind::Curve`) で、続けて打った点をすべて通るなめらかな曲線を描く
   (Catmull-Rom を3次ベジェに直す。`draw.rs` の `append_segments`)。`P` と続ければ1本のパスに繋がる (`DrawKind::is_line`)。
   候補を見せるあいだはカーソルを次の点とみなして直前の区間も曲げる (`DrawState::next_curve_point`)。通過ルールは曲線を弦に分けて測る。
