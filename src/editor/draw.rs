@@ -63,8 +63,8 @@ pub(super) fn shape_between(kind: DrawKind, from: Point, to: Point) -> Option<Sh
         return None;
     }
     match kind {
-        // パスは1本の線分としては図形にせず、続きの点と繋げて1本のパスにする。
-        DrawKind::Path => None,
+        // パスと曲線は1本の区間としては図形にせず、続きの点と繋げて1本のパスにする。
+        DrawKind::Path | DrawKind::Curve => None,
         DrawKind::Rect => Some(Shape::rect(bounds)),
         DrawKind::Ellipse => Some(Shape::Ellipse(Ellipse::new(
             bounds.center(),
@@ -88,16 +88,18 @@ impl DrawState {
         }
     }
 
-    /// 始点から続けてパスとして確定した区間の点 (`a` の継ぎ足しに使う)。継ぎ足し先が
-    /// 無いか、まだ1区間もパスで確定していなければ `None`。
-    fn extension(&self) -> Option<&[Point]> {
+    /// 始点から続けてパスか曲線として確定した区間の点と種類 (`a` の継ぎ足しに使う)。
+    /// 継ぎ足し先が無いか、まだ1区間も確定していなければ `None`。
+    fn extension(&self) -> Option<(&[Point], &[DrawKind])> {
         self.extend?;
-        let n = self
-            .steps
-            .iter()
-            .take_while(|&&kind| kind == DrawKind::Path)
-            .count();
-        (n > 0).then(|| &self.points[..=n])
+        let n = self.steps.iter().take_while(|kind| kind.is_line()).count();
+        (n > 0).then(|| (&self.points[..=n], &self.steps[..n]))
+    }
+
+    /// 次に曲線を確定したら加わる点。曲線は前後の点で曲がり方が決まるので、候補を見せるあいだは
+    /// カーソルを次の点とみなして直前の区間を描く。
+    fn next_curve_point(&self, cursor: Point) -> Option<Point> {
+        (self.kind == DrawKind::Curve && self.last() != Some(cursor)).then_some(cursor)
     }
 
     /// 直前に確定した点。ここからカーソルまでが次の候補になる。
@@ -107,11 +109,12 @@ impl DrawState {
 
     /// 確定済みのぶんから図形を組み立てる。
     ///
-    /// 続いたパスの区間は1本にまとめ、矩形や楕円はそこで区切って別の図形にする。
-    fn shapes(&self) -> Vec<Shape> {
+    /// 続いたパスと曲線の区間は1本にまとめ、矩形や楕円はそこで区切って別の図形にする。
+    /// `next` は末尾の曲線の曲がり方を決める次の点 ([`DrawState::next_curve_point`])。
+    fn shapes(&self, next: Option<Point>) -> Vec<Shape> {
         // 継ぎ足すぶんは新しい図形にしない。
-        let skip = self.extension().map_or(0, |points| points.len() - 1);
-        shapes_of(&self.points[skip..], &self.steps[skip..])
+        let skip = self.extension().map_or(0, |(points, _)| points.len() - 1);
+        shapes_of(&self.points[skip..], &self.steps[skip..], next)
     }
 
     /// 次に確定するものを描くペン。`c` なら消した図形のスタイル。
@@ -121,35 +124,58 @@ impl DrawState {
 }
 
 /// 確定した点の列と各区間の種類から図形を組み立てる ([`DrawState::shapes`])。
-fn shapes_of(points: &[Point], steps: &[DrawKind]) -> Vec<Shape> {
+fn shapes_of(points: &[Point], steps: &[DrawKind], next: Option<Point>) -> Vec<Shape> {
     let mut shapes = Vec::new();
-    let mut polyline: Vec<Point> = points.first().copied().into_iter().collect();
-    let flush = |polyline: &mut Vec<Point>, shapes: &mut Vec<Shape>| {
-        if polyline.len() >= 2 {
+    // いま繋いでいるパスの始まり (点の位置)。
+    let mut start = 0;
+    let flush = |start: usize, end: usize, next: Option<Point>, shapes: &mut Vec<Shape>| {
+        if end > start {
             let mut path = BezPath::new();
-            path.move_to(polyline[0]);
-            for point in &polyline[1..] {
-                path.line_to(*point);
-            }
+            path.move_to(points[start]);
+            append_segments(&mut path, &points[start..=end], &steps[start..end], next);
             shapes.push(Shape::Path(path));
         }
-        polyline.clear();
     };
     for (i, kind) in steps.iter().enumerate() {
-        let (from, to) = (points[i], points[i + 1]);
-        match kind {
-            DrawKind::Path => polyline.push(to),
-            _ => {
-                flush(&mut polyline, &mut shapes);
-                if let Some(shape) = shape_between(*kind, from, to) {
-                    shapes.push(shape);
-                }
-                polyline.push(to);
+        if kind.is_line() {
+            continue;
+        }
+        flush(start, i, None, &mut shapes);
+        if let Some(shape) = shape_between(*kind, points[i], points[i + 1]) {
+            shapes.push(shape);
+        }
+        start = i + 1;
+    }
+    flush(start, steps.len(), next, &mut shapes);
+    shapes
+}
+
+/// `path` の今の点 (`points[0]`) から、`points` の残りを `steps` の種類 (パスか曲線) で繋ぐ。
+///
+/// 曲線の区間は、続いた曲線の点をすべて通るなめらかな線 (Catmull-Rom を3次ベジェに直したもの)
+/// にする。区間 `p1 → p2` の制御点は前後の点 `p0` `p3` から `p1 + (p2 - p0) / 6` と
+/// `p2 - (p3 - p1) / 6`。曲線の続きの端では、前後の点の代わりに区間を延ばした点を使う
+/// (端は区間の向きに出る。直線との継ぎ目は角になる)。`next` は末尾の区間の後ろに続く点。
+/// 前後とも端の曲線の区間 (1区間だけの曲線) は直線と同じ形なので、直線にする。
+fn append_segments(path: &mut BezPath, points: &[Point], steps: &[DrawKind], next: Option<Point>) {
+    let is_curve = |i: usize| steps.get(i) == Some(&DrawKind::Curve);
+    for (i, kind) in steps.iter().enumerate() {
+        let (p1, p2) = (points[i], points[i + 1]);
+        let before = (i > 0 && is_curve(i - 1)).then(|| points[i - 1]);
+        let after = if i + 1 == steps.len() {
+            next
+        } else {
+            is_curve(i + 1).then(|| points[i + 2])
+        };
+        match (kind, before, after) {
+            (DrawKind::Curve, None, None) | (DrawKind::Path, _, _) => path.line_to(p2),
+            (_, before, after) => {
+                let p0 = before.unwrap_or(p1 - (p2 - p1));
+                let p3 = after.unwrap_or(p2 + (p2 - p1));
+                path.curve_to(p1 + (p2 - p0) / 6.0, p2 - (p3 - p1) / 6.0, p2);
             }
         }
     }
-    flush(&mut polyline, &mut shapes);
-    shapes
 }
 
 impl Editor {
@@ -157,7 +183,9 @@ impl Editor {
     /// `a` で継ぎ足すぶんは含まない ([`Editor::drawing_pieces`])。
     #[cfg(test)]
     pub fn drawing_shapes(&self) -> Vec<Shape> {
-        self.draw().map(DrawState::shapes).unwrap_or_default()
+        self.draw()
+            .map(|draw| draw.shapes(draw.next_curve_point(self.cursor)))
+            .unwrap_or_default()
     }
 
     /// 確定済みのものを、描くスタイルと組にして返す (描画用)。`a` で継ぎ足すぶんは継ぎ足し先の
@@ -168,13 +196,21 @@ impl Editor {
         };
         let mut pieces = Vec::new();
         // 継ぎ足し先は描かずにおき (`extending_target`)、継ぎ足した姿をここで描く。
-        if let Some(extend) = draw.extend
-            && let Some(path) = self.extended_path(extend.id, draw.extension().unwrap_or(&[]))
-        {
-            pieces.push((Shape::Path(path), extend.style));
+        let next = draw.next_curve_point(self.cursor);
+        if let Some(extend) = draw.extend {
+            let (points, steps) = draw.extension().unwrap_or((&[], &[]));
+            // 続きに矩形や楕円があれば、継ぎ足す区間の後ろには何も続かない。
+            let next = if steps.len() == draw.steps.len() {
+                next
+            } else {
+                None
+            };
+            if let Some(path) = self.extended_path(extend.id, points, steps, next) {
+                pieces.push((Shape::Path(path), extend.style));
+            }
         }
         let pen = draw.pen(self.default_style);
-        pieces.extend(draw.shapes().into_iter().map(|shape| (shape, pen)));
+        pieces.extend(draw.shapes(next).into_iter().map(|shape| (shape, pen)));
         pieces
     }
 
@@ -185,16 +221,22 @@ impl Editor {
     }
 
     /// 継ぎ足し先のパスに `points` (キャンバス座標。先頭は継ぎ足し先の末尾) の2点目以降を
-    /// 繋いだキャンバス座標のパス。
-    fn extended_path(&self, id: ObjectId, points: &[Point]) -> Option<BezPath> {
+    /// `steps` の種類で繋いだキャンバス座標のパス。
+    fn extended_path(
+        &self,
+        id: ObjectId,
+        points: &[Point],
+        steps: &[DrawKind],
+        next: Option<Point>,
+    ) -> Option<BezPath> {
         let leaf = self.document.leaf(id)?;
         let Shape::Path(path) = &leaf.object.shape else {
             return None;
         };
         let mut path = path.clone();
         path.apply_affine(leaf.world());
-        for point in points.iter().skip(1) {
-            path.line_to(*point);
+        if !points.is_empty() {
+            append_segments(&mut path, points, steps, next);
         }
         Some(path)
     }
@@ -205,10 +247,7 @@ impl Editor {
             return self.default_style;
         };
         match draw.extend {
-            Some(extend)
-                if draw.kind == DrawKind::Path
-                    && draw.steps.iter().all(|&kind| kind == DrawKind::Path) =>
-            {
+            Some(extend) if draw.kind.is_line() && draw.steps.iter().all(|kind| kind.is_line()) => {
                 extend.style
             }
             _ => draw.pen(self.default_style),
@@ -222,10 +261,26 @@ impl Editor {
         let draw = self.draw()?;
         let last = draw.last()?;
         match draw.kind {
-            DrawKind::Path => (last != self.cursor).then(|| {
+            kind @ (DrawKind::Path | DrawKind::Curve) => (last != self.cursor).then(|| {
+                // 直前が曲線なら、その前の点から続けて曲げる。
+                let n = draw.points.len();
+                let before = draw.steps.last() == Some(&DrawKind::Curve);
+                let (points, steps) = if before {
+                    (
+                        vec![draw.points[n - 2], last, self.cursor],
+                        vec![DrawKind::Curve, kind],
+                    )
+                } else {
+                    (vec![last, self.cursor], vec![kind])
+                };
                 let mut path = BezPath::new();
-                path.move_to(last);
-                path.line_to(self.cursor);
+                path.move_to(points[0]);
+                append_segments(&mut path, &points, &steps, None);
+                // 前の区間は確定済みとして描くので、候補には最後の区間だけを出す。
+                if before {
+                    let elements = path.elements();
+                    path = BezPath::from_vec(vec![PathEl::MoveTo(last), elements[2]]);
+                }
                 Shape::Path(path)
             }),
             kind => shape_between(kind, last, self.cursor),
@@ -346,7 +401,7 @@ impl Editor {
             return;
         };
         let acceptable = match draw.kind {
-            DrawKind::Path => last != cursor,
+            DrawKind::Path | DrawKind::Curve => last != cursor,
             // 対角で決まる図形は、どちらかの辺が 0 だと形にならない。
             _ => (last.x - cursor.x).abs() > 0.0 && (last.y - cursor.y).abs() > 0.0,
         };
@@ -403,12 +458,12 @@ impl Editor {
             draw.extend = None;
         }
         if let Some(extend) = draw.extend
-            && let Some(points) = draw.extension()
+            && let Some((points, steps)) = draw.extension()
         {
-            let points = points.to_vec();
-            self.extend_path(extend.id, &points);
+            let (points, steps) = (points.to_vec(), steps.to_vec());
+            self.extend_path(extend.id, &points, &steps);
         }
-        let shapes = draw.shapes();
+        let shapes = draw.shapes(None);
         draw.extend = None;
         if shapes.is_empty() {
             return Vec::new();
@@ -457,8 +512,8 @@ impl Editor {
     }
 
     /// 既にあるパスの末尾に `points` (キャンバス座標。先頭は継ぎ足し先の末尾) の2点目以降を
-    /// 線で繋ぐ。パスでなくなっていたり消えていたりすれば何もしない。
-    fn extend_path(&mut self, id: ObjectId, points: &[Point]) {
+    /// `steps` の種類で繋ぐ。パスでなくなっていたり消えていたりすれば何もしない。
+    fn extend_path(&mut self, id: ObjectId, points: &[Point], steps: &[DrawKind]) {
         let Some(leaf) = self.document.leaf(id) else {
             return;
         };
@@ -466,9 +521,8 @@ impl Editor {
         let Shape::Path(path) = &mut object.shape else {
             return;
         };
-        for point in points.iter().skip(1) {
-            path.line_to(leaf.to_local(*point));
-        }
+        let local: Vec<Point> = points.iter().map(|point| leaf.to_local(*point)).collect();
+        append_segments(path, &local, steps, None);
         let before = vec![Node::Object(leaf.object.clone())];
         self.history.push(
             EditCommand::new(CommandKind::Replace {
