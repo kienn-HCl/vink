@@ -289,6 +289,9 @@ pub enum DrawKind {
     /// `P` — パス。確定した点が線で繋がっていく。
     #[default]
     Path,
+    /// `B` — 曲線。確定した点をすべて通るなめらかな曲線になる。`P` と続けて打てば、直線と曲線が
+    /// 繋がった1本のパスになる。
+    Curve,
     /// `R` — 矩形。
     Rect,
     /// `E` — 楕円。
@@ -296,10 +299,16 @@ pub enum DrawKind {
 }
 
 impl DrawKind {
+    /// 続けて確定すると1本のパスに繋がる種類 (パスと曲線)。
+    pub fn is_line(self) -> bool {
+        matches!(self, Self::Path | Self::Curve)
+    }
+
     /// ステータスラインに出す名前。
     pub fn label(self) -> &'static str {
         match self {
             Self::Path => "PATH",
+            Self::Curve => "CURVE",
             Self::Rect => "RECT",
             Self::Ellipse => "ELLIPSE",
         }

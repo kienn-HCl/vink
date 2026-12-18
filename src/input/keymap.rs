@@ -357,16 +357,18 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
 /// 縦横の移動を合成してから打てば斜め線になる。`w` `b` `f` で既存の図形へ飛んでから
 /// 打てば、その点に繋がる。
 ///
-/// `P` `R` `E` は次に確定するものの種類を変えるだけで、点は置かない。ドローモードで
+/// `P` `B` `R` `E` は次に確定するものの種類を変えるだけで、点は置かない。ドローモードで
 /// 独自に割り当てる大文字は図形の種類に使う (§9)。
-///
-/// 未収録: `~` または `B` でのベジェ化 (§8)。
 const DRAW_MODE: &[(&str, Bind)] = &[
     ("<Space>", Bind::Simple(SimpleAction::PlaceVertex)),
     ("<BS>", Bind::Simple(SimpleAction::UndoVertex)),
     ("<CR>", Bind::Simple(SimpleAction::FinishAndContinue)),
     ("<Esc>", Bind::Simple(SimpleAction::FinishPath)),
     ("P", Bind::Simple(SimpleAction::SetDrawKind(DrawKind::Path))),
+    (
+        "B",
+        Bind::Simple(SimpleAction::SetDrawKind(DrawKind::Curve)),
+    ),
     ("R", Bind::Simple(SimpleAction::SetDrawKind(DrawKind::Rect))),
     (
         "E",

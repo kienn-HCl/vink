@@ -153,6 +153,9 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   描いた区間を同じパスに繋ぐ (`DrawState` の `extend`。描いている途中は元のパスを描かず `Editor::drawing_pieces` が継ぎ足した姿を出す)。
   `c` をパス・矩形・楕円に使うと消して始点から描き直し、描いたものは消した図形のスタイルで同じ居場所へ入る (`DrawState` の `replace`)。
   入口は `typing.rs` の `start_appending` / `change` で、文字なら打つほう、そうでなければ `draw.rs` の `start_extending` / `start_redrawing` へ分かれる。
+- **M14 (曲線) の1つ目** — ドローモードの `B` (`DrawKind::Curve`) で、続けて打った点をすべて通るなめらかな曲線を描く
+  (Catmull-Rom を3次ベジェに直す。`draw.rs` の `append_segments`)。`P` と続ければ1本のパスに繋がる (`DrawKind::is_line`)。
+  候補を見せるあいだはカーソルを次の点とみなして直前の区間も曲げる (`DrawState::next_curve_point`)。通過ルールは曲線を弦に分けて測る。
   まだ実装していないものは §1〜§6 の本文にマイルストーン番号を添えてある。
 
 ### モジュール構成
@@ -217,7 +220,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   「ただ移動する」だけで副作用を持たせない。ドローモードで形が確定するのは `Space` を
   打った瞬間 (`Editor::place_vertex`)。
 - **描けるものの種類を増やす** → `command.rs` の `DrawKind` に variant を足し、
-  `editor/draw.rs` の `shape_between` に「2点からどんな形を作るか」を書く。作図状態は
+  `editor/draw.rs` の `shape_between` に「2点からどんな形を作るか」を書く (パスに繋がる線の種類なら `is_line` と `append_segments`)。作図状態は
   「確定した点の列 + 各点の種類」なので、候補の表示も取り消しも自動的に効く。
 - **ビューの操作を増やす** → `command.rs` の `ViewAction` に variant を足し、`editor/mod.rs` の
   `apply_view` に腕を足す。座標変換は `view.rs` に閉じていて、描画もエディタも同じ式を引く。

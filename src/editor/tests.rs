@@ -6486,3 +6486,164 @@ mod path_edit_tests {
         assert_eq!(editor.mode(), Mode::Normal);
     }
 }
+
+#[cfg(test)]
+mod curve_tests {
+    //! ドローモードの `B` (通る点から曲線を描く) (§4.2)。
+    use super::basics::{editor_at, feed};
+    use super::*;
+    use kurbo::{ParamCurve, ParamCurveNearest, PathEl, PathSeg};
+
+    fn only_path(editor: &Editor) -> BezPath {
+        let objects: Vec<&Object> = editor.document.objects().collect();
+        assert_eq!(objects.len(), 1, "{objects:?}");
+        match &objects[0].shape {
+            Shape::Path(path) => path.clone(),
+            other => panic!("パスのはず: {other:?}"),
+        }
+    }
+
+    /// パスが点を通っているか (いずれかの区間までの距離がほぼ 0)。
+    fn passes_through(path: &BezPath, point: Point) -> bool {
+        path.segments()
+            .map(|seg: PathSeg| seg.nearest(point, 1e-6).distance_sq)
+            .fold(f64::INFINITY, f64::min)
+            < 1e-6
+    }
+
+    #[test]
+    fn bで打った点をすべて通るなめらかな曲線になる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iB4l4k<Space>4l4j<Space>4l4k<Space><Esc>");
+        let path = only_path(&editor);
+        let elements = path.elements();
+        assert_eq!(elements.len(), 4, "{elements:?}");
+        assert!(
+            elements[1..]
+                .iter()
+                .all(|el| matches!(el, PathEl::CurveTo(..))),
+            "{elements:?}"
+        );
+        for point in [(80, 80), (112, 48), (144, 80), (176, 48)] {
+            let point = Point::new(point.0 as f64, point.1 as f64);
+            assert!(passes_through(&path, point), "{point:?} を通らない");
+        }
+        // 継ぎ目で向きが揃っている (前の区間の第2制御点・継ぎ目・次の第1制御点が一直線)。
+        let (PathEl::CurveTo(_, c2, joint), PathEl::CurveTo(c1, _, _)) = (elements[1], elements[2])
+        else {
+            unreachable!()
+        };
+        let (u, v) = (joint - c2, c1 - joint);
+        assert!((u.x * v.y - u.y * v.x).abs() < 1e-6, "{u:?} {v:?}");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert!(crate::svg::to_svg(&editor.document).contains('C'));
+    }
+
+    #[test]
+    fn 曲線の区間が1つだけなら直線になる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iB4l<Space><Esc>");
+        assert_eq!(
+            only_path(&editor).elements(),
+            &[
+                PathEl::MoveTo(Point::new(80.0, 80.0)),
+                PathEl::LineTo(Point::new(112.0, 80.0))
+            ]
+        );
+    }
+
+    #[test]
+    fn pとbを混ぜると直線と曲線が繋がった1本のパスになる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i4l<Space>B4j<Space>4l<Space>P4k<Space><Esc>");
+        let path = only_path(&editor);
+        let kinds: Vec<&str> = path
+            .elements()
+            .iter()
+            .map(|el| match el {
+                PathEl::MoveTo(_) => "M",
+                PathEl::LineTo(_) => "L",
+                PathEl::CurveTo(..) => "C",
+                _ => "?",
+            })
+            .collect();
+        assert_eq!(kinds, ["M", "L", "C", "C", "L"]);
+        assert_eq!(editor.document.objects().count(), 1);
+    }
+
+    #[test]
+    fn 候補を見せるあいだは直前の曲線もカーソルへ向けて曲がる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iB4l4k<Space>4l4j<Space>4l4k");
+        // 確定済みの2区間はカーソルを次の点とみなして曲がり、3つ目の点を打ったときと同じ形になる。
+        let shown = match &editor.drawing_pieces()[0].0 {
+            Shape::Path(path) => path.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(shown.elements()[2], PathEl::CurveTo(..)));
+        // 候補は直前の点から始まる曲線。
+        match editor.drawing_preview() {
+            Some(Shape::Path(path)) => {
+                assert_eq!(path.elements()[0], PathEl::MoveTo(Point::new(144.0, 80.0)));
+                assert!(matches!(path.elements()[1], PathEl::CurveTo(..)));
+            }
+            other => panic!("{other:?}"),
+        }
+        let Some(Shape::Path(preview)) = editor.drawing_preview() else {
+            unreachable!()
+        };
+        feed(&mut editor, "<Space>");
+        let Shape::Path(placed) = &editor.drawing_pieces()[0].0 else {
+            unreachable!()
+        };
+        // 打った直後の形は、候補で見せていた形そのまま。
+        assert_eq!(placed.elements()[2], shown.elements()[2]);
+        assert_eq!(placed.elements()[3], preview.elements()[1]);
+    }
+
+    #[test]
+    fn backspaceで曲線の点を取り消すと前の区間の曲がりも戻る() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iB4l4k<Space>4l4j<Space><BS><Esc>");
+        assert_eq!(
+            only_path(&editor).elements(),
+            &[
+                PathEl::MoveTo(Point::new(80.0, 80.0)),
+                PathEl::LineTo(Point::new(112.0, 48.0))
+            ]
+        );
+    }
+
+    #[test]
+    fn aで描き足すときもbで曲線を繋げる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i4l<Space><Esc>");
+        editor.cursor = Point::new(80.0, 80.0);
+        feed(&mut editor, "aB4j<Space>4l<Space><Esc>");
+        let path = only_path(&editor);
+        assert!(matches!(path.elements()[1], PathEl::LineTo(_)));
+        assert!(matches!(path.elements()[2], PathEl::CurveTo(..)));
+        assert!(matches!(path.elements()[3], PathEl::CurveTo(..)));
+        assert!(passes_through(&path, Point::new(112.0, 112.0)));
+        feed(&mut editor, "u");
+        assert_eq!(only_path(&editor).elements().len(), 2);
+    }
+
+    #[test]
+    fn 曲線の膨らみを通る移動は曲線を掠める() {
+        // 弦 (80,80)-(144,80) から上へ膨らんだ曲線。弦には触れず膨らみだけを横切る。
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "iB4l4k<Space>4l4j<Space><Esc>");
+        let path = only_path(&editor);
+        let top = path
+            .segments()
+            .map(|seg: PathSeg| seg.eval(1.0).y.min(seg.eval(0.5).y))
+            .fold(f64::INFINITY, f64::min);
+        assert!(top < 60.0);
+        let object = editor.document.objects().next().unwrap();
+        let crossing = Line::new(Point::new(120.0, 40.0), Point::new(120.0, 72.0));
+        assert_eq!(object.distance_to_line(crossing), 0.0);
+        let beside = Line::new(Point::new(200.0, 40.0), Point::new(200.0, 72.0));
+        assert!(object.distance_to_line(beside) > 8.0);
+    }
+}
