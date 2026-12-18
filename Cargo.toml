@@ -37,6 +37,10 @@ base64 = "0.23.1"
 parley = { version = "0.14.0", default-features = false, features = ["system"] }
 fontique = { version = "0.14.0", default-features = false, features = ["system", "fontconfig-dlopen"] }
 
+# コマンドラインを抜けるときに IME をオフにする (M13、src/ime.rs)。winit が使っていない IMM の関数を呼ぶ。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Input_Ime"] }
+
 # 依存クレートは debug ビルドでも最適化する。vello_cpu は最適化なしだと 1コマ 0.5 秒かかり、
 # `cargo run` で触れなくなる。vink 自身は最適化しないので、手元の再ビルドは速いまま。
 [profile.dev.package."*"]

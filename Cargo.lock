@@ -2289,6 +2289,7 @@ dependencies = [
  "softbuffer",
  "svgtypes",
  "vello_cpu",
+ "windows-sys 0.61.2",
  "winit",
  "zune-core",
  "zune-jpeg",

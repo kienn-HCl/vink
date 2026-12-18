@@ -89,14 +89,6 @@ impl CommandLine {
         &self.preedit
     }
 
-    /// 打ち終えたコマンド名。名前のあとに空白を打って引数の位置にいるときだけ返す (M13 の IME)。
-    pub fn finished_command_name(&self) -> Option<&str> {
-        self.text
-            .trim_start()
-            .split_once(char::is_whitespace)
-            .map(|(name, _)| name)
-    }
-
     /// `:` を押して入力を始める。
     pub fn open(&mut self) {
         self.text.clear();

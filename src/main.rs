@@ -15,6 +15,7 @@ mod editor;
 mod hint;
 mod history;
 mod image;
+mod ime;
 mod input;
 mod mode;
 mod panic_log;

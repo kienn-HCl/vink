@@ -358,19 +358,12 @@ impl Editor {
         self.command_line.preedit()
     }
 
-    /// 文字列をそのまま受けるか (M13)。いまはコマンドラインで、文字を引数に取るコマンド
-    /// (`:text`) の名前と空白を打ったあとだけ。
+    /// 文字列をそのまま受けるモードか (M13)。いまはコマンドラインだけ。
     ///
     /// ウィンドウ側はこれを見て IME を開け閉めする。ノーマルモードで IME が開いていると、
-    /// `hjkl` が仮名になって打てなくなるため。コマンド名や `:w` のファイル名を打つあいだも
-    /// 閉じておく。IME は前回の状態 (日本語入力がオンか) を覚えているので、開いたままだと
-    /// `:text` が `:てxt` に、`:w a.svg` のファイル名が仮名になる。
+    /// `hjkl` が仮名になって打てなくなるため。
     pub fn accepts_text(&self) -> bool {
         matches!(self.state, ModeState::Command { .. })
-            && self
-                .command_line
-                .finished_command_name()
-                .is_some_and(ex::takes_text)
     }
 
     /// IME で確定した文字列を受ける (M13)。文字列を受けるモードでなければ捨てる。
@@ -388,10 +381,8 @@ impl Editor {
     }
 
     /// IME の変換中の文字列を受ける (M13)。表示するだけで、入力には入らない。
-    ///
-    /// 消す (空にする) のはいつでも受ける。IME を閉じた知らせは閉じたあとに届くため。
     pub fn set_preedit(&mut self, text: &str) {
-        if self.accepts_text() || text.is_empty() {
+        if self.accepts_text() {
             self.command_line.set_preedit(text);
         }
     }

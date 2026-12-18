@@ -173,6 +173,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 | `src/editor/tests.rs` | エディタのテスト。打鍵を流して振る舞いを確かめる |
 | `src/render/` | 画面の描画 (§6)。`frame.rs` が vello_cpu の描画先、`text.rs` はステータスラインの文字 (英字は DejaVu、ほかは同梱の Noto Sans JP)、`snapshot.rs` は描画のスナップショットテスト |
 | `src/app.rs` | winit イベントループと、描いたピクセルを softbuffer でウィンドウへ出す結線 |
+| `src/ime.rs` | コマンドラインを抜けるときに IME の日本語入力をオフにする (M13)。fcitx5 (`fcitx5-remote -c`) と Windows (IMM) |
 | `src/panic_log.rs` | 落ちたときの内容を `vink-panic.log` に残す (§9 の配布) |
 
 拡張の勘所:
@@ -343,6 +344,7 @@ nix develop -c tools/headless.sh stop      # restart で状態をまっさらに
 - `~/.config/fcitx5/profile` に keyboard-us と mozc を並べ、コマンドラインで `Ctrl+Space` を送って Mozc に切り替える。
   打鍵は `VINK_PRELUDE_KEY=Hyper_L tools/drive.sh ...` (Shift の空打ちで Mozc が英数に切り替わるため)。
 - sway 1.9 は候補窓 (input popup) を出さないので、候補窓の位置は確かめられない。
+- 日本語入力がオンかオフかは `fcitx5-remote` (2 がオン、1 がオフ) で見られる。コマンドラインを抜けたあと 1 になっていれば `src/ime.rs` が効いている。
 
 ### ホストの rustup と混ざらないようにしている
 

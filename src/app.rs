@@ -21,6 +21,7 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::editor::Editor;
+use crate::ime;
 use crate::input::from_winit;
 use crate::render::{self, Frame, Painter};
 
@@ -94,10 +95,14 @@ impl App {
     /// IME の開け閉めをエディタのモードに合わせる (M13)。
     ///
     /// コマンドラインでだけ開き、変換の候補窓はステータスラインの位置に出してもらう。
-    /// ノーマルモードで開いたままだと `hjkl` が IME に取られる。
+    /// ノーマルモードで開いたままだと `hjkl` が IME に取られる。抜けるときは日本語入力をオフにする。
     fn sync_ime(&mut self, window: &Window) {
         let allowed = self.editor.accepts_text();
         if allowed != self.ime_allowed {
+            // 抜けるときは日本語入力をオフにしてから閉じる。次に入ったとき英数から始まるように。
+            if !allowed {
+                ime::turn_off(window);
+            }
             window.set_ime_allowed(allowed);
             self.ime_allowed = allowed;
         }
