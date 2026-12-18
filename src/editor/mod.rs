@@ -22,6 +22,7 @@ use crate::view::View;
 mod draw;
 mod edit;
 mod ex;
+mod points;
 mod script;
 mod selection;
 mod transform;
@@ -29,6 +30,7 @@ mod typing;
 
 use draw::DrawState;
 use edit::{Macros, Register};
+use points::PointEditState;
 use selection::{TargetPolicy, VisualKind, VisualState};
 use transform::PendingTransform;
 use typing::TypingState;
@@ -137,6 +139,8 @@ enum ModeState {
     },
     /// キャンバスの上で文字を打っている (M13)。
     Text(TypingState),
+    /// パスの頂点と制御点を動かしている (M14)。
+    Points(PointEditState),
 }
 
 /// コマンドラインを抜けたときに戻る先。入れるのはノーマルとビジュアルからだけ。
@@ -298,6 +302,7 @@ impl Editor {
             ModeState::Transform(_) => Mode::Transform,
             ModeState::Command { .. } => Mode::Command,
             ModeState::Text(_) => Mode::Text,
+            ModeState::Points(_) => Mode::Points,
         }
     }
 
@@ -458,6 +463,14 @@ impl Editor {
     /// レジスタ名の待ち受けもここで見る。`@a` の中に `@b` があるような
     /// 入れ子のマクロは、再生した打鍵がこの経路を通るため。
     fn dispatch_key(&mut self, key: Key) -> RunResult {
+        let result = self.dispatch_key_in_mode(key);
+        // 制御点の編集では、掴んだ点がカーソルに付いて動く。移動の経路 (モーション・ヒント・
+        // ジャンプ) によらず、打鍵の出口で一度だけ合わせる。
+        self.follow_grabbed_point();
+        result
+    }
+
+    fn dispatch_key_in_mode(&mut self, key: Key) -> RunResult {
         // `q` / `@` の直後はレジスタ名、ヒント表示中はラベルの入力。キーマップは引かない。
         if let Some(pending) = self.pending.take() {
             return match pending {
@@ -575,7 +588,12 @@ impl Editor {
             SimpleAction::Jump(direction) => return self.jump_history(direction, count),
             SimpleAction::Transform(verb) => self.start_transform(verb)?,
             SimpleAction::Repeat => return self.repeat_last_edit(),
+            // 制御点の編集中の `f` は、編集しているパスの点にラベルを振り直す。
+            SimpleAction::Hint if self.mode() == Mode::Points => return self.label_points(),
             SimpleAction::Hint => return self.start_hint(),
+            SimpleAction::EditPoints => return self.start_point_edit(),
+            SimpleAction::ToggleCorner => return self.toggle_corner(),
+            SimpleAction::FinishPointEdit => self.finish_point_edit(),
             SimpleAction::PointHint => return self.start_point_hint(),
             SimpleAction::MacroRecord => return self.toggle_macro_record(),
             SimpleAction::MacroPlay => {
@@ -675,6 +693,10 @@ impl Editor {
                 anchor
             }
             HintTarget::Point(point) => point,
+            HintTarget::PathPoint(index) => {
+                self.grab_point(index);
+                return;
+            }
         };
         // 跳躍の着地は丸めない (§3.2)。格子から外れた角や中点にもぴったり載る。
         let to = self.clamp_to_canvas(to);
@@ -777,7 +799,7 @@ impl Editor {
     /// 図形なら代表点はもともと交点に載っているので丸めても変わらず、変形で外れた
     /// ときだけ害になる。丸めないことで、飛んだ先で編集が空振りせず、その端点から
     /// 線を引き継げる。次に hjkl を押せば交点へ戻る。
-    fn clamp_to_canvas(&self, p: Point) -> Point {
+    pub(super) fn clamp_to_canvas(&self, p: Point) -> Point {
         let canvas = self.document.canvas;
         Point::new(p.x.clamp(0.0, canvas.width), p.y.clamp(0.0, canvas.height))
     }

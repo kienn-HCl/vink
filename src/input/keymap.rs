@@ -135,6 +135,10 @@ impl Keymap {
             ModeMap::from_tables(&[MOVEMENT, VISUAL_MODE])?,
         );
         modes.insert(Mode::Transform, ModeMap::from_pairs(TRANSFORM_MODE)?);
+        modes.insert(
+            Mode::Points,
+            ModeMap::from_tables(&[MOVEMENT, POINTS_MODE])?,
+        );
         Ok(Self {
             modes,
             operator_pending: ModeMap::from_tables(&[MOVEMENT, OPERATOR_PENDING])?,
@@ -274,6 +278,7 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("v", Bind::Simple(SimpleAction::VisualTouch)),
     ("<C-v>", Bind::Simple(SimpleAction::VisualBlock)),
     ("gv", Bind::Simple(SimpleAction::RestoreSelection)),
+    ("B", Bind::Simple(SimpleAction::EditPoints)),
 ];
 
 /// ノーマルモードでオペレータが目的語を待っているあいだの割り当て (vim の operator-pending)。
@@ -374,6 +379,13 @@ const DRAW_MODE: &[(&str, Bind)] = &[
         "E",
         Bind::Simple(SimpleAction::SetDrawKind(DrawKind::Ellipse)),
     ),
+];
+
+/// 制御点の編集 (§4.7)。掴んだ点はカーソルに付いて動くので、移動は共通の表 ([`MOVEMENT`])
+/// のまま。`f` は編集しているパスの点にラベルを振り直す (エディタの側で読み替える)。
+const POINTS_MODE: &[(&str, Bind)] = &[
+    ("c", Bind::Simple(SimpleAction::ToggleCorner)),
+    ("<Esc>", Bind::Simple(SimpleAction::FinishPointEdit)),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

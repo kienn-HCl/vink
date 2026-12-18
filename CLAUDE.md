@@ -156,6 +156,10 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 - **M14 (曲線) の1つ目** — ドローモードの `B` (`DrawKind::Curve`) で、続けて打った点をすべて通るなめらかな曲線を描く
   (Catmull-Rom を3次ベジェに直す。`draw.rs` の `append_segments`)。`P` と続ければ1本のパスに繋がる (`DrawKind::is_line`)。
   候補を見せるあいだはカーソルを次の点とみなして直前の区間も曲げる (`DrawState::next_curve_point`)。通過ルールは曲線を弦に分けて測る。
+- **M14 (曲線) の2つ目** — ノーマルの `B` で点の編集 (`Mode::Points`、状態は `editor/points.rs` の `PointEditState`) に入る。
+  頂点と制御点に `F` と同じラベル (`HintTarget::PathPoint`) を振り、掴んだ点は打鍵のたびにカーソルへ合わせる
+  (`Editor::dispatch_key` の出口の `follow_grabbed_point`)。頂点は両側の制御点ごと、制御点は同じ頂点の反対側を向きだけ揃えて動く。
+  `c` で反対側を揃えない (角)。編集中の hjkl は格子へ寄せない。形はキャンバス座標で持ち、`ESC` で `Replace` を1回積む。
   まだ実装していないものは §1〜§6 の本文にマイルストーン番号を添えてある。
 
 ### モジュール構成
@@ -181,6 +185,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 | `src/editor/edit.rs` | オペレータ・ペースト・`.`・マクロ・undo とレジスタ (§4.1) |
 | `src/editor/transform.rs` | 変形 (§4.1 の `m` `s` `r` `S` `R`)。プレビューの重ね描きと確定 |
 | `src/editor/draw.rs` | ドローモード (§4.2) の作図状態と確定。パスへの描き足し (`a`) と図形の描き直し (`c`) もここ |
+| `src/editor/points.rs` | 点の編集 (§4.7、M14)。パスの頂点と制御点を掴んで動かす状態と確定 |
 | `src/editor/typing.rs` | テキストモード (§4.6、M13) の打っている途中の文字と確定、既にある文字の書き換え (`a` `c`)、文字のペン |
 | `src/editor/ex.rs` | `:` コマンドの登録表 `EX_COMMANDS` と `:set` の設定の登録表、その処理 (§4.4) |
 | `src/editor/script.rs` | 設定ファイルと拡張 (§4.5)。Lua の状態 `Script`、`vink.*` の本体、ユーザー定義コマンドの実行、`:source` |
