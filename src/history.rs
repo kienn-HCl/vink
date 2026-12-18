@@ -36,6 +36,7 @@ impl Command {
             CommandKind::Reorder(moves) => reorder_all(document, moves, |m| m.to),
             CommandKind::Resize { to, .. } => document.set_canvas(*to),
             CommandKind::Background { after, .. } => document.set_background(after.clone()),
+            CommandKind::Layer { id, after, .. } => document.set_layer_state(*id, after),
             CommandKind::Group(commands) => {
                 for command in commands {
                     command.apply(document);
@@ -52,6 +53,7 @@ impl Command {
             CommandKind::Reorder(moves) => reorder_all(document, moves, |m| m.from),
             CommandKind::Resize { from, .. } => document.set_canvas(*from),
             CommandKind::Background { before, .. } => document.set_background(before.clone()),
+            CommandKind::Layer { id, before, .. } => document.set_layer_state(*id, before),
             CommandKind::Group(commands) => {
                 // 積んだ順の逆から戻す。
                 for command in commands.iter().rev() {
@@ -96,6 +98,12 @@ pub enum CommandKind {
     Background {
         before: Option<document::Image>,
         after: Option<document::Image>,
+    },
+    /// レイヤーの名前・表示・ロックの変更 (§4.4 の `:layername` `:layerhide` `:layerlock` など)。
+    Layer {
+        id: document::ObjectId,
+        before: document::LayerState,
+        after: document::LayerState,
     },
     /// 複数の編集をまとめて1つの undo 単位にしたもの (§3.1)。
     ///

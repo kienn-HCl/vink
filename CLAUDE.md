@@ -153,6 +153,10 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   描いた区間を同じパスに繋ぐ (`DrawState` の `extend`。描いている途中は元のパスを描かず `Editor::drawing_pieces` が継ぎ足した姿を出す)。
   `c` をパス・矩形・楕円に使うと消して始点から描き直し、描いたものは消した図形のスタイルで同じ居場所へ入る (`DrawState` の `replace`)。
   入口は `typing.rs` の `start_appending` / `change` で、文字なら打つほう、そうでなければ `draw.rs` の `start_extending` / `start_redrawing` へ分かれる。
+- **M13 のあとのレイヤー操作** — `:tolayer` (暗黙の対象を別のレイヤーのいちばん上へ。画面の位置を保つ)、`:layermove` `:layername`
+  `:layerdelete`、`:layerhide` `:layershow` `:layerlock` `:layerunlock`。どれも既定のキー無し。隠したレイヤーとロックしたレイヤーは
+  `Document::leaves` が飛ばすのでモーション・ヒント・選択・オペレータから見えず、描画は `Document::drawn_leaves` (隠したものだけ飛ばす) を辿る。
+  名前・表示・ロックの変更は `CommandKind::Layer` で履歴に積む。SVG では `display="none"` と Inkscape の `sodipodi:insensitive`。
 - **M14 (曲線) の1つ目** — ドローモードの `B` (`DrawKind::Curve`) で、続けて打った点をすべて通るなめらかな曲線を描く
   (Catmull-Rom を3次ベジェに直す。`draw.rs` の `append_segments`)。`P` と続ければ1本のパスに繋がる (`DrawKind::is_line`)。
   候補を見せるあいだはカーソルを次の点とみなして直前の区間も曲げる (`DrawState::next_curve_point`)。通過ルールは曲線を弦に分けて測る。

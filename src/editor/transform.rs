@@ -282,8 +282,8 @@ impl Editor {
     /// 確定するまで変形前のまま (§9)。
     pub fn visible_leaves(&self) -> Leaves<'_> {
         match self.transform() {
-            Some(pending) => pending.preview.leaves(),
-            None => self.document.leaves(),
+            Some(pending) => pending.preview.drawn_leaves(),
+            None => self.document.drawn_leaves(),
         }
     }
 }

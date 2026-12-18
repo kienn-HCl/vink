@@ -364,24 +364,25 @@ impl Editor {
         Ok(groups[index.min(groups.len() - 1)])
     }
 
-    /// 今のレイヤーの名前。レイヤーが2枚以上あるときだけ。ステータスラインに出す (§6)。
+    /// 今のレイヤーの名前。レイヤーが2枚以上あるときと、今のレイヤーを隠しているかロック
+    /// しているときだけ。後者は印 (`(locked)` など) を付ける。ステータスラインに出す (§6)。
     pub fn layer_label(&self) -> Option<String> {
-        let mut layers = self.document.layers();
-        let (first, second) = (layers.next(), layers.next());
-        second?;
         let active = self.document.active_layer();
         let (index, layer) = self
             .document
             .layers()
             .enumerate()
-            .find(|(_, layer)| layer.id == active)
-            .or(first.map(|layer| (0, layer)))?;
-        Some(
-            layer
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("layer{index}")),
-        )
+            .find(|(_, layer)| layer.id == active)?;
+        let state = self.document.layer_state(active)?;
+        let marks = super::ex::layer_marks(&state);
+        if marks.is_empty() && self.document.layers().nth(1).is_none() {
+            return None;
+        }
+        let name = layer
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("layer{index}"));
+        Some(format!("{name}{marks}"))
     }
 
     /// カーソル直下のオブジェクトを囲むグループの段数 (レイヤーは数えない)。ステータスラインに
