@@ -30,10 +30,16 @@ pub fn to_svg(document: &Document) -> String {
     let mut out = String::new();
 
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    // ロックしたレイヤーがあるときだけ、ロックの印 (`sodipodi:insensitive`) の名前空間を宣言する。
+    let sodipodi = if document.layers().any(|layer| layer.locked) {
+        format!(" xmlns:sodipodi=\"{SODIPODI_NS}\"")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" \
-         viewBox=\"0 0 {width} {height}\">"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"{sodipodi} width=\"{width}\" \
+         height=\"{height}\" viewBox=\"0 0 {width} {height}\">"
     );
     if let Some(background) = &document.background {
         let _ = write_image(&mut out, "  ", background, BACKGROUND_ATTRS);
@@ -53,9 +59,21 @@ fn write_group(out: &mut String, group: &Group, depth: usize) {
         .as_deref()
         .map(|name| format!(" id=\"{}\"", escape(name)))
         .unwrap_or_default();
+    // 隠したレイヤーは `display="none"`、ロックしたレイヤーは Inkscape と同じ
+    // `sodipodi:insensitive="true"` で残す (§4.4)。
+    let hidden = if group.hidden {
+        " display=\"none\""
+    } else {
+        ""
+    };
+    let locked = if group.locked {
+        " sodipodi:insensitive=\"true\""
+    } else {
+        ""
+    };
     let _ = writeln!(
         out,
-        "{indent}<g{id}{}>",
+        "{indent}<g{id}{}{hidden}{locked}>",
         group_transform_attr(group.transform)
     );
     for child in &group.children {
@@ -270,6 +288,8 @@ fn read_svg(text: &str, base: Option<&Path>) -> Result<Document, ReadError> {
             layer.transform = rigid;
             let style = parse_style(node, &base_style);
             layer.children = read_children(node, &mut document, &style, rest, base);
+            layer.hidden = is_display_none(node);
+            layer.locked = node.attribute((SODIPODI_NS, "insensitive")) == Some("true");
             layers.push(layer);
         } else if let Some(read) =
             read_node(node, &mut document, &base_style, Affine::IDENTITY, base)
@@ -283,6 +303,20 @@ fn read_svg(text: &str, base: Option<&Path>) -> Result<Document, ReadError> {
     }
     document.replace_layers(layers);
     Ok(document)
+}
+
+/// Inkscape がロックの印 (`sodipodi:insensitive`) に使う名前空間。
+const SODIPODI_NS: &str = "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd";
+
+/// `display="none"` か、`style` の `display:none` で隠してあるか。
+fn is_display_none(node: roxmltree::Node) -> bool {
+    style_declarations(node)
+        .iter()
+        .rev()
+        .find(|(key, _)| *key == "display")
+        .map(|(_, value)| *value)
+        .or_else(|| node.attribute("display"))
+        .is_some_and(|value| value.trim() == "none")
 }
 
 /// SVG の線と塗りの初期値。属性が何も書かれていない要素はこう描かれる。

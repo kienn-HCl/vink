@@ -743,6 +743,12 @@ pub struct Group {
     pub transform: Rigid,
     /// 子。並び順が z順 (後ろほど上)。
     pub children: Vec<Node>,
+    /// 隠しているか (§4.4 の `:layerhide`)。レイヤーだけが使う。隠したレイヤーは描かず、
+    /// モーション・ヒント・選択・オペレータからも見えない。
+    pub hidden: bool,
+    /// ロックしているか (§4.4 の `:layerlock`)。レイヤーだけが使う。描くが、モーション・
+    /// ヒント・選択・オペレータからは見えない。
+    pub locked: bool,
 }
 
 impl Group {
@@ -1061,12 +1067,39 @@ pub struct Leaves<'a> {
     world: World,
     /// 入ったグループの外側の、続きと変換。
     outer: Vec<(std::slice::Iter<'a, Node>, World)>,
+    /// 辿らないレイヤー。根から辿るときだけ効く。
+    skip: LayerSkip,
+}
+
+/// 葉を辿るときに飛ばすレイヤー (§4.4 の `:layerhide` `:layerlock`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerSkip {
+    /// 飛ばさない。根以外から辿るとき (その節の下は全部見る)。
+    Nothing,
+    /// 隠したレイヤーを飛ばす。描画が辿る。
+    Hidden,
+    /// 隠したレイヤーとロックしたレイヤーを飛ばす。モーションや当たり判定が辿る。
+    HiddenOrLocked,
+}
+
+impl LayerSkip {
+    fn skips(self, layer: &Group) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Hidden => layer.hidden,
+            Self::HiddenOrLocked => layer.hidden || layer.locked,
+        }
+    }
 }
 
 impl<'a> Leaves<'a> {
     /// グループに入る。まれな枝なので、葉を返す本筋から外に出しておく。
     #[cold]
     fn enter(&mut self, group: &'a Group) {
+        // 根の直下 (レイヤー) だけを見る。グループを使わない文書でも、ここはレイヤーごとに1回。
+        if self.outer.is_empty() && self.skip.skips(group) {
+            return;
+        }
         let inner = self.world.then(group.transform);
         let rest = std::mem::replace(&mut self.nodes, group.children.iter());
         self.outer.push((rest, self.world));
@@ -1134,6 +1167,16 @@ pub struct Reposition {
     pub to: usize,
 }
 
+/// レイヤーの名前・表示・ロック (§4.4 の `:layername` `:layerhide` `:layerlock`)。
+///
+/// 履歴の `Layer` が前後の値を持つ。中身 (子) は含まないので、レイヤーが大きくても軽い。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerState {
+    pub name: Option<String>,
+    pub hidden: bool,
+    pub locked: bool,
+}
+
 /// 木の根の ID。根の子がレイヤー。根そのものはオブジェクトでもレイヤーでもない。
 pub const ROOT: ObjectId = ObjectId(u64::MAX);
 
@@ -1170,6 +1213,8 @@ impl Default for Document {
                 name: None,
                 transform: Rigid::IDENTITY,
                 children: Vec::new(),
+                hidden: false,
+                locked: false,
             },
             active_layer: ROOT,
             next_id: 0,
@@ -1235,6 +1280,8 @@ impl Document {
             name: None,
             transform,
             children: Vec::new(),
+            hidden: false,
+            locked: false,
         }
     }
 
@@ -1265,11 +1312,24 @@ impl Document {
     }
 
     /// 葉を z順 (深さ優先の前順) に。キャンバス座標への変換が付いてくる。
+    ///
+    /// 隠したレイヤーとロックしたレイヤーの葉は含めない (§4.4)。モーション・ヒント・選択・
+    /// オペレータの対象はすべてここから引くので、それらからは見えなくなる。
     pub fn leaves(&self) -> Leaves<'_> {
+        self.leaves_skipping(LayerSkip::HiddenOrLocked)
+    }
+
+    /// 描く葉を z順に。隠したレイヤーの葉だけを含めない (ロックしたレイヤーは描く)。
+    pub fn drawn_leaves(&self) -> Leaves<'_> {
+        self.leaves_skipping(LayerSkip::Hidden)
+    }
+
+    fn leaves_skipping(&self, skip: LayerSkip) -> Leaves<'_> {
         Leaves {
             nodes: self.root.children.iter(),
             world: World::IDENTITY,
             outer: Vec::new(),
+            skip,
         }
     }
 
@@ -1427,7 +1487,11 @@ impl Document {
     /// 作図の確定やペーストのように、一度にいくつも足すときに使う。並べた順に添字を振り、
     /// レイヤーが変換を持っていればその内側の座標へ移す。ドキュメントは変えない。
     pub fn append_placements(&self, nodes: Vec<Node>) -> Vec<Placement> {
-        let parent = self.active_layer();
+        self.append_placements_to(self.active_layer(), nodes)
+    }
+
+    /// [`Document::append_placements`] と同じだが、行き先のレイヤーを選ぶ (`:tolayer`)。
+    pub fn append_placements_to(&self, parent: ObjectId, nodes: Vec<Node>) -> Vec<Placement> {
         let Some(layer) = self.group(parent) else {
             return Vec::new();
         };
@@ -1490,6 +1554,36 @@ impl Document {
             self.active_layer = id;
         }
         found
+    }
+
+    /// レイヤーの名前・表示・ロック。レイヤーでなければ `None`。
+    pub fn layer_state(&self, id: ObjectId) -> Option<LayerState> {
+        let layer = self.layers().find(|layer| layer.id == id)?;
+        Some(LayerState {
+            name: layer.name.clone(),
+            hidden: layer.hidden,
+            locked: layer.locked,
+        })
+    }
+
+    /// レイヤーの名前・表示・ロックを書き換える。履歴 (`CommandKind::Layer`) からだけ呼ぶ。
+    pub fn set_layer_state(&mut self, id: ObjectId, state: &LayerState) {
+        if !self.is_layer(id) {
+            return;
+        }
+        if let Some(layer) = self.group_mut(id) {
+            layer.name.clone_from(&state.name);
+            layer.hidden = state.hidden;
+            layer.locked = state.locked;
+        }
+    }
+
+    /// 節が入っているレイヤー (レイヤーそのものならそれ自身)。
+    pub fn layer_of(&self, id: ObjectId) -> Option<ObjectId> {
+        if self.is_layer(id) {
+            return Some(id);
+        }
+        self.chain(id)?.first().copied()
     }
 
     /// 今のレイヤーのすぐ上に新しいレイヤーを置くときの居場所 (`o`)。名前は `layerN` のうち
@@ -1603,11 +1697,13 @@ impl Document {
                 nodes: parent.children[index..=index].iter(),
                 world: World::from_affine(world),
                 outer: Vec::new(),
+                skip: LayerSkip::Nothing,
             },
             None => Leaves {
                 nodes: [].iter(),
                 world: World::IDENTITY,
                 outer: Vec::new(),
+                skip: LayerSkip::Nothing,
             },
         }
     }

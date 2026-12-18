@@ -5234,6 +5234,286 @@ mod layer_tests {
 }
 
 #[cfg(test)]
+mod layer_ops_tests {
+    //! レイヤーの操作の残り (§4.4): `:tolayer` `:layermove` `:layername` `:layerdelete`、
+    //! 表示とロック。
+    use super::basics::feed;
+    use super::*;
+
+    /// レイヤーの名前と葉の数を下から。
+    fn layers(editor: &Editor) -> Vec<(String, usize)> {
+        editor
+            .document
+            .layers()
+            .map(|layer| {
+                let count = editor.document.leaves_in(layer.id).count();
+                (layer.name.clone().unwrap_or_default(), count)
+            })
+            .collect()
+    }
+
+    fn named(list: &[(&str, usize)]) -> Vec<(String, usize)> {
+        list.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+    }
+
+    fn message(editor: &Editor) -> Option<&str> {
+        editor.message().map(|m| m.text.as_str())
+    }
+
+    /// layer0 に y = 96 の線、layer1 に y = 160 の線。今のレイヤーは layer1、カーソルは
+    /// layer0 の線の始点。
+    fn two_layers() -> Editor {
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 160.0);
+        feed(&mut editor, "o2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        editor
+    }
+
+    fn active_name(editor: &Editor) -> String {
+        let active = editor.document.active_layer();
+        editor
+            .document
+            .layer_state(active)
+            .and_then(|state| state.name)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn tolayerはカーソル直下を別のレイヤーのいちばん上へ移す() {
+        let mut editor = two_layers();
+        feed(&mut editor, ":tolayer 2<CR>");
+        assert_eq!(message(&editor), Some("1 object moved to layer layer1"));
+        assert_eq!(layers(&editor), named(&[("layer0", 0), ("layer1", 2)]));
+        // いちばん上に入り、画面の位置は変わらない。
+        let top = editor.document.leaves().last().unwrap();
+        assert_eq!(top.bounding_box().y0, 96.0);
+        // 移した先に入っているものは動かさない。
+        feed(&mut editor, ":tolayer layer1<CR>");
+        assert_eq!(message(&editor), Some("already on layer layer1"));
+        // undo 1回で戻る。
+        feed(&mut editor, "u");
+        assert_eq!(layers(&editor), named(&[("layer0", 1), ("layer1", 1)]));
+        feed(&mut editor, ":tolayer sky<CR>");
+        assert_eq!(message(&editor), Some("no such layer: sky"));
+        assert_eq!(layers(&editor), named(&[("layer0", 1), ("layer1", 1)]));
+    }
+
+    #[test]
+    fn tolayerはビジュアルの選択を移しドットで繰り返せる() {
+        let mut editor = two_layers();
+        // layer1 にもう1本 (y = 224)。
+        editor.cursor = Point::new(96.0, 224.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 160.0);
+        feed(&mut editor, "v8j:tolayer 1<CR>");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(layers(&editor), named(&[("layer0", 3), ("layer1", 0)]));
+        // 移したものどうしの前後関係は保つ。
+        let ys: Vec<f64> = editor
+            .document
+            .leaves()
+            .map(|leaf| leaf.bounding_box().y0)
+            .collect();
+        assert_eq!(ys, vec![96.0, 160.0, 224.0]);
+
+        let mut editor = two_layers();
+        editor.cursor = Point::new(96.0, 224.0);
+        feed(&mut editor, "i2l<Space><Esc>:layer 1<CR>");
+        editor.cursor = Point::new(96.0, 160.0);
+        feed(&mut editor, ":tolayer 1<CR>");
+        editor.cursor = Point::new(96.0, 224.0);
+        feed(&mut editor, ".");
+        assert_eq!(layers(&editor), named(&[("layer0", 3), ("layer1", 0)]));
+    }
+
+    #[test]
+    fn tolayerは行き先のレイヤーの変換の内側へ移し直す() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="a"><g><path d="M96,96 L112,96"/></g></g><g id="b" transform="translate(100 0)"/>
+        </svg>"##;
+        let mut editor = Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(96.0, 96.0),
+            ..Editor::default()
+        };
+        feed(&mut editor, ":tolayer b<CR>");
+        assert_eq!(layers(&editor), named(&[("a", 0), ("b", 1)]));
+        let leaf = editor.document.leaves().next().unwrap();
+        assert_eq!(leaf.bounding_box().x0, 96.0, "画面の位置はそのまま");
+        // 空になったグループは消え、レイヤーは残る。
+        let a = editor.document.layers().next().unwrap();
+        assert!(a.children.is_empty());
+    }
+
+    #[test]
+    fn layermoveで今のレイヤーを並べ替える() {
+        let mut editor = two_layers();
+        feed(&mut editor, "o2l<Space><Esc>");
+        assert_eq!(active_name(&editor), "layer2");
+        feed(&mut editor, ":layermove 1<CR>");
+        assert_eq!(message(&editor), Some("layer moved to 1"));
+        let names: Vec<String> = layers(&editor).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["layer2", "layer0", "layer1"]);
+        assert_eq!(
+            active_name(&editor),
+            "layer2",
+            "今のレイヤーは動かしたもののまま"
+        );
+        feed(&mut editor, ":layermove +1<CR>");
+        let names: Vec<String> = layers(&editor).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["layer0", "layer2", "layer1"]);
+        // 端を越えたら端で止まる。
+        feed(&mut editor, ":layermove +9<CR>");
+        let names: Vec<String> = layers(&editor).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["layer0", "layer1", "layer2"]);
+        feed(&mut editor, ":layermove +1<CR>");
+        assert_eq!(message(&editor), Some("layer not moved"));
+        feed(&mut editor, ":layermove x<CR>");
+        assert_eq!(message(&editor), Some("bad argument: x"));
+        // undo で並びが戻る。
+        feed(&mut editor, "uu");
+        let names: Vec<String> = layers(&editor).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["layer2", "layer0", "layer1"]);
+    }
+
+    #[test]
+    fn layernameで今のレイヤーの名前を変える() {
+        let mut editor = two_layers();
+        feed(&mut editor, ":layername sky<CR>");
+        assert_eq!(active_name(&editor), "sky");
+        assert!(editor.is_modified());
+        assert!(crate::svg::to_svg(&editor.document).contains("<g id=\"sky\">"));
+        for (name, error) in [
+            ("layer0", "layer name already used: layer0"),
+            ("12", "layer name must not be a number"),
+            ("blue sky", "layer name must not contain spaces"),
+        ] {
+            feed(&mut editor, &format!(":layername {name}<CR>"));
+            assert_eq!(message(&editor), Some(error));
+            assert_eq!(active_name(&editor), "sky");
+        }
+        feed(&mut editor, ":layer sky<CR>");
+        assert_eq!(message(&editor), Some("layer: sky"));
+        feed(&mut editor, "u");
+        assert_eq!(active_name(&editor), "layer1");
+    }
+
+    #[test]
+    fn layerdeleteでレイヤーを中身ごと消す() {
+        let mut editor = two_layers();
+        feed(&mut editor, ":layerdelete<CR>");
+        assert_eq!(message(&editor), Some("layer deleted: layer1"));
+        assert_eq!(layers(&editor), named(&[("layer0", 1)]));
+        assert_eq!(active_name(&editor), "layer0", "下のレイヤーへ移る");
+        feed(&mut editor, ":layerdelete<CR>");
+        assert_eq!(message(&editor), Some("cannot delete the last layer"));
+        feed(&mut editor, "u");
+        assert_eq!(layers(&editor), named(&[("layer0", 1), ("layer1", 1)]));
+        // 番号で今のレイヤー以外も消せる。今のレイヤーはそのまま。
+        feed(&mut editor, ":layer 2<CR>:layerdelete 1<CR>");
+        assert_eq!(layers(&editor), named(&[("layer1", 1)]));
+        assert_eq!(active_name(&editor), "layer1");
+    }
+
+    #[test]
+    fn 隠したレイヤーは描かず指せず描き込めない() {
+        let mut editor = two_layers();
+        feed(&mut editor, ":layerhide<CR>");
+        assert_eq!(message(&editor), Some("layer layer1: hidden"));
+        assert_eq!(editor.layer_label().as_deref(), Some("layer1 (hidden)"));
+        assert_eq!(
+            editor.visible_leaves().count(),
+            1,
+            "隠したレイヤーは描かない"
+        );
+        // モーションもカーソル直下も届かない。
+        editor.cursor = Point::new(96.0, 160.0);
+        feed(&mut editor, "x");
+        assert_eq!(layers(&editor), named(&[("layer0", 1), ("layer1", 1)]));
+        feed(&mut editor, "gg0ww");
+        assert_eq!(
+            editor.cursor,
+            Point::new(96.0, 96.0),
+            "layer0 の線にだけ止まる"
+        );
+        // 今のレイヤーが隠れていれば描き始められない。
+        feed(&mut editor, "i");
+        assert_eq!(message(&editor), Some("layer is hidden: layer1"));
+        assert_eq!(editor.mode(), Mode::Normal);
+        feed(&mut editor, ":layerhide 2<CR>");
+        assert_eq!(message(&editor), Some("layer layer1 is already hidden"));
+        feed(&mut editor, ":layershow<CR>");
+        assert_eq!(editor.visible_leaves().count(), 2);
+        // どちらも undo で戻る。
+        feed(&mut editor, "u");
+        assert_eq!(editor.visible_leaves().count(), 1);
+        feed(&mut editor, "u");
+        assert_eq!(editor.visible_leaves().count(), 2);
+    }
+
+    #[test]
+    fn ロックしたレイヤーは描くが指せず描き込めない() {
+        let mut editor = two_layers();
+        feed(&mut editor, ":layerlock 1<CR>");
+        assert_eq!(message(&editor), Some("layer layer0: locked"));
+        assert_eq!(editor.visible_leaves().count(), 2, "ロックしても描く");
+        // カーソル直下の layer0 の線は消せない。
+        feed(&mut editor, "x");
+        assert_eq!(layers(&editor), named(&[("layer0", 1), ("layer1", 1)]));
+        // 貼り込み先が今のレイヤーならロックは関係ない。
+        feed(&mut editor, ":layer<CR>");
+        assert_eq!(
+            message(&editor),
+            Some("layers: 1 layer0 (locked)  *2 layer1")
+        );
+        feed(&mut editor, ":layer 1<CR>");
+        assert_eq!(message(&editor), Some("layer: layer0 (locked)"));
+        for keys in ["i", "t", ":text a<CR>"] {
+            feed(&mut editor, keys);
+            assert_eq!(message(&editor), Some("layer is locked: layer0"), "{keys}");
+            assert_eq!(editor.mode(), Mode::Normal, "{keys}");
+        }
+        // ロックしたレイヤーへは移せない。
+        editor.cursor = Point::new(96.0, 160.0);
+        feed(&mut editor, ":tolayer 1<CR>");
+        assert_eq!(message(&editor), Some("layer is locked: layer0"));
+        feed(&mut editor, ":layerunlock 1<CR>:tolayer 1<CR>");
+        assert_eq!(layers(&editor), named(&[("layer0", 2), ("layer1", 0)]));
+    }
+
+    #[test]
+    fn 表示とロックはsvgに残り読み直しても戻る() {
+        let mut editor = two_layers();
+        feed(&mut editor, ":layerhide 1<CR>:layerlock 2<CR>");
+        let svg = crate::svg::to_svg(&editor.document);
+        assert!(svg.contains("xmlns:sodipodi="), "{svg}");
+        assert!(svg.contains("<g id=\"layer0\" display=\"none\">"), "{svg}");
+        assert!(
+            svg.contains("<g id=\"layer1\" sodipodi:insensitive=\"true\">"),
+            "{svg}"
+        );
+        let read = crate::svg::from_svg(&svg).unwrap();
+        let flags: Vec<(bool, bool)> = read
+            .layers()
+            .map(|layer| (layer.hidden, layer.locked))
+            .collect();
+        assert_eq!(flags, [(true, false), (false, true)]);
+        // ロックが無ければ名前空間も書かない。
+        let plain = crate::svg::to_svg(&two_layers().document);
+        assert!(!plain.contains("sodipodi"), "{plain}");
+        // Inkscape のように style で隠したものも読む。
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60">
+          <g id="a" style="display:none"/><g id="b" style="display:inline"/>
+        </svg>"##;
+        let read = crate::svg::from_svg(svg).unwrap();
+        let hidden: Vec<bool> = read.layers().map(|layer| layer.hidden).collect();
+        assert_eq!(hidden, [true, false]);
+    }
+}
+
+#[cfg(test)]
 mod bench {
     //! 当たり判定とヒントの計測 (§9 の性能)。
     //! `cargo test --release -- --ignored --nocapture 当たり判定の時間` で走らせる。

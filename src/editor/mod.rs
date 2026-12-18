@@ -541,9 +541,16 @@ impl Editor {
 
     fn apply_simple(&mut self, action: SimpleAction, count: u32) -> RunResult {
         match action {
-            SimpleAction::EnterMode(Mode::Draw) => self.start_path(),
+            // 描く先 (今のレイヤー) が隠れているかロックされていれば入らない (§4.4)。
+            SimpleAction::EnterMode(Mode::Draw) => {
+                self.ensure_layer_editable(self.document.active_layer())?;
+                self.start_path();
+            }
             SimpleAction::EnterMode(Mode::Command) => self.open_command_line(),
-            SimpleAction::EnterMode(Mode::Text) => self.start_typing(),
+            SimpleAction::EnterMode(Mode::Text) => {
+                self.ensure_layer_editable(self.document.active_layer())?;
+                self.start_typing();
+            }
             SimpleAction::Append => return self.start_appending(),
             SimpleAction::EnterMode(_) => {}
             SimpleAction::PlaceVertex => self.place_vertex(),
@@ -561,6 +568,7 @@ impl Editor {
                 self.remember_edit(Action::Simple { action, count: 1 });
             }
             SimpleAction::Paste(handle) => {
+                self.ensure_layer_editable(self.document.active_layer())?;
                 self.paste(handle)?;
                 self.remember_edit(Action::Simple { action, count: 1 });
             }
