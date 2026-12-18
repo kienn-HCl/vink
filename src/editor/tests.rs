@@ -5867,6 +5867,37 @@ mod text_tests {
     }
 
     #[test]
+    fn imeはコマンド名を打つあいだは閉じている() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, ":");
+        assert!(!editor.accepts_text(), "打ち始めはコマンド名");
+        feed(&mut editor, "text");
+        assert!(!editor.accepts_text(), "コマンド名の途中");
+        editor.feed_text("てxt");
+        assert_eq!(
+            editor.command_line(),
+            "text",
+            "閉じているあいだの確定は捨てる"
+        );
+        feed(&mut editor, " ");
+        assert!(editor.accepts_text(), "空白のあとは引数");
+        editor.set_preedit("に");
+        feed(&mut editor, "<BS>");
+        assert!(!editor.accepts_text(), "空白を消すとまたコマンド名");
+        editor.set_preedit("");
+        assert_eq!(
+            editor.command_preedit(),
+            "",
+            "閉じたあとでも変換中の文字は消せる"
+        );
+
+        feed(&mut editor, "<Esc>:w ");
+        assert!(!editor.accepts_text(), "ファイル名は文字の引数ではない");
+        feed(&mut editor, "<Esc>:  text  ");
+        assert!(editor.accepts_text(), "前の空白は読み飛ばす");
+    }
+
+    #[test]
     fn imeの文字もマクロに入る() {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "qa:text ");

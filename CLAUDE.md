@@ -335,6 +335,15 @@ nix develop -c tools/headless.sh stop      # restart で状態をまっさらに
   `~/.config/vink/init.lua` か設定なしで起動する)。起動時の知らせは最初の打鍵で消えるので、
   キーを渡さずに `drive.sh 名前` だけで撮る。
 
+#### IME (fcitx5 + Mozc) を試す
+
+- Mozc のサーバは root だと起動しないので、一般ユーザーで sway・fcitx5・vink を動かす。fcitx5 には
+  D-Bus のセッションが要る (`dbus-daemon --session --fork --address=unix:path=$XDG_RUNTIME_DIR/bus`)。
+- sway 1.9 では、fcitx5 より先に起動していた vink には IME が届かない。fcitx5 を先に起動し、そのあと vink を起こす。
+- `~/.config/fcitx5/profile` に keyboard-us と mozc を並べ、コマンドラインで `Ctrl+Space` を送って Mozc に切り替える。
+  打鍵は `VINK_PRELUDE_KEY=Hyper_L tools/drive.sh ...` (Shift の空打ちで Mozc が英数に切り替わるため)。
+- sway 1.9 は候補窓 (input popup) を出さないので、候補窓の位置は確かめられない。
+
 ### ホストの rustup と混ざらないようにしている
 
 devShell は `CARGO_HOME` を `$XDG_CACHE_HOME/vink/cargo` に振り替える

@@ -184,6 +184,8 @@ fi
 #
 # wtype は起動のたびに仮想キーボードを作り直し、sway ではそのつど最初の1打鍵が落ちる
 # (i や 6l の 6 が消えた)。毎回先頭で Shift を空打ちし、落ちる1打鍵をそれに引き受けさせる。
+# IME (Mozc) を試すときは Shift の空打ちで英数に切り替わるので、VINK_PRELUDE_KEY=Hyper_L のように
+# IME が無視するキーに替える。
 # 文字列は1文字ずつ $VINK_CHAR_DELAY ミリ秒 (既定 60)、引数のあいだは描き終えてから
 # さらに $VINK_KEY_DELAY ミリ秒 (既定 300) 空ける。
 delay="${VINK_KEY_DELAY:-300}"
@@ -191,7 +193,7 @@ char_delay="${VINK_CHAR_DELAY:-60}"
 times="$SHOT_DIR/.$name.times"
 : > "$times"
 for arg in "$@"; do
-  keys=(-d "$char_delay" -k Shift_L -s 50)
+  keys=(-d "$char_delay" -k "${VINK_PRELUDE_KEY:-Shift_L}" -s 50)
   case "$arg" in
     @*) keys+=(-k "${arg#@}") ;;
     ^?) keys+=(-M ctrl -k "${arg#^}" -m ctrl) ;;

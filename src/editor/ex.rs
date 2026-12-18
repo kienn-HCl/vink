@@ -272,6 +272,13 @@ const VALUE_SETTINGS: &[ValueSetting] = &[
     },
 ];
 
+/// 引数に文字そのもの (`ArgKind::Text`) を取るコマンドか。IME はこの引数を打つあいだだけ開く (M13)。
+pub(super) fn takes_text(name: &str) -> bool {
+    EX_COMMANDS
+        .iter()
+        .any(|command| command.name == name && matches!(command.arg, ArgKind::Text))
+}
+
 /// 補完の材料。登録表から作るので、表に無いものは候補に出ない。
 pub fn vocabulary() -> Vocabulary {
     let mut settings: Vec<String> = Vec::new();
