@@ -123,6 +123,16 @@ fn 拡大して補完候補を出す() {
     assert_snapshot("zoom_complete", "i6l3j<Space><Esc>2zi:set <Tab>");
 }
 
+/// 文字 (M13)。日本語と英字が同梱のフォントで並び、回した文字は向きごと回る。
+/// ステータスラインにも日本語が出る (コマンドラインに打ちかけ)。
+#[test]
+fn 文字を描く() {
+    assert_snapshot(
+        "text",
+        ":set fontsize=40<CR>:text vink 日本語<CR>6j:text 回す<CR>r30l<CR>:text あ",
+    );
+}
+
 /// 矩形の注目点にヒントを出す (`F`)。ラベルと、指す点の印が入る。
 #[test]
 fn 注目点のヒントを出す() {

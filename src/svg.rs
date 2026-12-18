@@ -15,8 +15,9 @@ use std::sync::Arc;
 use kurbo::{Affine, BezPath, Ellipse, Point, Rect, Size, Vec2};
 use peniko::Color;
 
-use crate::document::{Document, Group, Image, Node, Object, Rigid, Shape, Style};
+use crate::document::{Document, Group, Image, Node, Object, Rigid, Shape, Style, Text};
 use crate::image::ImageData;
+use crate::text::BUNDLED_FAMILY;
 
 /// SVG 文書として直列化する。
 ///
@@ -98,7 +99,38 @@ fn write_object(out: &mut String, object: &Object, depth: usize) {
             )
         }
         Shape::Image(image) => write_image(out, &indent, image, ""),
+        Shape::Text(text) => write_text(out, &indent, text, &style),
     };
+}
+
+/// 文字を `<text>` として書く (M13)。
+///
+/// 置き場所は画像と同じく、平行移動だけなら `x` `y`、それ以外は `transform="matrix(...)"`。
+/// `font-family` には選んだ名前のあとに同梱の名前を並べる。読む側にそのフォントが無くても
+/// 同梱と同じ字形に寄るように。空白をそのまま残すため `xml:space="preserve"` を付ける。
+fn write_text(out: &mut String, indent: &str, text: &Text, style: &str) -> std::fmt::Result {
+    let [a, b, c, d, e, f] = text.affine.as_coeffs();
+    let placement = if (a, b, c, d) == (1.0, 0.0, 0.0, 1.0) {
+        format!(" x=\"{}\" y=\"{}\"", number(e), number(f))
+    } else {
+        format!(
+            " transform=\"matrix({})\"",
+            [a, b, c, d, e, f].map(number).join(" ")
+        )
+    };
+    let quoted = |name: &str| format!("&apos;{}&apos;", escape(name));
+    let mut families = quoted(&text.family);
+    if text.family != BUNDLED_FAMILY {
+        families.push_str(", ");
+        families.push_str(&quoted(BUNDLED_FAMILY));
+    }
+    writeln!(
+        out,
+        "{indent}<text{placement} font-family=\"{families}\" font-size=\"{}\" \
+         xml:space=\"preserve\" {style}>{}</text>",
+        number(text.size),
+        escape(&text.content)
+    )
 }
 
 /// 画像を `<image>` として書く (M12)。画素は data URI で埋め込む (§9)。
@@ -274,13 +306,17 @@ fn read_node(
     }
     let mut shape = if node.has_tag_name("image") {
         parse_image(node, base)?
+    } else if node.has_tag_name("text") {
+        parse_text(node)?
     } else {
         parse_shape(node)?
     };
     if affine != Affine::IDENTITY {
+        // 文字は変換を自分で持ち、線も一緒に拡大されるので、線幅は太らせない。
+        let scales_stroke = !matches!(shape, Shape::Text(_));
         shape = shape.transformed(affine);
         let factor = affine.determinant().abs().sqrt();
-        if (factor - 1.0).abs() > 1e-9 {
+        if scales_stroke && (factor - 1.0).abs() > 1e-9 {
             style.stroke_width *= factor;
         }
     }
@@ -333,9 +369,85 @@ fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
             }
             Some(Shape::Path(path))
         }
-        // テキストは vink のドキュメントモデルに対応物がない (§3.1、M13)。
         _ => None,
     }
+}
+
+/// `<text>` を読む (M13)。
+///
+/// 中の文字は `<tspan>` も含めて1行につなぐ (複数行は扱わない)。`xml:space="preserve"` が
+/// 無ければ SVG の既定どおり、改行を捨て、続く空白を1つにまとめ、両端の空白を落とす。
+/// 置き場所は要素の `x` `y` (並びなら先頭)。`font-family` と `font-size` は要素か祖先の
+/// 指定を使い、無ければ同梱のフォントと 16 (SVG の既定) にする。`font-family` の並びは
+/// 先頭の名前だけを持ち、`sans-serif` のような総称は同梱のフォントとして読む。
+fn parse_text(node: roxmltree::Node) -> Option<Shape> {
+    let raw: String = node
+        .descendants()
+        .filter(roxmltree::Node::is_text)
+        .filter_map(|n| n.text())
+        .collect();
+    let preserve = node
+        .ancestors()
+        .find_map(|n| n.attribute(("http://www.w3.org/XML/1998/namespace", "space")))
+        == Some("preserve");
+    let content = if preserve {
+        raw.replace(['\n', '\r'], "").replace('\t', " ")
+    } else {
+        raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let first_number = |name: &str| {
+        node.attribute(name)
+            .and_then(|v| v.split([' ', ',']).find(|p| !p.is_empty()))
+            .and_then(|v| v.trim_end_matches("px").parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    let origin = Point::new(first_number("x"), first_number("y"));
+    let size = inherited_value(node, "font-size")
+        .and_then(parse_length)
+        .unwrap_or(16.0);
+    let family = inherited_value(node, "font-family")
+        .and_then(first_family)
+        .unwrap_or_else(|| BUNDLED_FAMILY.to_owned());
+    Some(Shape::Text(Text::at(origin, content, family, size)))
+}
+
+/// 要素か、いちばん近い祖先に書かれた指定の値。`style` 属性を属性より優先する。
+fn inherited_value<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> Option<&'a str> {
+    node.ancestors()
+        .filter(roxmltree::Node::is_element)
+        .find_map(|n| {
+            style_declarations(n)
+                .into_iter()
+                .rev()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value)
+                .or_else(|| n.attribute(name))
+        })
+}
+
+/// `font-family` の並びの先頭の名前。総称 (`sans-serif` など) なら同梱のフォント。
+fn first_family(list: &str) -> Option<String> {
+    let first = list
+        .split(',')
+        .next()?
+        .trim()
+        .trim_matches(['\'', '"'])
+        .trim();
+    if first.is_empty() {
+        return None;
+    }
+    const GENERIC: &[&str] = &[
+        "serif",
+        "sans-serif",
+        "monospace",
+        "cursive",
+        "fantasy",
+        "system-ui",
+    ];
+    if GENERIC.contains(&first) {
+        return Some(BUNDLED_FAMILY.to_owned());
+    }
+    Some(first.to_owned())
 }
 
 /// `<image>` を読む (M12)。読めなければ `None` (要素ごと飛ばす)。
@@ -813,6 +925,103 @@ mod tests {
         );
     }
 
+    fn only_text(document: &Document) -> Text {
+        match &document.nth_leaf(0).expect("葉がある").shape {
+            Shape::Text(text) => text.clone(),
+            other => panic!("文字のはず: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 文字は往復しても中身とフォントと置き方が保たれる() {
+        let mut source = Document::default();
+        let mut text = Text::at(
+            Point::new(40.0, 80.0),
+            "a < b & 日本語".to_owned(),
+            "DejaVu Serif".to_owned(),
+            20.0,
+        );
+        let plain = source.new_object(Shape::Text(text.clone()), Style::default());
+        text.affine = Affine::rotate(0.5).then_translate(Vec2::new(100.0, 50.0));
+        let turned = source.new_object(Shape::Text(text.clone()), Style::default());
+        let mut layer = source.new_layer("layer0");
+        layer.push(plain);
+        layer.push(turned);
+        source.replace_layers(vec![layer]);
+
+        let svg = to_svg(&source);
+        assert!(
+            svg.contains("font-family=\"&apos;DejaVu Serif&apos;, &apos;Noto Sans JP&apos;\""),
+            "選んだフォントの次に同梱のフォントを並べる: {svg}"
+        );
+        assert!(svg.contains(" x=\"40\" y=\"80\""), "{svg}");
+        let document = from_svg(&svg).expect("読み込めるはず");
+        assert_eq!(document.leaf_count(), 2);
+        let read = only_text(&document);
+        assert_eq!(read.content, "a < b & 日本語");
+        assert_eq!(read.family, "DejaVu Serif");
+        assert_eq!(read.size, 20.0);
+        assert_eq!(read.affine, Affine::translate((40.0, 80.0)));
+        let Shape::Text(read) = &document.nth_leaf(1).unwrap().shape else {
+            panic!("文字のはず");
+        };
+        for (a, b) in read.affine.as_coeffs().iter().zip(text.affine.as_coeffs()) {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "数は6桁に丸めて書く: {:?}",
+                read.affine
+            );
+        }
+    }
+
+    #[test]
+    fn 同梱のフォントだけなら並べない() {
+        let mut source = Document::default();
+        let text = Text::at(Point::ZERO, "x".to_owned(), BUNDLED_FAMILY.to_owned(), 16.0);
+        let object = source.new_object(Shape::Text(text), Style::default());
+        let mut layer = source.new_layer("layer0");
+        layer.push(object);
+        source.replace_layers(vec![layer]);
+        assert!(to_svg(&source).contains("font-family=\"&apos;Noto Sans JP&apos;\""));
+    }
+
+    #[test]
+    fn ほかのツールの文字を読む() {
+        // Inkscape 風: スタイルは style 属性に、本文は tspan に、大きさはグループから継承する。
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+             <g style="font-size:12px">
+               <text x="10 20 30" y="40" style="font-family:'Source Han Sans', sans-serif;fill:#ff0000">
+                 <tspan>Hello</tspan>
+                 <tspan>  world</tspan>
+               </text>
+               <text x="0" y="0" font-family="serif" font-size="30">x</text>
+             </g>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        assert_eq!(document.leaf_count(), 2);
+        let first = only_text(&document);
+        assert_eq!(
+            first.content, "Hello world",
+            "空白は詰め、tspan は1行につなぐ"
+        );
+        assert_eq!(first.family, "Source Han Sans");
+        assert_eq!(first.size, 12.0);
+        assert_eq!(
+            first.affine,
+            Affine::translate((10.0, 40.0)),
+            "x は先頭の値"
+        );
+        assert_eq!(
+            document.nth_leaf(0).unwrap().style.fill,
+            Some(Color::from_rgb8(0xff, 0, 0))
+        );
+        let Shape::Text(second) = &document.nth_leaf(1).unwrap().shape else {
+            panic!("文字のはず");
+        };
+        assert_eq!(second.family, BUNDLED_FAMILY, "総称のフォントは同梱で描く");
+        assert_eq!(second.size, 30.0);
+    }
+
     #[test]
     fn 回転した矩形も往復する() {
         let mut source = Document::default();
@@ -1107,7 +1316,7 @@ mod tests {
     #[test]
     fn 何も読めないグループは作らない() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
-             <g id="layer0"><g><text>hi</text></g><path d="M0,0 L10,0"/></g>
+             <g id="layer0"><g><use href="#x"/></g><path d="M0,0 L10,0"/></g>
            </svg>"##;
         let document = from_svg(svg).unwrap();
         let layer = document.layers().next().unwrap();

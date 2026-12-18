@@ -14,12 +14,13 @@ use super::{
     Action, CommandReturn, DONE, Editor, Error, ModeState, ObjectId, RunResult, TargetPolicy, info,
 };
 use crate::cmdline::{self, ArgKind, Vocabulary};
-use crate::document::{Document, Image, Node, Shape, Style, StylePatch};
+use crate::document::{Document, Image, Node, Shape, Style, StylePatch, Text};
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::image::ImageData;
 use crate::input::key::{Key, KeyCode};
 use crate::input::{Display, TransformAmount, TransformVerb};
 use crate::svg;
+use crate::text;
 
 /// `:` コマンド1つ。
 pub struct ExCommand {
@@ -103,6 +104,27 @@ pub const EX_COMMANDS: &[ExCommand] = &[
         arg: ArgKind::Path,
         repeatable: false,
         run: |editor, arg| editor.insert_image(arg),
+    },
+    // 文字を置く (M13)。カーソルの位置が1行目のベースラインの始まりになる。対象を取らないので
+    // `.` の対象にしない (`:image` と同じ)。
+    ExCommand {
+        name: "text",
+        arg: ArgKind::Text,
+        repeatable: false,
+        run: |editor, arg| editor.insert_text(arg),
+    },
+    // 既にある文字のフォントと大きさ (M13)。`:fill` と同じく暗黙の対象に効く。
+    ExCommand {
+        name: "font",
+        arg: ArgKind::Font,
+        repeatable: true,
+        run: |editor, arg| editor.set_font(arg),
+    },
+    ExCommand {
+        name: "fontsize",
+        arg: ArgKind::Value,
+        repeatable: true,
+        run: |editor, arg| editor.set_font_size(arg),
     },
     // トレース用の下敷きを敷く・外す (M12)。対象を取らないので `.` の対象にしない。
     ExCommand {
@@ -233,6 +255,21 @@ const VALUE_SETTINGS: &[ValueSetting] = &[
             DONE
         },
     },
+    // 文字のペン (M13)。フォントは同梱か OS にあるものだけを受け、表記は見つかった名前に揃える。
+    ValueSetting {
+        name: "font",
+        set: |editor, value| {
+            editor.text_font = text::find_family(value).ok_or_else(|| no_font(value))?;
+            DONE
+        },
+    },
+    ValueSetting {
+        name: "fontsize",
+        set: |editor, value| {
+            editor.text_size = parse_positive(value).ok_or("fontsize must be a positive number")?;
+            DONE
+        },
+    },
 ];
 
 /// 補完の材料。登録表から作るので、表に無いものは候補に出ない。
@@ -249,7 +286,11 @@ pub fn vocabulary() -> Vocabulary {
         .map(|c| (c.name.to_owned(), c.arg))
         .collect();
     commands.sort_by(|a, b| a.0.cmp(&b.0));
-    Vocabulary { commands, settings }
+    Vocabulary {
+        commands,
+        settings,
+        fonts: text::families(),
+    }
 }
 
 /// 真偽の設定をどう変えるか (§4.4)。`opt` / `noopt` / `opt!` に対応する。
@@ -409,7 +450,7 @@ impl Editor {
     /// ドキュメントの編集ではないので履歴には積まない (vim の `:set` も undo できない)。
     fn set_option(&mut self, argument: Option<&str>) -> RunResult {
         const USAGE: &str = "usage: :set gridwidth=N | fill=#RRGGBB|none | stroke=#RRGGBB|none \
-                             | strokewidth=N | [no]grid[!] | [no]ruler[!]";
+                             | strokewidth=N | font=NAME | fontsize=N | [no]grid[!] | [no]ruler[!]";
         let argument = argument.ok_or(USAGE)?;
         if let Some((name, value)) = argument.split_once('=') {
             let name = name.trim();
@@ -485,6 +526,90 @@ impl Editor {
             size.width,
             size.height
         ))
+    }
+
+    /// `:text 文字列` — カーソルの位置に文字を置く (M13)。
+    ///
+    /// フォントと大きさは文字のペン (`:set font=` `:set fontsize=`)。色はペンの塗りで、塗りが
+    /// 無ければ線の色を塗りに回す。文字は塗りで読むもので、線のペンのまま縁取りにすると細い線で
+    /// 字の輪郭だけが出て読みにくいため。線は付けない (`:stroke` で後から付けられる)。
+    fn insert_text(&mut self, argument: Option<&str>) -> RunResult {
+        let content = argument.ok_or("usage: :text <string>")?;
+        let pen = self.default_style;
+        let style = Style {
+            fill: pen.fill.or(pen.stroke),
+            stroke: None,
+            stroke_width: pen.stroke_width,
+        };
+        let shape = Shape::Text(Text::at(
+            self.cursor,
+            content.to_owned(),
+            self.text_font.clone(),
+            self.text_size,
+        ));
+        let object = self.document.new_object(shape, style);
+        let placements = self.document.append_placements(vec![Node::Object(object)]);
+        self.history.push(
+            EditCommand::new(CommandKind::Insert(placements)),
+            &mut self.document,
+        );
+        self.consume_selection();
+        DONE
+    }
+
+    /// `:font 名前` — 対象の文字のフォント (M13)。
+    fn set_font(&mut self, argument: Option<&str>) -> RunResult {
+        let argument = argument.ok_or("usage: :font <family>")?;
+        let family = text::find_family(argument).ok_or_else(|| no_font(argument))?;
+        self.retext(|text| text.family = family.clone())
+    }
+
+    /// `:fontsize N` — 対象の文字の大きさ (M13)。
+    fn set_font_size(&mut self, argument: Option<&str>) -> RunResult {
+        let argument = argument.ok_or("usage: :fontsize N")?;
+        let size = parse_positive(argument).ok_or("fontsize must be a positive number")?;
+        self.retext(|text| text.size = size)
+    }
+
+    /// 対象のうち文字のものを書き換える。`restyle` の文字版。
+    ///
+    /// 対象に文字が1つも無ければエラー。文字以外は黙って飛ばす (グループを指せば中の文字だけに効く)。
+    fn retext(&mut self, change: impl Fn(&mut Text)) -> RunResult {
+        let targets = self.resolve(TargetPolicy::Implicit)?;
+        let targets = self.document.outermost(&targets);
+        let before: Vec<Node> = targets
+            .iter()
+            .filter_map(|&id| self.document.node(id).cloned())
+            .collect();
+        let mut found = false;
+        let mut changed = false;
+        let after: Vec<Node> = before
+            .iter()
+            .map(|node| {
+                let mut node = node.clone();
+                node.for_each_object(&mut |object| {
+                    if let Shape::Text(text) = &mut object.shape {
+                        found = true;
+                        let old = text.clone();
+                        change(text);
+                        changed |= *text != old;
+                    }
+                });
+                node
+            })
+            .collect();
+        if !found {
+            return Err("no text in the target".into());
+        }
+        self.consume_selection();
+        if !changed {
+            return DONE;
+        }
+        self.history.push(
+            EditCommand::new(CommandKind::Replace { before, after }),
+            &mut self.document,
+        );
+        DONE
     }
 
     /// `:background [file]` — トレース用の下敷きを敷く (M12)。
@@ -721,6 +846,11 @@ impl Editor {
 
 fn bad_color(text: &str) -> Error {
     Error::from(format!("bad color: {}", text.trim()))
+}
+
+/// 見つからないフォントのエラー。
+fn no_font(name: &str) -> Error {
+    Error::from(format!("no such font: {name}"))
 }
 
 fn parse_positive(text: &str) -> Option<f64> {

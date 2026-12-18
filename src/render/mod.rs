@@ -120,12 +120,17 @@ impl Default for Theme {
     }
 }
 
+/// ステータスラインの高さ (物理px)。IME の候補窓をその位置に出すのに使う (M13)。
+pub fn status_height(scale: f64) -> f64 {
+    (STATUS_HEIGHT * scale).round()
+}
+
 /// キャンバスの描画に使える領域 (物理px)。ステータスラインを除いた分。
 ///
 /// ビューの倍率と位置を決めるのに [`crate::editor::Editor`] 側も要るので、
 /// ここから渡せるようにしてある。
 pub fn canvas_area(window: Size, scale: f64) -> Size {
-    let status = (STATUS_HEIGHT * scale).round();
+    let status = status_height(scale);
     Size::new(window.width, (window.height - status).max(0.0))
 }
 
@@ -137,7 +142,7 @@ pub struct Painter {
 impl Painter {
     pub fn new() -> Result<Self, ReadError> {
         Ok(Self {
-            font: Font::from_bytes(FONT_BYTES)?,
+            font: Font::from_bytes(FONT_BYTES)?.with_fallback(crate::text::BUNDLED_BYTES)?,
             theme: Theme::default(),
         })
     }
@@ -305,6 +310,19 @@ impl Painter {
                 }
                 // 画像はスタイルを持たない。線も塗りも描かない (§9)。
                 Shape::Image(image) => frame.image(transform * image.affine, image.data.pixmap()),
+                // 文字は塗りの色で描く。線があれば字の輪郭にも引く (SVG と同じ)。
+                Shape::Text(text) => {
+                    let stroke = Stroke::new(object.style.stroke_width);
+                    let transform = transform * text.affine;
+                    for run in &text.layout().runs {
+                        frame.text_run(
+                            run,
+                            transform,
+                            object.style.fill,
+                            object.style.stroke.map(|color| (&stroke, color)),
+                        );
+                    }
+                }
             }
         }
         // 作図中の確定済みは、確定したときと同じスタイルで見せる。
@@ -540,11 +558,40 @@ impl Painter {
         let size = STATUS_FONT_SIZE * scale;
         let baseline = self.font.centered_baseline(top, height, size);
         if editor.mode() == Mode::Command {
-            // 末尾の `_` は入力位置。カーソル点滅は持っていない。
+            // 末尾の `_` は入力位置。カーソル点滅は持っていない。IME の変換中の文字列は
+            // 入力位置の手前に下線を引いて出す (M13)。
+            let typed = format!(":{}", editor.command_line());
+            let left = STATUS_PADDING * scale;
             self.font.draw(
                 frame,
-                &format!(":{}_", editor.command_line()),
-                Point::new(STATUS_PADDING * scale, baseline),
+                &typed,
+                Point::new(left, baseline),
+                size,
+                self.theme.status_foreground,
+            );
+            let mut x = left + self.font.width(&typed, size);
+            let preedit = editor.command_preedit();
+            if !preedit.is_empty() {
+                let width = self.font.width(preedit, size);
+                self.font.draw(
+                    frame,
+                    preedit,
+                    Point::new(x, baseline),
+                    size,
+                    self.theme.status_info,
+                );
+                let underline = (baseline + 2.0 * scale).round();
+                frame.fill(
+                    Affine::IDENTITY,
+                    self.theme.status_info,
+                    &Rect::new(x, underline, x + width, underline + scale.max(1.0)),
+                );
+                x += width;
+            }
+            self.font.draw(
+                frame,
+                "_",
+                Point::new(x, baseline),
                 size,
                 self.theme.status_foreground,
             );

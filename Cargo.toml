@@ -31,8 +31,19 @@ zune-jpeg = "0.5.17"
 zune-core = "0.5.5"
 # SVG に画像を埋め込む data URI の base64 (§9 の「M12 の設計」)。
 base64 = "0.23.1"
+# 本文の整形 (M13)。整形は HarfRust、フォントの一覧と代わりのフォントは fontique。
+# OS のフォントは Linux では fontconfig を実行時に dlopen で読む (リンクしない)。無ければ同梱だけで動く。
+# API は 0.x のマイナー版ごとに壊れるので、上げるときは意図して上げる (§9 の「M13 の設計」)。
+parley = { version = "0.14.0", default-features = false, features = ["system"] }
+fontique = { version = "0.14.0", default-features = false, features = ["system", "fontconfig-dlopen"] }
 
 # 依存クレートは debug ビルドでも最適化する。vello_cpu は最適化なしだと 1コマ 0.5 秒かかり、
 # `cargo run` で触れなくなる。vink 自身は最適化しないので、手元の再ビルドは速いまま。
 [profile.dev.package."*"]
 opt-level = 3
+
+# ICU4X は debug ビルドだと、日本語の単語の区切り用の辞書が無いことを整形のたびに stderr へ書く。
+# vink は1行を組むだけで単語の区切りを使わないので、辞書 (parley の complex-scripts、数 MB) は入れずに黙らせる。
+# release ではもともと出ない。
+[profile.dev.package.icu_provider]
+debug-assertions = false

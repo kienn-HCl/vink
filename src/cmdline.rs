@@ -16,6 +16,10 @@ pub enum ArgKind {
     Setting,
     /// 数値や色。何も補わない。まわりのファイルが並んでも邪魔なだけなので。
     Value,
+    /// フォントのファミリー名 (M13)。空白を含む名前があるので、引数の全体を補う。
+    Font,
+    /// 自由な文字列 (`:text` の本文)。何も補わない。
+    Text,
 }
 
 /// 補完の材料。`:` コマンドの登録表 (`editor::ex`) から作る。
@@ -27,6 +31,8 @@ pub struct Vocabulary {
     pub commands: Vec<(String, ArgKind)>,
     /// `:set` の候補。真偽の設定は3つの形、値を取る設定は `name=` の形で並べる。
     pub settings: Vec<String>,
+    /// フォントのファミリー名 (M13)。`:font` と `:set font=` の候補。同梱と OS のフォント。
+    pub fonts: std::sync::Arc<Vec<String>>,
 }
 
 /// 補完の候補と、いま何番目を当てているか。
@@ -58,6 +64,8 @@ pub struct CommandLine {
     history: Vec<String>,
     browsing: Option<Browsing>,
     completion: Option<Completion>,
+    /// IME で変換中の文字列 (M13)。まだ入力ではなく、表示するだけ。確定すると [`Self::insert_str`] で入る。
+    preedit: String,
 }
 
 impl CommandLine {
@@ -76,11 +84,17 @@ impl CommandLine {
         self.completion.as_ref().map_or("", |c| c.prefix.as_str())
     }
 
+    /// IME で変換中の文字列。無ければ空。
+    pub fn preedit(&self) -> &str {
+        &self.preedit
+    }
+
     /// `:` を押して入力を始める。
     pub fn open(&mut self) {
         self.text.clear();
         self.browsing = None;
         self.completion = None;
+        self.preedit.clear();
     }
 
     /// 文字を打つ。履歴を遡っている最中なら、そこから編集を続ける。
@@ -88,6 +102,20 @@ impl CommandLine {
         self.browsing = None;
         self.completion = None;
         self.text.push(c);
+    }
+
+    /// まとまった文字列を打つ。IME で確定した文字列がここに来る (M13)。
+    pub fn insert_str(&mut self, text: &str) {
+        self.browsing = None;
+        self.completion = None;
+        self.preedit.clear();
+        self.text.push_str(text);
+    }
+
+    /// IME の変換中の文字列を差し替える (M13)。空なら変換していない。
+    pub fn set_preedit(&mut self, text: &str) {
+        self.preedit.clear();
+        self.preedit.push_str(text);
     }
 
     /// 1文字消す。空だったら `false` を返す (呼び出し側がモードを抜ける)。
@@ -101,6 +129,7 @@ impl CommandLine {
     pub fn take(&mut self) -> String {
         self.browsing = None;
         self.completion = None;
+        self.preedit.clear();
         let line = std::mem::take(&mut self.text);
         let trimmed = line.trim();
         if !trimmed.is_empty() {
@@ -117,6 +146,7 @@ impl CommandLine {
         self.text.clear();
         self.browsing = None;
         self.completion = None;
+        self.preedit.clear();
     }
 
     /// 履歴を1つ遡る / 戻る。打ちかけの文字列を接頭辞として絞り込む (§4.4)。
@@ -176,23 +206,22 @@ impl CommandLine {
             return;
         }
 
-        let (prefix, stem) = split_for_completion(&self.text);
-        let (prefix, stem) = (prefix.to_owned(), stem.to_owned());
-        let candidates = match command_of(&prefix) {
-            // 最初の語はコマンド名。
-            None => matching(
-                vocabulary.commands.iter().map(|(name, _)| name.as_str()),
-                &stem,
-            ),
-            // 引数は、そのコマンドが何を取るかで候補を変える。
-            Some(name) => match vocabulary.commands.iter().find(|(n, _)| n == name) {
-                Some((_, ArgKind::Setting)) => {
-                    matching(vocabulary.settings.iter().map(String::as_str), &stem)
-                }
-                Some((_, ArgKind::Path)) => path_candidates(&stem, list_dir),
-                _ => Vec::new(),
-            },
-        };
+        // フォント名は空白を含むので、最後の空白で切らず引数の全体を補う。
+        let (prefix, candidates) =
+            if let Some((prefix, stem)) = font_argument(&self.text, vocabulary) {
+                let lower = stem.to_lowercase();
+                let candidates = vocabulary
+                    .fonts
+                    .iter()
+                    .filter(|name| name.to_lowercase().starts_with(&lower))
+                    .cloned()
+                    .collect();
+                (prefix.to_owned(), candidates)
+            } else {
+                let (prefix, stem) = split_for_completion(&self.text);
+                let candidates = Self::word_candidates(prefix, stem, vocabulary, list_dir);
+                (prefix.to_owned(), candidates)
+            };
         if candidates.is_empty() {
             return;
         }
@@ -208,6 +237,51 @@ impl CommandLine {
             candidates,
             at,
         });
+    }
+
+    /// 空白で区切った最後の語の候補。コマンド名か、コマンドの取る引数の種類で決まる。
+    fn word_candidates(
+        prefix: &str,
+        stem: &str,
+        vocabulary: &Vocabulary,
+        list_dir: &dyn Fn(&Path) -> Vec<Entry>,
+    ) -> Vec<String> {
+        match command_of(prefix) {
+            // 最初の語はコマンド名。
+            None => matching(
+                vocabulary.commands.iter().map(|(name, _)| name.as_str()),
+                stem,
+            ),
+            // 引数は、そのコマンドが何を取るかで候補を変える。
+            Some(name) => match vocabulary.commands.iter().find(|(n, _)| n == name) {
+                Some((_, ArgKind::Setting)) => {
+                    matching(vocabulary.settings.iter().map(String::as_str), stem)
+                }
+                Some((_, ArgKind::Path)) => path_candidates(stem, list_dir),
+                _ => Vec::new(),
+            },
+        }
+    }
+}
+
+/// フォント名を補う場面なら、補わない部分と補う部分 (引数の全体) に分ける (M13)。
+///
+/// `:font Noto S` と `:set font=Noto S` の2つ。どちらも名前に空白を含みうる。
+fn font_argument<'a>(text: &'a str, vocabulary: &Vocabulary) -> Option<(&'a str, &'a str)> {
+    let name = text.split_whitespace().next()?;
+    let rest = text.strip_prefix(name)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let start = text.len() - rest.trim_start().len();
+    let argument = &text[start..];
+    match vocabulary.commands.iter().find(|(n, _)| n == name)?.1 {
+        ArgKind::Font => Some(text.split_at(start)),
+        ArgKind::Setting => {
+            argument.strip_prefix("font=")?;
+            Some(text.split_at(start + "font=".len()))
+        }
+        _ => None,
     }
 }
 
@@ -473,6 +547,41 @@ mod tests {
         // 続けて遡ると、いまの入力を接頭辞に取り直す
         line.browse(true);
         assert_eq!(line.text(), "q!", "q! で始まる履歴は無い");
+    }
+
+    /// フォント名を並べた語彙。テストでは OS のフォントを読まないので、ここで差し替える。
+    fn with_fonts(names: &[&str]) -> Vocabulary {
+        let mut vocabulary = vocabulary();
+        vocabulary.fonts = std::sync::Arc::new(names.iter().map(|n| (*n).to_owned()).collect());
+        vocabulary
+    }
+
+    #[test]
+    fn フォント名は空白をまたいで補う() {
+        let vocabulary = with_fonts(&["Noto Sans JP", "Noto Serif", "DejaVu Sans"]);
+        let mut line = CommandLine::default();
+        type_text(&mut line, "font noto s");
+        line.complete(true, &vocabulary, &fake_dir);
+        assert_eq!(line.text(), "font noto s", "候補が2つなら一覧だけ");
+        assert_eq!(line.completion_prefix(), "font ");
+        line.complete(true, &vocabulary, &fake_dir);
+        assert_eq!(line.text(), "font Noto Sans JP");
+
+        let mut line = CommandLine::default();
+        type_text(&mut line, "set font=deja");
+        line.complete(true, &vocabulary, &fake_dir);
+        assert_eq!(line.text(), "set font=DejaVu Sans");
+    }
+
+    #[test]
+    fn 確定した文字列は変換中の文字を消して入る() {
+        let mut line = CommandLine::default();
+        type_text(&mut line, "text ");
+        line.set_preedit("にほんご");
+        assert_eq!(line.preedit(), "にほんご");
+        line.insert_str("日本語");
+        assert_eq!(line.text(), "text 日本語");
+        assert_eq!(line.preedit(), "");
     }
 }
 

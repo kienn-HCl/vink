@@ -35,6 +35,17 @@ pub fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Option<Key> {
     Some(Key { code, ctrl })
 }
 
+/// 1打鍵で複数の文字が届いたとき (デッドキーや Compose の合成)、その文字列を返す (M13)。
+///
+/// [`translate`] は1文字のキーしか扱わないので、こちらは文字列を受けるモードで文字として入れる。
+pub fn multi_char_text(event: &KeyEvent, modifiers: ModifiersState) -> Option<&str> {
+    if event.state != ElementState::Pressed || modifiers.control_key() {
+        return None;
+    }
+    let text = event.text.as_deref()?;
+    (text.chars().count() > 1 && !text.chars().any(char::is_control)).then_some(text)
+}
+
 /// Ctrl 押下時に C0 制御文字が届く環境があるので、元の英字に戻す。
 ///
 /// 例: Ctrl-R が `\u{12}` として届いた場合に `r` とみなす。
