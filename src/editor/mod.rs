@@ -25,11 +25,13 @@ mod ex;
 mod script;
 mod selection;
 mod transform;
+mod typing;
 
 use draw::DrawState;
 use edit::{Macros, Register};
 use selection::{TargetPolicy, VisualKind, VisualState};
 use transform::PendingTransform;
+use typing::TypingState;
 
 use ex::BoolOption;
 #[cfg(test)]
@@ -133,6 +135,8 @@ enum ModeState {
     Command {
         return_to: CommandReturn,
     },
+    /// キャンバスの上で文字を打っている (M13)。
+    Text(TypingState),
 }
 
 /// コマンドラインを抜けたときに戻る先。入れるのはノーマルとビジュアルからだけ。
@@ -293,6 +297,7 @@ impl Editor {
             ModeState::Visual(_) => Mode::Visual,
             ModeState::Transform(_) => Mode::Transform,
             ModeState::Command { .. } => Mode::Command,
+            ModeState::Text(_) => Mode::Text,
         }
     }
 
@@ -358,12 +363,12 @@ impl Editor {
         self.command_line.preedit()
     }
 
-    /// 文字列をそのまま受けるモードか (M13)。いまはコマンドラインだけ。
+    /// 文字列をそのまま受けるモードか (M13)。コマンドラインと、キャンバスの上で文字を打つあいだ。
     ///
     /// ウィンドウ側はこれを見て IME を開け閉めする。ノーマルモードで IME が開いていると、
     /// `hjkl` が仮名になって打てなくなるため。
     pub fn accepts_text(&self) -> bool {
-        matches!(self.state, ModeState::Command { .. })
+        matches!(self.state, ModeState::Command { .. } | ModeState::Text(_))
     }
 
     /// IME で確定した文字列を受ける (M13)。文字列を受けるモードでなければ捨てる。
@@ -377,12 +382,18 @@ impl Editor {
         if self.macros.recording.is_some() {
             self.macros.buffer.extend(text.chars().map(Key::char));
         }
-        self.command_line.insert_str(text);
+        if let ModeState::Text(_) = self.state {
+            self.type_text(text);
+        } else {
+            self.command_line.insert_str(text);
+        }
     }
 
     /// IME の変換中の文字列を受ける (M13)。表示するだけで、入力には入らない。
     pub fn set_preedit(&mut self, text: &str) {
-        if self.accepts_text() {
+        if let ModeState::Text(_) = self.state {
+            self.set_typing_preedit(text);
+        } else if self.accepts_text() {
             self.command_line.set_preedit(text);
         }
     }
@@ -457,6 +468,9 @@ impl Editor {
         if let ModeState::Command { .. } = self.state {
             return self.feed_command_line(key);
         }
+        if let ModeState::Text(_) = self.state {
+            return self.feed_typing(key);
+        }
         let mode = self.mode();
         match self.parser.feed(key, mode) {
             Outcome::Action(action) => self.run(action),
@@ -529,6 +543,8 @@ impl Editor {
         match action {
             SimpleAction::EnterMode(Mode::Draw) => self.start_path(),
             SimpleAction::EnterMode(Mode::Command) => self.open_command_line(),
+            SimpleAction::EnterMode(Mode::Text) => self.start_typing(),
+            SimpleAction::Append => return self.start_appending(),
             SimpleAction::EnterMode(_) => {}
             SimpleAction::PlaceVertex => self.place_vertex(),
             SimpleAction::UndoVertex => self.undo_vertex(),

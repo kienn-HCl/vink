@@ -535,24 +535,7 @@ impl Editor {
     /// 字の輪郭だけが出て読みにくいため。線は付けない (`:stroke` で後から付けられる)。
     fn insert_text(&mut self, argument: Option<&str>) -> RunResult {
         let content = argument.ok_or("usage: :text <string>")?;
-        let pen = self.default_style;
-        let style = Style {
-            fill: pen.fill.or(pen.stroke),
-            stroke: None,
-            stroke_width: pen.stroke_width,
-        };
-        let shape = Shape::Text(Text::at(
-            self.cursor,
-            content.to_owned(),
-            self.text_font.clone(),
-            self.text_size,
-        ));
-        let object = self.document.new_object(shape, style);
-        let placements = self.document.append_placements(vec![Node::Object(object)]);
-        self.history.push(
-            EditCommand::new(CommandKind::Insert(placements)),
-            &mut self.document,
-        );
+        self.place_text(self.cursor, content.to_owned());
         self.consume_selection();
         DONE
     }

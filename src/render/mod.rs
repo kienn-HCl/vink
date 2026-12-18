@@ -159,7 +159,12 @@ impl Painter {
 
         self.draw_canvas(frame, editor, view);
         self.draw_objects(frame, editor, view);
-        self.draw_cursor(frame, editor, view, scale);
+        // 文字を打っているあいだは十字のカーソルの代わりに打つ位置を出す。
+        if editor.mode() == Mode::Text {
+            self.draw_typing(frame, editor, view, scale);
+        } else {
+            self.draw_cursor(frame, editor, view, scale);
+        }
         self.draw_relative_ruler(frame, editor, view, scale);
         self.draw_hints(frame, editor, view, scale);
         self.draw_status_line(frame, editor, window, status_height, scale);
@@ -291,8 +296,13 @@ impl Painter {
         let transform = view.affine();
         // 木を辿り、祖先のグループの変換を重ねて描く。変形中の対象はプレビューの姿で
         // 返ってくる。ドキュメントは確定まで変わらない。
+        // 既にある文字に打っているあいだは、その文字は打っている途中の姿で描く (draw_typing)。
+        let typing = editor.typing_target();
         for leaf in editor.visible_leaves() {
             let object = leaf.object;
+            if typing == Some(object.id) {
+                continue;
+            }
             // グループの変換は剛体なので、線の太さは変わらない (§9)。
             let transform = if leaf.is_untransformed() {
                 transform
@@ -522,6 +532,46 @@ impl Painter {
     }
 
     /// カーソルの十字マーカー (§6)。
+    /// 打っている途中の文字と、打つ位置の縦線、変換中の文字列の下線 (M13)。下線は字と同じ色。
+    ///
+    /// 文字はまだドキュメントに無いので、確定したときと同じスタイルでここで描く。縦線と下線は
+    /// 画面の画素で太さを決める (拡大しても太らない)。
+    fn draw_typing(&self, frame: &mut Frame, editor: &Editor, view: View, scale: f64) {
+        let Some(preview) = editor.typing_preview() else {
+            return;
+        };
+        // 既にある文字に打っているなら、その文字のスタイルと置き場所 (グループの中なら
+        // グループの変換も) のまま描く。
+        let to_text = view.affine() * preview.world * preview.text.affine;
+        let outline = Stroke::new(preview.style.stroke_width);
+        for run in &preview.text.layout().runs {
+            frame.text_run(
+                run,
+                to_text,
+                preview.style.fill,
+                preview.style.stroke.map(|color| (&outline, color)),
+            );
+        }
+        let size = preview.text.size;
+        let stroke = Stroke::new(2.0 * scale);
+        let caret = preview.caret;
+        let caret_line = Line::new(
+            to_text * Point::new(caret.x, caret.y - size * 0.9),
+            to_text * Point::new(caret.x, caret.y + size * 0.2),
+        );
+        frame.stroke(&stroke, Affine::IDENTITY, self.theme.cursor, &caret_line);
+        if let Some((start, end, baseline)) = preview.preedit {
+            let y = baseline + size * 0.12;
+            let underline = Line::new(to_text * Point::new(start, y), to_text * Point::new(end, y));
+            frame.stroke(
+                &Stroke::new(scale.max(1.0)),
+                Affine::IDENTITY,
+                preview.style.fill.unwrap_or(self.theme.cursor),
+                &underline,
+            );
+        }
+    }
+
     fn draw_cursor(&self, frame: &mut Frame, editor: &Editor, view: View, scale: f64) {
         let center = view.to_screen(editor.cursor());
         let arm = CURSOR_ARM * scale;

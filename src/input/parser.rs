@@ -112,7 +112,13 @@ impl Parser {
         self.keys.push(key);
         self.display.push_str(&key.to_string());
 
-        match self.keymap.mode(mode).lookup(&self.keys) {
+        // ノーマルでオペレータが目的語を待っているあいだは、目的語の表を引く (§9)。
+        let table = if self.operator.is_some() && mode == Mode::Normal {
+            self.keymap.operator_pending()
+        } else {
+            self.keymap.mode(mode)
+        };
+        match table.lookup(&self.keys) {
             Lookup::Prefix => Outcome::Pending,
             Lookup::None => self.unbound(),
             Lookup::Bound(bind) => self.apply(bind, mode),
@@ -526,5 +532,36 @@ mod tests {
         let mut parser = Parser::default();
         assert_eq!(feed_into(&mut parser, "dy"), Outcome::Unbound("dy".into()));
         assert!(!parser.has_pending());
+    }
+
+    #[test]
+    fn ノーマルのaは動詞でオペレータの後ろのagは目的語() {
+        assert_eq!(
+            feed("a"),
+            Outcome::Action(Action::Simple {
+                action: SimpleAction::Append,
+                count: 1,
+            })
+        );
+        for (keys, operator) in [("dag", Operator::Delete), ("c2ag", Operator::Change)] {
+            let expected_count = if keys == "c2ag" { 2 } else { 1 };
+            assert_eq!(
+                feed(keys),
+                Outcome::Action(Action::Operate {
+                    operator,
+                    target: Target::Group(expected_count),
+                    count: 1,
+                }),
+                "{keys}"
+            );
+        }
+        assert_eq!(
+            feed("cc"),
+            Outcome::Action(Action::Operate {
+                operator: Operator::Change,
+                target: Target::Implicit,
+                count: 1,
+            })
+        );
     }
 }
