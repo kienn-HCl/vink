@@ -1028,6 +1028,12 @@ pub struct Document {
     active_layer: ObjectId,
     /// 次に振る ID。オブジェクトもグループも同じ通し番号から取る。
     next_id: u64,
+    /// トレース用の下敷き (§4.4 の `:background`、M12)。キャンバス座標の画像。
+    ///
+    /// 木の外に置くので、モーションもヒントもオペレータも届かない。描画ではすべての
+    /// オブジェクトとグリッドより下に薄く敷く。変更は `:background` `:nobackground`
+    /// (履歴に積む) から行う。
+    pub background: Option<Image>,
     /// `:w` の保存先。一度も保存していなければ `None`。
     ///
     /// 未保存かどうかはドキュメントではなく履歴が知っている (保存した時点のノードと
@@ -1047,6 +1053,7 @@ impl Default for Document {
             },
             active_layer: ROOT,
             next_id: 0,
+            background: None,
             file: None,
         };
         let layer = document.new_layer("layer0");
@@ -1077,6 +1084,11 @@ impl Document {
 
     pub fn set_canvas(&mut self, size: Size) {
         self.canvas = size;
+    }
+
+    /// 下敷きを差し替える。履歴 (`CommandKind::Background`) からだけ呼ぶ。
+    pub fn set_background(&mut self, background: Option<Image>) {
+        self.background = background;
     }
 
     fn fresh_id(&mut self) -> ObjectId {

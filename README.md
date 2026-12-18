@@ -45,6 +45,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - グループ: 一回の作図で描いたものをまとめる、`ag` で指す (`dag` `yag` `vag`)、`:group` `:ungroup`
 - レイヤー: `o` で新しいレイヤーに描く、`:layer` で一覧と切り替え
 - 画像 (PNG / JPEG) の配置 (`:image`)。他のオブジェクトと同じく動かす・回す・拡大縮小できる。SVG には埋め込んで書き出す
+- トレース用の下敷き画像 (`:background`)。キャンバスに収めて薄く敷き、上から線を写せる
 - `:w` での保存と `:e` での読み込み
 - コマンドラインの入力履歴と補完
 - ズームとパン (`zi` `zo` `zz`)、画面に対する移動 (`H` `M` `L` `g0` `gm` `g$`)
@@ -53,8 +54,8 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - Linux と Windows のバイナリの配布 (下の「入手」)
 - Lua の設定ファイルによるキー割り当て・既定値・ユーザー定義コマンド (下の「設定ファイル」)
 
-曲線とテキスト、トレース用の下敷き画像はまだ無い。
-次は下敷き画像、そのあとテキストの順に進める。
+曲線とテキストはまだ無い。
+次はテキストに進める。
 マイルストーンの全体像と今後の課題は [vink-spec.md](vink-spec.md) の §7 と §8 を参照。
 
 ### 今動くキー
@@ -153,6 +154,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 | `:set grid` / `nogrid` / `grid!` | グリッド線の表示 |
 | `:resize WxH` | キャンバスサイズを変える |
 | `:image file` | PNG か JPEG の画像を、左上をカーソルに合わせて置く。1 画素が 1 単位の大きさで、`s` `r` などで変形できる。掴むときは画像の縁にカーソルを置く |
+| `:background file` / `:nobackground` | 写すための下敷き画像 (PNG / JPEG) を敷く / 外す。キャンバスに収まる大きさで中央に置き、薄く描く。図形ではないので掴めない。引数なしの `:background` は今の下敷きの大きさを知らせる |
 | `:move X Y` / `:scale N%` / `:rotate N` | 対象を数値指定で変形する。基準点は対象の中心 |
 | `:source [file]` | 設定ファイルを読み直す。`file` を渡せば、そのファイルを今の設定に足して読む |
 
@@ -181,7 +183,8 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 これから描くものの色や線幅 (ペン) は `:set fill=` `:set stroke=` `:set strokewidth=` で変える。
 
 `:e` で読み込める SVG は素直なものに限られる。
-`style` 属性の線と塗り (`style="fill:...;stroke:..."`) は読むが、CSS のスタイルシート (`<style>` 要素やクラス指定)、`<use>` の展開、`<text>` や `<image>` には対応せず、読み取れない要素は飛ばす。
+`style` 属性の線と塗り (`style="fill:...;stroke:..."`) は読むが、CSS のスタイルシート (`<style>` 要素やクラス指定)、`<use>` の展開、`<text>` には対応せず、読み取れない要素は飛ばす。
+`<image>` は埋め込み (data URI) とローカルのファイル参照を読む。ネット上の画像は読まない。
 `<g>` の入れ子は入れ子のまま読み、線と塗りの属性は `<g>` から子へ継承する。
 `transform` は、グループでは平行移動と回転をグループが持ち、拡大縮小やせん断は中の図形の座標へ焼き込む。
 これは vink が図形を `<rect>` `<ellipse>` のまま往復させるために読み込みを自前で書いているためで、理由は [vink-spec.md](vink-spec.md) の §9「SVG 入出力」にある。

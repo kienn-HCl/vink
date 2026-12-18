@@ -3697,14 +3697,18 @@ mod action_tests {
     }
 
     #[test]
-    fn 実装していないコマンドは補完に出ない() {
+    fn 補完に出るのは登録表のコマンドだけ() {
         // 以前は補完の表と実行の match が別にあり、source や background が
-        // 補完で出てくるのに実行すると unknown command になった。(source は M10 で実装した)
-        for stem in ["back", "noback"] {
+        // 補完で出てくるのに実行すると unknown command になった。今はどちらも登録表を引く
+        // (source は M10、background は M12 で実装した)。
+        for (stem, name) in [("back", "background"), ("noback", "nobackground")] {
             let mut editor = Editor::default();
             feed(&mut editor, &format!(":{stem}<Tab>"));
-            assert_eq!(editor.command_line(), stem, "{stem} が補われた");
-            assert!(editor.command_candidates().is_none());
+            assert!(
+                editor.command_line().starts_with(name),
+                "{stem} → {}",
+                editor.command_line()
+            );
         }
         let vocabulary = vocabulary();
         let names: Vec<&str> = vocabulary
@@ -5510,6 +5514,141 @@ mod image_tests {
         {
             assert!((a - b).abs() < 1e-6);
         }
+        let _ = std::fs::remove_file(&png);
+        let _ = std::fs::remove_file(&svg);
+    }
+    fn background_bounds(editor: &Editor) -> kurbo::Rect {
+        editor
+            .document
+            .background
+            .as_ref()
+            .expect("下敷きがある")
+            .bounding_box()
+    }
+
+    #[test]
+    fn backgroundは縦横比を保ってキャンバスに収め中央に敷く() {
+        // 40x20 を 800x600 に収めると 20 倍の 800x400。上下に 100 ずつ空く。
+        let path = png_file("background-fit", 40, 20);
+        let mut editor = editor_at(80.0, 80.0);
+        assert_eq!(editor.document.canvas, kurbo::Size::new(800.0, 600.0));
+        feed(&mut editor, &format!(":background {}<CR>", path.display()));
+
+        let message = editor.message().expect("知らせが出る");
+        assert!(!message.is_error, "{}", message.text);
+        assert!(message.text.contains("40x20"), "{}", message.text);
+        let bounds = background_bounds(&editor);
+        for (got, want) in [
+            (bounds.x0, 0.0),
+            (bounds.y0, 100.0),
+            (bounds.x1, 800.0),
+            (bounds.y1, 500.0),
+        ] {
+            assert!((got - want).abs() < 1e-6, "{bounds:?}");
+        }
+        assert_eq!(editor.document.leaf_count(), 0, "下敷きは木に入らない");
+        assert!(editor.is_modified());
+
+        feed(&mut editor, ":background<CR>");
+        assert!(
+            editor
+                .message()
+                .is_some_and(|m| m.text == "background: 40x20")
+        );
+
+        feed(&mut editor, "u");
+        assert!(editor.document.background.is_none());
+        assert!(!editor.is_modified());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 下敷きはモーションでも操作でも掴まない() {
+        let path = png_file("background-ignored", 40, 20);
+        let mut editor = editor_at(400.0, 300.0);
+        feed(&mut editor, &format!(":background {}<CR>", path.display()));
+
+        // 縁の上 (左端) に立っても x は当たらない。
+        editor.cursor = Point::new(0.0, 300.0);
+        feed(&mut editor, "x");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        editor.cursor = Point::new(400.0, 300.0);
+        feed(&mut editor, "w");
+        assert_eq!(
+            editor.cursor,
+            Point::new(400.0, 300.0),
+            "w の行き先にならない"
+        );
+        assert!(editor.document.background.is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn backgroundは差し替えられnobackgroundで外しuで戻る() {
+        let wide = png_file("background-wide", 40, 20);
+        let tall = png_file("background-tall", 20, 40);
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, &format!(":background {}<CR>", wide.display()));
+        feed(&mut editor, &format!(":background {}<CR>", tall.display()));
+        // 20x40 は 15 倍の 300x600 で、左右に 250 ずつ空く。
+        assert!((background_bounds(&editor).x0 - 250.0).abs() < 1e-6);
+
+        feed(&mut editor, ":nobackground<CR>");
+        assert!(editor.document.background.is_none());
+        feed(&mut editor, "u");
+        assert!((background_bounds(&editor).x0 - 250.0).abs() < 1e-6);
+        feed(&mut editor, "u");
+        assert!(
+            (background_bounds(&editor).y0 - 100.0).abs() < 1e-6,
+            "前の下敷きに戻る"
+        );
+        let _ = std::fs::remove_file(&wide);
+        let _ = std::fs::remove_file(&tall);
+    }
+
+    #[test]
+    fn 下敷きが無いときと読めないときはエラーで何も変えない() {
+        let mut editor = editor_at(80.0, 80.0);
+        for command in [
+            ":background<CR>",
+            ":nobackground<CR>",
+            ":background /nonexistent/vink.png<CR>",
+        ] {
+            feed(&mut editor, command);
+            assert!(editor.message().is_some_and(|m| m.is_error), "{command}");
+        }
+        assert!(editor.document.background.is_none());
+        assert!(!editor.is_modified());
+    }
+
+    #[test]
+    fn 下敷きを書き出して開き直しても同じ下敷きが戻りenewで消える() {
+        let png = png_file("background-roundtrip", 40, 20);
+        let svg = std::env::temp_dir().join(format!("vink-background-{}.svg", std::process::id()));
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, &format!(":background {}<CR>", png.display()));
+        feed(&mut editor, &format!(":w {}<CR>", svg.display()));
+        let before = editor.document.background.clone().unwrap();
+
+        feed(&mut editor, ":enew!<CR>");
+        assert!(editor.document.background.is_none());
+        feed(&mut editor, &format!(":e {}<CR>", svg.display()));
+
+        let after = editor
+            .document
+            .background
+            .clone()
+            .expect("下敷きとして戻る");
+        assert_eq!(before.data, after.data);
+        for (a, b) in before
+            .affine
+            .as_coeffs()
+            .iter()
+            .zip(after.affine.as_coeffs())
+        {
+            assert!((a - b).abs() < 1e-6);
+        }
+        assert_eq!(editor.document.leaf_count(), 0, "図形として読まない");
         let _ = std::fs::remove_file(&png);
         let _ = std::fs::remove_file(&svg);
     }

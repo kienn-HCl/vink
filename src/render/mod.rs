@@ -41,6 +41,8 @@ const RULER_STEP: u32 = 5;
 const RULER_TICK: f64 = 4.0;
 /// 目印線と数値のあいだの隙間 (論理px)。
 const RULER_GAP: f64 = 2.0;
+/// 下敷きの上に重ねる紙の色の不透明度。0.5 で下敷きが半分の濃さに見える。
+const BACKGROUND_WASH: f32 = 0.5;
 /// 補完候補1行ぶんの高さ (文字サイズに対する倍率)。
 const COMPLETION_LINE_HEIGHT: f64 = 1.5;
 /// 補完候補を一度に出す最大の行数。これを超えると窓をずらす。
@@ -448,6 +450,7 @@ impl Painter {
         let bottom_right = view.to_screen(Point::new(canvas.width, canvas.height));
         let paper = Rect::from_points(top_left, bottom_right);
         frame.fill(Affine::IDENTITY, self.theme.paper, &paper);
+        self.draw_background(frame, editor, view);
 
         let spacing = editor.grid * view.scale();
         if !editor.show_grid || spacing <= 0.0 {
@@ -482,6 +485,22 @@ impl Painter {
 
         draw_lines((canvas.width / editor.grid).floor() as u32, true);
         draw_lines((canvas.height / editor.grid).floor() as u32, false);
+    }
+
+    /// トレース用の下敷き (§4.4 の `:background`、M12)。グリッドと図形より下に敷く。
+    ///
+    /// 上に描く線が読めるよう、紙の色を半分重ねて薄くする (不透明度 50% と同じ見た目)。
+    fn draw_background(&self, frame: &mut Frame, editor: &Editor, view: View) {
+        let Some(image) = &editor.document.background else {
+            return;
+        };
+        let transform = view.affine() * image.affine;
+        frame.image(transform, image.data.pixmap());
+        frame.fill(
+            transform,
+            self.theme.paper.with_alpha(BACKGROUND_WASH),
+            &image.pixel_rect(),
+        );
     }
 
     /// カーソルの十字マーカー (§6)。
