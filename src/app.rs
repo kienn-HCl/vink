@@ -14,12 +14,14 @@ use softbuffer::{Context, Surface};
 use vello_cpu::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{Ime, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::editor::Editor;
+use crate::ime;
 use crate::input::from_winit;
 use crate::render::{self, Frame, Painter};
 
@@ -46,6 +48,8 @@ pub struct App {
     painter: Painter,
     editor: Editor,
     modifiers: ModifiersState,
+    /// IME を開いているか (M13)。エディタが文字列を受けるモードのときだけ開く。
+    ime_allowed: bool,
 }
 
 impl App {
@@ -60,6 +64,7 @@ impl App {
             painter,
             editor,
             modifiers: ModifiersState::empty(),
+            ime_allowed: false,
         }
     }
 
@@ -74,10 +79,41 @@ impl App {
     /// キーを解釈できた時点で再描画する。
     fn handle_key(&mut self, event: &winit::event::KeyEvent) -> bool {
         let Some(key) = from_winit::translate(event, self.modifiers) else {
+            // 合成された複数の文字は、文字列を受けるモードでだけ文字として入れる。
+            if let Some(text) = from_winit::multi_char_text(event, self.modifiers)
+                && self.editor.accepts_text()
+            {
+                self.editor.feed_text(text);
+                return true;
+            }
             return false;
         };
         self.editor.feed_key(key);
         true
+    }
+
+    /// IME の開け閉めをエディタのモードに合わせる (M13)。
+    ///
+    /// コマンドラインでだけ開き、変換の候補窓はステータスラインの位置に出してもらう。
+    /// ノーマルモードで開いたままだと `hjkl` が IME に取られる。抜けるときは日本語入力をオフにする。
+    fn sync_ime(&mut self, window: &Window) {
+        let allowed = self.editor.accepts_text();
+        if allowed != self.ime_allowed {
+            // 抜けるときは日本語入力をオフにしてから閉じる。次に入ったとき英数から始まるように。
+            if !allowed {
+                ime::turn_off(window);
+            }
+            window.set_ime_allowed(allowed);
+            self.ime_allowed = allowed;
+        }
+        if allowed {
+            let size = window.inner_size();
+            let height = render::status_height(window.scale_factor());
+            window.set_ime_cursor_area(
+                PhysicalPosition::new(0.0, f64::from(size.height) - height),
+                PhysicalSize::new(f64::from(size.width), height),
+            );
+        }
     }
 
     fn render(&mut self) {
@@ -183,8 +219,19 @@ impl ApplicationHandler for App {
                         event_loop.exit();
                         return;
                     }
+                    self.sync_ime(&window);
                     window.request_redraw();
                 }
+            }
+            // IME (M13)。確定した文字列はコマンドラインへ入り、変換中の文字列は表示だけする。
+            WindowEvent::Ime(ime) => {
+                let window = window.clone();
+                match ime {
+                    Ime::Commit(text) => self.editor.feed_text(&text),
+                    Ime::Preedit(text, _) => self.editor.set_preedit(&text),
+                    Ime::Enabled | Ime::Disabled => self.editor.set_preedit(""),
+                }
+                window.request_redraw();
             }
             WindowEvent::RedrawRequested => self.render(),
             _ => {}

@@ -26,6 +26,7 @@ use kurbo::{ParamCurve as _, ParamCurveNearest as _, PathEl, PathSeg};
 use peniko::Color;
 
 use crate::image::ImageData;
+use crate::text;
 
 /// キャンバスサイズの既定値。仕様に定めがないので暫定 (§9)。`:resize WxH` で変更する (M4)。
 pub const DEFAULT_CANVAS: Size = Size::new(800.0, 600.0);
@@ -192,6 +193,97 @@ pub enum Shape {
     Ellipse(Ellipse),
     /// 配置した画像 (M12)。
     Image(Image),
+    /// 置いた文字 (M13)。
+    Text(Text),
+}
+
+/// 置いた文字 (M13)。
+///
+/// 文字の座標 (1行目のベースラインの左端が原点、y は下向き、1 単位がキャンバスの 1 単位) を
+/// 親の座標へ運ぶ変換 `affine` を持つ。画像と同じく一般のアフィン変換で、回転も拡大縮小も
+/// 合成して持つ。文字の大きさ `size` は置いたときの値のまま変えない。`s` で拡大しても変換に入り、
+/// SVG では `font-size` はそのまま `transform` に倍率が出る (§9)。
+///
+/// 字の並び (整形の結果) は持たず、要るたびに [`crate::text::layout`] から引く (覚えてある)。
+/// 整形は手元のフォントで決まるので、同じファイルでも PC によって幅が変わりうる。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Text {
+    pub content: String,
+    /// `font-family` に書く名前。手元に無いフォントでも名前は保つ (描くのは同梱で代える)。
+    pub family: String,
+    pub size: f64,
+    pub affine: Affine,
+}
+
+impl Text {
+    /// 1行目のベースラインの左端を `origin` に置いた文字。
+    pub fn at(origin: Point, content: String, family: String, size: f64) -> Self {
+        Self {
+            content,
+            family,
+            size,
+            affine: Affine::translate(origin.to_vec2()),
+        }
+    }
+
+    pub fn layout(&self) -> Arc<text::Layout> {
+        text::layout(&self.content, &self.family, self.size)
+    }
+
+    /// 文字の座標での範囲 (字の並ぶ帯)。
+    pub fn local_bounds(&self) -> Rect {
+        self.layout().bounds
+    }
+
+    /// 4つの角。左上・右上・右下・左下 (文字の座標で見た向き) の順で、変換後の位置で返す。
+    pub fn corners(&self) -> [Point; 4] {
+        let r = self.local_bounds();
+        [
+            self.affine * Point::new(r.x0, r.y0),
+            self.affine * Point::new(r.x1, r.y0),
+            self.affine * Point::new(r.x1, r.y1),
+            self.affine * Point::new(r.x0, r.y1),
+        ]
+    }
+
+    /// ベースラインの両端。左端は置いた位置 (代表点)、右端は送り幅の終わり (末尾)。
+    pub fn baseline_ends(&self) -> (Point, Point) {
+        let r = self.local_bounds();
+        (
+            self.affine * Point::new(r.x0, 0.0),
+            self.affine * Point::new(r.x1, 0.0),
+        )
+    }
+
+    /// 字の並ぶ帯の縁。
+    pub fn to_path(&self) -> BezPath {
+        let corners = self.corners();
+        let mut path = BezPath::new();
+        path.move_to(corners[0]);
+        for corner in &corners[1..] {
+            path.line_to(*corner);
+        }
+        path.close_path();
+        path
+    }
+
+    pub fn bounding_box(&self) -> Rect {
+        let corners = self.corners();
+        corners
+            .iter()
+            .skip(1)
+            .fold(Rect::from_points(corners[0], corners[0]), |acc, p| {
+                acc.union_pt(*p)
+            })
+    }
+
+    /// 点が字の並ぶ帯の内側にあるか。文字は帯の中ならどこでも当たる (§9)。
+    pub fn contains(&self, point: Point) -> bool {
+        if self.affine.determinant().abs() < 1e-12 {
+            return false;
+        }
+        self.local_bounds().contains(self.affine.inverse() * point)
+    }
 }
 
 /// 配置した画像 (M12)。
@@ -268,6 +360,7 @@ impl Shape {
             Shape::Rect(rect) => rect.to_path(),
             Shape::Ellipse(ellipse) => ellipse.to_path(PATH_TOLERANCE),
             Shape::Image(image) => image.to_path(),
+            Shape::Text(text) => text.to_path(),
         }
     }
 
@@ -277,6 +370,7 @@ impl Shape {
             Shape::Rect(rect) => rect.bounding_box(),
             Shape::Ellipse(ellipse) => ellipse.bounding_box(),
             Shape::Image(image) => image.bounding_box(),
+            Shape::Text(text) => text.bounding_box(),
         }
     }
 
@@ -314,6 +408,10 @@ impl Shape {
             Shape::Image(image) => Shape::Image(Image {
                 affine: affine * image.affine,
                 data: Arc::clone(&image.data),
+            }),
+            Shape::Text(text) => Shape::Text(Text {
+                affine: affine * text.affine,
+                ..text.clone()
             }),
         }
     }
@@ -365,6 +463,8 @@ impl Object {
             }
             // 画像の左上 (画素の原点)。置いたときにカーソルがあった位置。
             Shape::Image(image) => image.corners()[0],
+            // 1行目のベースラインの左端。置いたときにカーソルがあった位置。
+            Shape::Text(text) => text.baseline_ends().0,
         }
     }
 
@@ -374,6 +474,7 @@ impl Object {
     /// - 矩形: 代表点の対角の角
     /// - 楕円: 代表点の反対側 (自分の軸の左端)
     /// - 画像: 代表点 (左上) の対角の右下
+    /// - 文字: 1行目のベースラインの右端
     ///
     /// 矩形と楕円は輪郭のパスが始点へ戻って閉じるので、「輪郭の最後の点」を採ると楕円では
     /// 代表点と同じ点になり、`e` が `w` と同じ所にしか行けない。矩形の最後の頂点も始点の
@@ -399,6 +500,7 @@ impl Object {
                 ellipse.center() - Vec2::new(radii.x * cos, radii.x * sin)
             }
             Shape::Image(image) => image.corners()[2],
+            Shape::Text(text) => text.baseline_ends().1,
         }
     }
 
@@ -410,6 +512,7 @@ impl Object {
     /// - 矩形: 4つの角、4辺の中点、中心。回転した矩形では回転後の位置
     /// - 楕円: 四分点4つ (自分の軸の右・下・左・上) と中心。回転した楕円では回転後の位置
     /// - 画像: 矩形と同じく、4つの角、4辺の中点、中心
+    /// - 文字: ベースラインの両端、そのあとに帯の4つの角、4辺の中点、中心
     ///
     /// 格子からは外れうる。丸めるのは呼び出し側の仕事ではない (着地は丸めない、§3.2)。
     pub fn snap_points(&self) -> Vec<Point> {
@@ -433,6 +536,12 @@ impl Object {
             }
             Shape::Rect(rect) => corners_midpoints_center(rect.corners()),
             Shape::Image(image) => corners_midpoints_center(image.corners()),
+            Shape::Text(text) => {
+                let (start, end) = text.baseline_ends();
+                let mut points = vec![start, end];
+                points.extend(corners_midpoints_center(text.corners()));
+                points
+            }
             Shape::Ellipse(ellipse) => {
                 let (radii, rotation) = ellipse.radii_and_rotation();
                 let center = ellipse.center();
@@ -457,6 +566,12 @@ impl Object {
     /// 線の上に乗っているかを見たいので、塗りの内側かどうかではなく
     /// 輪郭までの距離を測る。
     pub fn distance_to(&self, point: Point) -> f64 {
+        // 文字は輪郭を狙わせない。帯の中ならどこでも当たる (§9)。
+        if let Shape::Text(text) = &self.shape
+            && text.contains(point)
+        {
+            return 0.0;
+        }
         self.shape
             .to_path()
             .segments()
@@ -467,6 +582,11 @@ impl Object {
 
     /// 線分から図形までの距離。通過ルールの判定に使う (§4.1)。自分の座標系。
     pub fn distance_to_line(&self, line: Line) -> f64 {
+        if let Shape::Text(text) = &self.shape
+            && (text.contains(line.p0) || text.contains(line.p1))
+        {
+            return 0.0;
+        }
         self.shape
             .to_path()
             .segments()

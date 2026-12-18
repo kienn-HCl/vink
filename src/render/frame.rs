@@ -162,6 +162,49 @@ impl Frame {
     }
 }
 
+impl Frame {
+    /// 置いた文字の字形を描く (M13)。`transform` は文字の座標 (ベースラインの左端が原点) から
+    /// 画面への変換。塗りと線は SVG と同じく別々に持ち、どちらも無ければ描かない。
+    ///
+    /// ステータスラインと違ってヒンティングはしない。回転や拡大のたびに字の形が揺れないため。
+    pub fn text_run(
+        &mut self,
+        run: &crate::text::GlyphRun,
+        transform: Affine,
+        fill: Option<Color>,
+        stroke: Option<(&Stroke, Color)>,
+    ) {
+        let glyphs = run.glyphs.iter().map(|g| Glyph {
+            id: g.id,
+            x: g.x,
+            y: g.y,
+        });
+        self.context.set_transform(transform);
+        // 字形の一部が描けなくても、図の残りは描ける。落とさない。
+        if let Some(color) = fill {
+            self.context.set_paint(color);
+            let _ = self
+                .context
+                .glyph_run(&mut self.resources, &run.font)
+                .font_size(run.size)
+                .normalized_coords(&run.coords)
+                .hint(false)
+                .fill_glyphs(glyphs.clone());
+        }
+        if let Some((stroke, color)) = stroke {
+            self.context.set_paint(color);
+            self.context.set_stroke(stroke.clone());
+            let _ = self
+                .context
+                .glyph_run(&mut self.resources, &run.font)
+                .font_size(run.size)
+                .normalized_coords(&run.coords)
+                .hint(false)
+                .stroke_glyphs(glyphs);
+        }
+    }
+}
+
 /// `transform` で拡大されても画面上の誤差が [`TOLERANCE`] に収まるよう、ローカル座標での
 /// 許容誤差を出す。拡大中に曲線が角張らないため。
 fn tolerance(transform: Affine) -> f64 {

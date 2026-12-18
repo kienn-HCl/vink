@@ -67,9 +67,9 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   vello_cpu への移行後も同じ。vello_cpu 0.5 も API はまだ動いている)
 - テキスト描画はvello単体ではできない。**M1で決定: skrifa で字形IDと送り幅を引き、
   描画器のグリフ描画に渡す (今は vello_cpu の `glyph_run`)。フォント (DejaVu Sans Mono) は
-  `assets/` に置いてバイナリに埋め込む。** parley は入れていない — ステータスラインは等幅ASCIIしか
-  出さず、整形は送り幅の積算で足りるため。日本語表示や本文組版が必要になったら
-  parley を検討する。
+  `assets/` に置いてバイナリに埋め込む。** ステータスラインは今もこの方式 (無い字は同梱の Noto Sans JP から引く)。
+  本文の文字は M13 で parley を入れて整形している (仕様書 §9 の「M13 の設計」)。parley も 0.x で API が
+  マイナー版ごとに壊れるので、版を固定している。
 - 開発速度が出なければeguiへ切り替えてよい(仕様§2の退路は維持)。
 
 ## 実装状況
@@ -136,7 +136,13 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   トレース用の下敷き (`:background` / `:nobackground`) は `Document::background` に1枚だけ、木の外に持つ (モーション・ヒント・
   オペレータから見えない)。キャンバスに収めて中央に敷き、紙の色を半分重ねてグリッドと図形より下に描く。差し替えは
   `CommandKind::Background` で履歴に積む。SVG では `<svg>` 直下の先頭の `<image data-vink="background">`。
-- **次は M13 (テキスト)。** 仕様書 §7 の「MVP のあと」にある。
+- **M13 (テキスト) の1つ目** — `:text 文字列` で文字を置く。文字は `Shape::Text` で、1行の本文・ファミリー名・大きさ・
+  一般のアフィン変換を持つ (画像と同じく半回転を畳まない。`s` の伸びは変換に入れ、大きさの値は変えない)。整形は parley
+  (`src/text.rs` に閉じ、結果を覚えておく)。本文用に Noto Sans JP を同梱し、OS のフォントは fontique で探して名前で選ぶ
+  (`:set font=` `:font`、`Tab` で補完)。代わりのフォントの順は 選んだフォント → 同梱 → OS。テストでは OS のフォントを読まない。
+  当たり判定は字の箱の中ならどこでも。SVG は `<text>` で、`font-family` に選んだ名前と同梱の名前を並べる。
+  IME はコマンドラインでだけ開く (`Editor::accepts_text` を `app.rs` が見る)。ステータスラインの英字以外は同梱の Noto Sans JP で描く。
+- **次は M13 の2つ目** — キャンバスの上で打つモードと、既にある文字の書き換え。入り方のキーは未定 (仕様書の未解決事項)。
   まだ実装していないものは §1〜§6 の本文にマイルストーン番号を添えてある。
 
 ### モジュール構成
@@ -151,6 +157,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 | `src/input/from_winit.rs` | winit のキーイベントを内部表現に落とす境界 |
 | `src/document.rs` | ドキュメントモデル。木 (`Group` と `Object`)、居場所、z順 (前順に辿って導く)、図形の幾何 (§3.1)。`Leaf` がキャンバス座標で読む窓口 |
 | `src/history.rs` | 編集コマンドと undoツリー (§3.1)。未保存の判定もここ (保存した時点のノードとの比較) |
+| `src/text.rs` | 本文の整形 (M13)。parley でフォントを選んで字を並べ、結果を覚えておく。同梱フォントと OS のフォントの一覧 |
 | `src/image.rs` | 画像のデータ (§3.1、M12)。PNG / JPEG を読み、元のバイト列と描画用の `Pixmap` を持つ。data URI との変換 |
 | `src/hint.rs` | ヒントジャンプのラベル生成と状態 (§4.1 の `f` / `F`) |
 | `src/svg.rs` | SVG の書き出しと読み込み (§4.4 の `:w` と `:e`)。どちらも自前 |
@@ -164,8 +171,9 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 | `src/editor/ex.rs` | `:` コマンドの登録表 `EX_COMMANDS` と `:set` の設定の登録表、その処理 (§4.4) |
 | `src/editor/script.rs` | 設定ファイルと拡張 (§4.5)。Lua の状態 `Script`、`vink.*` の本体、ユーザー定義コマンドの実行、`:source` |
 | `src/editor/tests.rs` | エディタのテスト。打鍵を流して振る舞いを確かめる |
-| `src/render/` | 画面の描画 (§6)。`frame.rs` が vello_cpu の描画先、`text.rs` は埋め込みフォント描画、`snapshot.rs` は描画のスナップショットテスト |
+| `src/render/` | 画面の描画 (§6)。`frame.rs` が vello_cpu の描画先、`text.rs` はステータスラインの文字 (英字は DejaVu、ほかは同梱の Noto Sans JP)、`snapshot.rs` は描画のスナップショットテスト |
 | `src/app.rs` | winit イベントループと、描いたピクセルを softbuffer でウィンドウへ出す結線 |
+| `src/ime.rs` | コマンドラインを抜けるときに IME の日本語入力をオフにする (M13)。fcitx5 (`fcitx5-remote -c`) と Windows (IMM) |
 | `src/panic_log.rs` | 落ちたときの内容を `vink-panic.log` に残す (§9 の配布) |
 
 拡張の勘所:
@@ -234,7 +242,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   カウントがそこに入り、モーションを取ったときは 1 になる。処理は `editor/edit.rs` の
   `apply_operator` に腕を足す。
 
-依存を足す前に: vello_cpu / softbuffer / winit / skrifa / mlua の実際のAPIは
+依存を足す前に: vello_cpu / softbuffer / winit / skrifa / mlua / parley の実際のAPIは
 `~/.cache/vink/cargo/registry/src/` 下のソースで確認するのが速い。
 このリポジトリで使っているバージョンは crates.io のドキュメントより新しいことがある。
 
@@ -327,6 +335,16 @@ nix develop -c tools/headless.sh stop      # restart で状態をまっさらに
   vink は headless.sh の環境をそのまま引き継ぐ。`restart` にも同じく付ける (付け忘れると
   `~/.config/vink/init.lua` か設定なしで起動する)。起動時の知らせは最初の打鍵で消えるので、
   キーを渡さずに `drive.sh 名前` だけで撮る。
+
+#### IME (fcitx5 + Mozc) を試す
+
+- Mozc のサーバは root だと起動しないので、一般ユーザーで sway・fcitx5・vink を動かす。fcitx5 には
+  D-Bus のセッションが要る (`dbus-daemon --session --fork --address=unix:path=$XDG_RUNTIME_DIR/bus`)。
+- sway 1.9 では、fcitx5 より先に起動していた vink には IME が届かない。fcitx5 を先に起動し、そのあと vink を起こす。
+- `~/.config/fcitx5/profile` に keyboard-us と mozc を並べ、コマンドラインで `Ctrl+Space` を送って Mozc に切り替える。
+  打鍵は `VINK_PRELUDE_KEY=Hyper_L tools/drive.sh ...` (Shift の空打ちで Mozc が英数に切り替わるため)。
+- sway 1.9 は候補窓 (input popup) を出さないので、候補窓の位置は確かめられない。
+- 日本語入力がオンかオフかは `fcitx5-remote` (2 がオン、1 がオフ) で見られる。コマンドラインを抜けたあと 1 になっていれば `src/ime.rs` が効いている。
 
 ### ホストの rustup と混ざらないようにしている
 

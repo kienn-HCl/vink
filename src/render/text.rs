@@ -5,7 +5,9 @@
 //!
 //! フォントはバイナリに埋め込む。OS のフォント検出に依存しないので、Linux と Windows で
 //! 同じ表示になり (§2)、プラットフォーム依存コードも増えない。
-//! ステータスラインは等幅で ASCII しか出さないため、整形は文字送りの単純な積算で足りる。
+//! ASCII は等幅の DejaVu Sans Mono で、それ以外 (日本語のファイル名やコマンドラインに打った字) は
+//! 本文用に同梱した Noto Sans JP で描く (M13)。ステータスラインは1行で組版もしないので、
+//! 整形は文字送りの単純な積算で足りる。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,11 +34,49 @@ struct GlyphInfo {
     advance: f32,
 }
 
+/// どちらのフォントの字形か。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Face {
+    Primary,
+    Fallback,
+}
+
+/// ASCII 以外の字を引く代わりのフォント (M13)。
+///
+/// 引く字は少ないので先に引いておかず、要るたびに文字コードの表を引く。
+#[derive(Debug, Clone)]
+struct Fallback {
+    data: FontData,
+    bytes: &'static [u8],
+}
+
+impl Fallback {
+    fn glyph(&self, ch: char) -> Option<GlyphInfo> {
+        let font_ref = FontRef::new(self.bytes).ok()?;
+        let id = font_ref.charmap().map(ch)?;
+        let upem = f32::from(
+            font_ref
+                .metrics(FontSize::unscaled(), LocationRef::default())
+                .units_per_em,
+        );
+        let advance = font_ref
+            .glyph_metrics(FontSize::unscaled(), LocationRef::default())
+            .advance_width(id)
+            .unwrap_or(0.0)
+            / upem;
+        Some(GlyphInfo {
+            id: id.to_u32(),
+            advance,
+        })
+    }
+}
+
 /// 字形IDと寸法を引けるフォント。
 #[derive(Debug, Clone)]
 pub struct Font {
     data: FontData,
     glyphs: HashMap<char, GlyphInfo>,
+    fallback: Option<Fallback>,
     /// ベースラインから上端まで。em に対する比。
     ascent: f32,
     /// ベースラインから下端まで。em に対する比 (負の値)。
@@ -68,16 +108,34 @@ impl Font {
         Ok(Self {
             data: FontData::new(Blob::new(Arc::new(bytes)), 0),
             glyphs,
+            fallback: None,
             ascent: metrics.ascent / upem,
             descent: metrics.descent / upem,
         })
     }
 
-    fn glyph(&self, ch: char) -> Option<GlyphInfo> {
-        self.glyphs
-            .get(&ch)
-            .or_else(|| self.glyphs.get(&FALLBACK))
-            .copied()
+    /// 自分に無い字を `bytes` のフォントで描くようにする。寸法 (上端・下端) は自分のものを使う。
+    pub fn with_fallback(mut self, bytes: &'static [u8]) -> Result<Self, ReadError> {
+        FontRef::new(bytes)?;
+        self.fallback = Some(Fallback {
+            data: FontData::new(Blob::new(Arc::new(bytes)), 0),
+            bytes,
+        });
+        Ok(self)
+    }
+
+    fn glyph(&self, ch: char) -> Option<(Face, GlyphInfo)> {
+        if let Some(glyph) = self.glyphs.get(&ch) {
+            return Some((Face::Primary, *glyph));
+        }
+        // 制御文字は代わりのフォントにも無いが、`?` も出さない。
+        if ch.is_control() {
+            return None;
+        }
+        if let Some(glyph) = self.fallback.as_ref().and_then(|f| f.glyph(ch)) {
+            return Some((Face::Fallback, glyph));
+        }
+        self.glyphs.get(&FALLBACK).map(|g| (Face::Primary, *g))
     }
 
     /// 指定サイズで描いたときの幅。
@@ -85,7 +143,7 @@ impl Font {
         let em: f32 = text
             .chars()
             .filter_map(|c| self.glyph(c))
-            .map(|g| g.advance)
+            .map(|(_, g)| g.advance)
             .sum();
         f64::from(em) * size
     }
@@ -101,25 +159,31 @@ impl Font {
     }
 
     /// `origin` をベースラインの左端として描画する。
+    ///
+    /// フォントが切り替わるところで字の列を分け、それぞれを1回で描く。
     pub fn draw(&self, frame: &mut Frame, text: &str, origin: Point, size: f64, color: Color) {
         let mut x = 0.0f32;
-        let glyphs: Vec<_> = text
-            .chars()
-            .filter_map(|c| self.glyph(c))
-            .map(|g| {
-                let glyph = Glyph {
-                    id: g.id,
-                    x,
-                    y: 0.0,
-                };
-                x += g.advance * size as f32;
-                glyph
-            })
-            .collect();
+        let mut runs: Vec<(Face, Vec<Glyph>)> = Vec::new();
+        for (face, g) in text.chars().filter_map(|c| self.glyph(c)) {
+            let glyph = Glyph {
+                id: g.id,
+                x,
+                y: 0.0,
+            };
+            x += g.advance * size as f32;
+            match runs.last_mut() {
+                Some((last, glyphs)) if *last == face => glyphs.push(glyph),
+                _ => runs.push((face, vec![glyph])),
+            }
+        }
 
-        if !glyphs.is_empty() {
+        for (face, glyphs) in runs {
+            let data = match (face, &self.fallback) {
+                (Face::Fallback, Some(fallback)) => &fallback.data,
+                _ => &self.data,
+            };
             frame.glyphs(
-                &self.data,
+                data,
                 size as f32,
                 Affine::translate((origin.x, origin.y)),
                 color,
@@ -155,6 +219,27 @@ mod tests {
     #[test]
     fn 空文字列の幅は0() {
         assert_eq!(font().width("", 13.0), 0.0);
+    }
+
+    #[test]
+    fn 日本語は代わりのフォントで引く() {
+        let font = font();
+        assert_eq!(
+            font.glyph('あ').unwrap().0,
+            Face::Primary,
+            "代わりが無ければ ?"
+        );
+        let font = font.with_fallback(crate::text::BUNDLED_BYTES).unwrap();
+        let (face, glyph) = font.glyph('あ').unwrap();
+        assert_eq!(face, Face::Fallback);
+        assert_ne!(glyph.id, font.glyphs[&FALLBACK].id);
+        assert_eq!(
+            font.glyph('a').unwrap().0,
+            Face::Primary,
+            "ASCII は等幅のまま"
+        );
+        // 全角は半角2文字ぶん弱 (DejaVu Sans Mono の送りは 0.6em)。
+        assert!(font.width("あ", 10.0) > font.width("a", 10.0));
     }
 
     #[test]

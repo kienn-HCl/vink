@@ -339,6 +339,7 @@ mod basics {
                 Shape::Rect(_) => "rect",
                 Shape::Ellipse(_) => "ellipse",
                 Shape::Image(_) => "image",
+                Shape::Text(_) => "text",
             })
             .collect();
         assert_eq!(kinds, vec!["rect", "path"]);
@@ -5651,5 +5652,230 @@ mod image_tests {
         assert_eq!(editor.document.leaf_count(), 0, "図形として読まない");
         let _ = std::fs::remove_file(&png);
         let _ = std::fs::remove_file(&svg);
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    //! 文字 (M13)。置く・フォントと大きさ・変形・IME。
+    use super::basics::{editor_at, feed};
+    use super::*;
+    use crate::document::{Shape, Text};
+    use crate::text::BUNDLED_FAMILY;
+
+    fn texts(editor: &Editor) -> Vec<Text> {
+        editor
+            .document
+            .objects()
+            .filter_map(|object| match &object.shape {
+                Shape::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn close(a: Point, b: Point) -> bool {
+        (a - b).hypot() < 1e-6
+    }
+
+    #[test]
+    fn textでカーソルの位置に置く() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, ":text こんにちは 世界<CR>");
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+
+        let placed = texts(&editor);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].content, "こんにちは 世界");
+        assert_eq!(placed[0].family, BUNDLED_FAMILY);
+        assert_eq!(placed[0].size, crate::text::DEFAULT_SIZE);
+        let leaf = editor.document.leaves().next().unwrap();
+        assert_eq!(
+            leaf.anchor(),
+            Point::new(80.0, 80.0),
+            "代表点はベースラインの始まり"
+        );
+        assert!(leaf.end_point().x > 80.0, "末尾はベースラインの終わり");
+
+        // 色は塗り。既定のペンは線だけなので、線の色を塗りへ回す。
+        let style = editor.document.objects().next().unwrap().style;
+        assert_eq!(style.fill, editor.default_style.stroke);
+        assert_eq!(style.stroke, None);
+
+        feed(&mut editor, "u");
+        assert!(texts(&editor).is_empty());
+    }
+
+    #[test]
+    fn 本文の無いtextはエラー() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, ":text<CR>");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert!(!editor.is_modified());
+    }
+
+    #[test]
+    fn ペンのフォントと大きさで置く() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(
+            &mut editor,
+            ":set fontsize=40<CR>:set font=noto sans jp<CR>",
+        );
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        assert_eq!(
+            editor.text_font, BUNDLED_FAMILY,
+            "表記は見つかった名前に揃える"
+        );
+        feed(&mut editor, ":set fill=#ff0000<CR>:text a<CR>");
+
+        let text = &texts(&editor)[0];
+        assert_eq!(text.size, 40.0);
+        let style = editor.document.objects().next().unwrap().style;
+        assert_eq!(
+            style.fill, editor.default_style.fill,
+            "塗りのペンがあればそれを使う"
+        );
+
+        for bad in [":set font=no such font<CR>", ":set fontsize=0<CR>"] {
+            feed(&mut editor, bad);
+            assert!(editor.message().is_some_and(|m| m.is_error), "{bad}");
+        }
+        assert_eq!(editor.text_size, 40.0);
+    }
+
+    #[test]
+    fn fontsizeは対象の文字に効きドットで繰り返せる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, ":text abc<CR>");
+        editor.cursor = Point::new(80.0, 160.0);
+        feed(&mut editor, ":text def<CR>");
+
+        editor.cursor = Point::new(80.0, 80.0);
+        feed(&mut editor, ":fontsize 48<CR>");
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        editor.cursor = Point::new(80.0, 160.0);
+        feed(&mut editor, ".");
+        assert!(texts(&editor).iter().all(|t| t.size == 48.0));
+
+        feed(&mut editor, "u");
+        assert_eq!(texts(&editor)[1].size, crate::text::DEFAULT_SIZE);
+    }
+
+    #[test]
+    fn 文字の無い対象にfontはエラーで何も変えない() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i4l<Space><Esc>");
+        feed(&mut editor, ":font Noto Sans JP<CR>");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        feed(&mut editor, ":font no such font<CR>");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+    }
+
+    #[test]
+    fn 同じフォントを指しても履歴に積まない() {
+        let mut editor = editor_at(80.0, 80.0);
+        let path = std::env::temp_dir().join(format!("vink-same-font-{}.svg", std::process::id()));
+        feed(
+            &mut editor,
+            &format!(":text abc<CR>:w {}<CR>", path.display()),
+        );
+        assert!(!editor.is_modified());
+        feed(&mut editor, &format!(":font {BUNDLED_FAMILY}<CR>"));
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        assert!(!editor.is_modified());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 字の箱の中ならどこでも掴める() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, ":text abcdef<CR>");
+        // ベースラインより少し上、字と字の間あたり。
+        editor.cursor = Point::new(96.0, 72.0);
+        feed(&mut editor, "x");
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        assert!(texts(&editor).is_empty());
+    }
+
+    #[test]
+    fn 文字はwとeで指せる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, ":text abc<CR>");
+        let end = editor.document.leaves().next().unwrap().end_point();
+        editor.cursor = Point::new(0.0, 0.0);
+        feed(&mut editor, "w");
+        assert_eq!(editor.cursor, Point::new(80.0, 80.0));
+        feed(&mut editor, "e");
+        // カーソルはグリッドに吸着するので、末尾に最も近い交点。
+        assert!((editor.cursor.x - end.x).abs() <= editor.grid / 2.0 + 1e-9);
+    }
+
+    #[test]
+    fn 文字を動かし回し伸ばしても大きさの値は変えない() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, ":text abc<CR>");
+        feed(&mut editor, "m4l<CR>");
+        assert_eq!(
+            editor.document.leaves().next().unwrap().anchor(),
+            Point::new(112.0, 80.0)
+        );
+
+        feed(&mut editor, "r90l<CR>");
+        let leaf = editor.document.leaves().next().unwrap();
+        assert!(
+            close(leaf.anchor(), Point::new(112.0, 80.0)),
+            "{:?}",
+            leaf.anchor()
+        );
+        let end = leaf.end_point();
+        assert!(
+            (end.x - 112.0).abs() < 1e-6 && end.y > 80.0,
+            "下向きに並ぶ: {end:?}"
+        );
+
+        let before = editor.document.leaves().next().unwrap().bounding_box();
+        feed(&mut editor, ":scale 200%<CR>");
+        let after = editor.document.leaves().next().unwrap().bounding_box();
+        assert!((after.height() - before.height() * 2.0).abs() < 1e-6);
+        assert_eq!(
+            texts(&editor)[0].size,
+            crate::text::DEFAULT_SIZE,
+            "伸びは変換に入る"
+        );
+    }
+
+    #[test]
+    fn imeで確定した文字はコマンドラインに入る() {
+        let mut editor = editor_at(80.0, 80.0);
+        editor.feed_text("無視される");
+        assert!(!editor.accepts_text(), "ノーマルモードでは受けない");
+
+        feed(&mut editor, ":text ");
+        assert!(editor.accepts_text());
+        editor.set_preedit("にほん");
+        assert_eq!(editor.command_preedit(), "にほん");
+        editor.feed_text("日本");
+        assert_eq!(
+            editor.command_preedit(),
+            "",
+            "確定すると変換中の文字は消える"
+        );
+        feed(&mut editor, "語<CR>");
+
+        assert_eq!(texts(&editor)[0].content, "日本語");
+        assert!(!editor.accepts_text());
+    }
+
+    #[test]
+    fn imeの文字もマクロに入る() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "qa:text ");
+        editor.feed_text("あい");
+        feed(&mut editor, "<CR>q");
+        editor.cursor = Point::new(80.0, 160.0);
+        feed(&mut editor, "@a");
+        let texts = texts(&editor);
+        assert_eq!(texts.len(), 2);
+        assert!(texts.iter().all(|t| t.content == "あい"));
     }
 }

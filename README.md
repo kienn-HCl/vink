@@ -27,7 +27,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 
 ## 現在の状態
 
-開発初期であり、M11 (グループ) までと、M12 (画像) の配置まで実装した。
+開発初期であり、M12 (画像) までと、M13 (テキスト) の一部 (`:text` で文字を置く) まで実装した。
 線と図形を描き、オブジェクトを選んで編集や変形をして、SVG として読み書きできる。
 
 - グリッド付きキャンバスの表示
@@ -46,6 +46,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - レイヤー: `o` で新しいレイヤーに描く、`:layer` で一覧と切り替え
 - 画像 (PNG / JPEG) の配置 (`:image`)。他のオブジェクトと同じく動かす・回す・拡大縮小できる。SVG には埋め込んで書き出す
 - トレース用の下敷き画像 (`:background`)。キャンバスに収めて薄く敷き、上から線を写せる
+- 文字 (`:text`)。日本語を含む。フォント (同梱の Noto Sans JP か OS のフォント) と大きさを選べ、他のオブジェクトと同じく動かす・回す・拡大縮小できる。SVG には `<text>` で書き出す。コマンドラインでは IME で日本語を打てる
 - `:w` での保存と `:e` での読み込み
 - コマンドラインの入力履歴と補完
 - ズームとパン (`zi` `zo` `zz`)、画面に対する移動 (`H` `M` `L` `g0` `gm` `g$`)
@@ -54,8 +55,8 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - Linux と Windows のバイナリの配布 (下の「入手」)
 - Lua の設定ファイルによるキー割り当て・既定値・ユーザー定義コマンド (下の「設定ファイル」)
 
-曲線とテキストはまだ無い。
-次はテキストに進める。
+曲線は無い。文字はコマンドラインから置くだけで、キャンバスの上で打つモードと既にある文字の書き換えはまだ無い。
+次はその続きに進める。
 マイルストーンの全体像と今後の課題は [vink-spec.md](vink-spec.md) の §7 と §8 を参照。
 
 ### 今動くキー
@@ -150,6 +151,9 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 | `:set fill=#RRGGBB` / `fill=none` | 以後に描くものの塗り |
 | `:set stroke=#RRGGBB` / `stroke=none` / `strokewidth=N` | 以後に描くものの線の色 / 線なし / 線幅 |
 | `:set gridwidth=N` | グリッド幅を変える |
+| `:text 文字列` | カーソルの位置 (1行目のベースラインの始まり) に文字を置く。色はペンの塗り (無ければ線の色) |
+| `:font 名前` / `:fontsize N` | 対象の文字のフォント / 大きさ。フォント名は `Tab` で補える |
+| `:set font=名前` / `fontsize=N` | 以後に置く文字のフォント / 大きさ。既定は Noto Sans JP の 24 |
 | `:set ruler` / `noruler` / `ruler!` | カーソルからの相対目盛りの表示 |
 | `:set grid` / `nogrid` / `grid!` | グリッド線の表示 |
 | `:resize WxH` | キャンバスサイズを変える |
@@ -161,8 +165,9 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 入力中は `↑` `↓` (または `Ctrl-p` `Ctrl-n`) で履歴を遡れる。
 打ちかけの文字列を接頭辞として絞り込む。
 `Tab` で補完する。1回目は候補が縦に並ぶだけで、2回目から順に当たっていく。
-補うのはコマンド名、`:set` の設定名、ファイル名を取るコマンドのパス。
+補うのはコマンド名、`:set` の設定名、ファイル名を取るコマンドのパス、フォント名。
 `Shift-Tab` で逆に送る。
+IME は入力中だけ開くので、`:text ` のあとに日本語を打てる。ノーマルモードに戻ると閉じ、日本語入力もオフにする (Linux の fcitx5 と Windows の IME)。次の `:` は英数から始まる。
 
 オペレータがモーションを取ったときの対象は、カーソルが通った線分が掠めたオブジェクト。
 `d10j` なら下へ10グリッド動く間に掠めたものが消える。
@@ -183,7 +188,8 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 これから描くものの色や線幅 (ペン) は `:set fill=` `:set stroke=` `:set strokewidth=` で変える。
 
 `:e` で読み込める SVG は素直なものに限られる。
-`style` 属性の線と塗り (`style="fill:...;stroke:..."`) は読むが、CSS のスタイルシート (`<style>` 要素やクラス指定)、`<use>` の展開、`<text>` には対応せず、読み取れない要素は飛ばす。
+`style` 属性の線と塗り (`style="fill:...;stroke:..."`) は読むが、CSS のスタイルシート (`<style>` 要素やクラス指定)、`<use>` の展開には対応せず、読み取れない要素は飛ばす。
+`<text>` は1行の文字として読む (`<tspan>` は1行につなぎ、`x` `y` は先頭の値だけを見る)。
 `<image>` は埋め込み (data URI) とローカルのファイル参照を読む。ネット上の画像は読まない。
 `<g>` の入れ子は入れ子のまま読み、線と塗りの属性は `<g>` から子へ継承する。
 `transform` は、グループでは平行移動と回転をグループが持ち、拡大縮小やせん断は中の図形の座標へ焼き込む。
@@ -258,3 +264,5 @@ Nix を使わない場合は、rustup があれば `rust-toolchain.toml` に書�
 
 同梱フォント `assets/DejaVuSansMono.ttf` は DejaVu Fonts。
 ライセンスは [assets/DejaVuSansMono.LICENSE](assets/DejaVuSansMono.LICENSE) を参照。
+同梱フォント `assets/NotoSansJP-Regular.otf` は [Noto Sans JP](https://github.com/notofonts/noto-cjk) (SIL Open Font License 1.1)。
+ライセンスは [assets/NotoSansJP.LICENSE](assets/NotoSansJP.LICENSE) を参照。

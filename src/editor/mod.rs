@@ -215,6 +215,10 @@ pub struct Editor {
     /// ペン — 以後に描くものへ与えるスタイル (§4.4)。`:set fill=` `:set stroke=`
     /// `:set strokewidth=` で変える。既にあるオブジェクトの `:fill` `:stroke` とは別。
     pub default_style: Style,
+    /// 文字のペン — 以後に置く文字のフォントと大きさ (M13)。`:set font=` `:set fontsize=` で変える。
+    /// 既にある文字の `:font` `:fontsize` とは別。色は `default_style` の塗り (無ければ線) を使う。
+    pub text_font: String,
+    pub text_size: f64,
     /// グリッド線を描くか (§6)。`:set grid` / `zg` で切り替える。
     ///
     /// スナップの幅 (`grid`) とは別の設定。vim が `number` (真偽) と
@@ -255,6 +259,8 @@ impl Default for Editor {
             repeating: false,
             macros: Macros::default(),
             default_style: Style::default(),
+            text_font: crate::text::BUNDLED_FAMILY.to_owned(),
+            text_size: crate::text::DEFAULT_SIZE,
             show_grid: true,
             relative_ruler: false,
             register: None,
@@ -345,6 +351,40 @@ impl Editor {
     /// コマンドラインモードで入力中の文字列。
     pub fn command_line(&self) -> &str {
         self.command_line.text()
+    }
+
+    /// IME で変換中の文字列 (M13)。無ければ空。
+    pub fn command_preedit(&self) -> &str {
+        self.command_line.preedit()
+    }
+
+    /// 文字列をそのまま受けるモードか (M13)。いまはコマンドラインだけ。
+    ///
+    /// ウィンドウ側はこれを見て IME を開け閉めする。ノーマルモードで IME が開いていると、
+    /// `hjkl` が仮名になって打てなくなるため。
+    pub fn accepts_text(&self) -> bool {
+        matches!(self.state, ModeState::Command { .. })
+    }
+
+    /// IME で確定した文字列を受ける (M13)。文字列を受けるモードでなければ捨てる。
+    ///
+    /// マクロの録画中なら1文字ずつの打鍵として溜める。再生するとコマンドラインに同じ字が入る。
+    pub fn feed_text(&mut self, text: &str) {
+        if !self.accepts_text() {
+            return;
+        }
+        self.message = None;
+        if self.macros.recording.is_some() {
+            self.macros.buffer.extend(text.chars().map(Key::char));
+        }
+        self.command_line.insert_str(text);
+    }
+
+    /// IME の変換中の文字列を受ける (M13)。表示するだけで、入力には入らない。
+    pub fn set_preedit(&mut self, text: &str) {
+        if self.accepts_text() {
+            self.command_line.set_preedit(text);
+        }
     }
 
     /// コマンドラインの補完候補と、いま当たっている位置 (§6)。
