@@ -168,6 +168,12 @@ impl TransformVerb {
 /// 目的語を取らない単発の動作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimpleAction {
+    /// `B` — カーソル直下のパスの頂点と制御点の編集に入る (§4.7)。
+    EditPoints,
+    /// 制御点の編集中の `c` — 掴んだ制御点だけを動かすか、反対側も揃えるかを切り替える。
+    ToggleCorner,
+    /// 制御点の編集中の `ESC` — 形を確定してノーマルへ戻る。
+    FinishPointEdit,
     /// `u` — undo。
     Undo,
     /// `o` — 新しいレイヤーを作ってそこから描き始める (§4.2)。

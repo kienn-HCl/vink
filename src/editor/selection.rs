@@ -256,11 +256,20 @@ impl Editor {
         let canvas = self.document.canvas;
         let from = self.cursor;
         let single = |point: Point| vec![self.clamp_to_grid(point)];
+        // 制御点の編集 (§4.7) では hjkl を格子へ寄せず、掴んだ点をちょうど格子1つぶんずつ動かす。
+        // 制御点はふつう格子の上に無いので、寄せると最初の1押しで斜めに跳ぶ。
+        let step_to = |point: Point| {
+            if self.mode() == Mode::Points {
+                vec![self.clamp_to_canvas(point)]
+            } else {
+                single(point)
+            }
+        };
         match motion {
-            Motion::Left(n) => single(Point::new(from.x - step(n), from.y)),
-            Motion::Right(n) => single(Point::new(from.x + step(n), from.y)),
-            Motion::Up(n) => single(Point::new(from.x, from.y - step(n))),
-            Motion::Down(n) => single(Point::new(from.x, from.y + step(n))),
+            Motion::Left(n) => step_to(Point::new(from.x - step(n), from.y)),
+            Motion::Right(n) => step_to(Point::new(from.x + step(n), from.y)),
+            Motion::Up(n) => step_to(Point::new(from.x, from.y - step(n))),
+            Motion::Down(n) => step_to(Point::new(from.x, from.y + step(n))),
             // 縦の端は x を、横の端は y を保つ。4つで軸対称の組になる。
             // キャンバスの角へは `gg0` / `G$` のように2つ重ねて届く。
             Motion::ColumnStart => single(Point::new(from.x, 0.0)),

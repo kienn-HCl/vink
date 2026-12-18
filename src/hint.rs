@@ -52,6 +52,8 @@ pub enum HintTarget {
     Object(ObjectId),
     /// `F` — 注目点。飛ぶ先はその点そのもの。
     Point(Point),
+    /// 制御点の編集 (`B`) で掴む頂点か制御点。編集の状態が持つ候補の番号。
+    PathPoint(usize),
 }
 
 /// ラベルを付けた候補ひとつ。
