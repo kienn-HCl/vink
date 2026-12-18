@@ -544,6 +544,7 @@ impl Editor {
             SimpleAction::EnterMode(Mode::Draw) => self.start_path(),
             SimpleAction::EnterMode(Mode::Command) => self.open_command_line(),
             SimpleAction::EnterMode(Mode::Text) => self.start_typing(),
+            SimpleAction::Append => return self.start_appending(),
             SimpleAction::EnterMode(_) => {}
             SimpleAction::PlaceVertex => self.place_vertex(),
             SimpleAction::UndoVertex => self.undo_vertex(),

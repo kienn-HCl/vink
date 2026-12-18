@@ -296,8 +296,13 @@ impl Painter {
         let transform = view.affine();
         // 木を辿り、祖先のグループの変換を重ねて描く。変形中の対象はプレビューの姿で
         // 返ってくる。ドキュメントは確定まで変わらない。
+        // 既にある文字に打っているあいだは、その文字は打っている途中の姿で描く (draw_typing)。
+        let typing = editor.typing_target();
         for leaf in editor.visible_leaves() {
             let object = leaf.object;
+            if typing == Some(object.id) {
+                continue;
+            }
             // グループの変換は剛体なので、線の太さは変わらない (§9)。
             let transform = if leaf.is_untransformed() {
                 transform
@@ -535,9 +540,17 @@ impl Painter {
         let Some(preview) = editor.typing_preview() else {
             return;
         };
-        let to_text = view.affine() * preview.text.affine;
+        // 既にある文字に打っているなら、その文字のスタイルと置き場所 (グループの中なら
+        // グループの変換も) のまま描く。
+        let to_text = view.affine() * preview.world * preview.text.affine;
+        let outline = Stroke::new(preview.style.stroke_width);
         for run in &preview.text.layout().runs {
-            frame.text_run(run, to_text, preview.style.fill, None);
+            frame.text_run(
+                run,
+                to_text,
+                preview.style.fill,
+                preview.style.stroke.map(|color| (&outline, color)),
+            );
         }
         let size = preview.text.size;
         let stroke = Stroke::new(2.0 * scale);

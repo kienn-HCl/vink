@@ -4803,13 +4803,10 @@ mod group_tests {
             Some("not in a group")
         );
         assert_eq!(top_level(&editor), "g2 o");
-        // ノーマルで単独の ag は動詞が無い。
-        feed(&mut editor, "ag");
-        assert!(
-            editor
-                .message()
-                .is_some_and(|m| m.text.starts_with("no mapping"))
-        );
+        // ノーマルの `a` は文字に打ち足す動詞で、`ag` はオペレータの後ろでだけ目的語になる。
+        feed(&mut editor, "a");
+        assert!(editor.message().is_some_and(|m| m.is_error));
+        assert_eq!(editor.mode(), Mode::Normal);
     }
 
     #[test]
@@ -5989,6 +5986,168 @@ mod text_tests {
         let texts = texts(&editor);
         assert_eq!(texts.len(), 2);
         assert!(texts.iter().all(|t| t.content == "qあ"), "{texts:?}");
+    }
+
+    /// `abc` を (80, 80) に置き、カーソルを字の上へ置いたエディタ。
+    fn editor_with_abc() -> Editor {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, ":text abc<CR>");
+        editor.cursor = Point::new(84.0, 76.0);
+        editor
+    }
+
+    #[test]
+    fn aで文字の末尾から打ち足す() {
+        let mut editor = editor_with_abc();
+        feed(&mut editor, "a");
+        assert_eq!(editor.mode(), Mode::Text);
+        let id = editor.document.objects().next().unwrap().id;
+        assert_eq!(
+            editor.typing_target(),
+            Some(id),
+            "打っているあいだ元の文字は描かない"
+        );
+        feed(&mut editor, "de<Esc>");
+        assert_eq!(editor.mode(), Mode::Normal);
+        let placed = texts(&editor);
+        assert_eq!(placed.len(), 1, "新しい文字は増えない");
+        assert_eq!(placed[0].content, "abcde");
+        assert!(close(
+            placed[0].affine * Point::ORIGIN,
+            Point::new(80.0, 80.0)
+        ));
+        assert_eq!(editor.typing_target(), None);
+
+        feed(&mut editor, "u");
+        assert_eq!(texts(&editor)[0].content, "abc", "書き換えは1回の undo");
+    }
+
+    #[test]
+    fn aで打つ位置を動かして途中に足す() {
+        let mut editor = editor_with_abc();
+        feed(&mut editor, "a<Left><Left>X<BS>Y<Esc>");
+        assert_eq!(texts(&editor)[0].content, "aYbc");
+    }
+
+    #[test]
+    fn aで何も変えずに抜ければ履歴に積まない() {
+        let mut editor = editor_with_abc();
+        feed(&mut editor, ":w /dev/null<CR>");
+        let saved = editor.is_modified();
+        feed(&mut editor, "a<Esc>");
+        assert_eq!(editor.is_modified(), saved);
+        feed(&mut editor, "u");
+        assert!(texts(&editor).is_empty(), "u は :text を取り消す");
+    }
+
+    #[test]
+    fn 文字でなければaはエラー() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "a");
+        assert!(editor.message().is_some_and(|m| m.is_error), "何も無い");
+        assert_eq!(editor.mode(), Mode::Normal);
+
+        feed(&mut editor, "i4l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "a");
+        assert!(editor.message().is_some_and(|m| m.is_error), "線");
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn ccで文字を空にして打ち直す() {
+        let mut editor = editor_with_abc();
+        feed(&mut editor, ":fill #ff0000<CR>");
+        let before = texts(&editor)[0].clone();
+        let style = editor.document.objects().next().unwrap().style;
+        feed(&mut editor, "cc");
+        assert_eq!(editor.mode(), Mode::Text);
+        assert_eq!(editor.typing_preview().unwrap().text.content, "");
+        feed(&mut editor, "xyz<Esc>");
+        let after = texts(&editor);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].content, "xyz");
+        assert_eq!(after[0].affine, before.affine, "置き場所はそのまま");
+        assert_eq!(after[0].size, before.size);
+        assert_eq!(
+            editor.document.objects().next().unwrap().style,
+            style,
+            "色もそのまま"
+        );
+
+        feed(&mut editor, "u");
+        assert_eq!(texts(&editor)[0].content, "abc");
+    }
+
+    #[test]
+    fn 打ち直して空のまま抜ければ文字を消す() {
+        let mut editor = editor_with_abc();
+        feed(&mut editor, "cc<Esc>");
+        assert!(texts(&editor).is_empty());
+        feed(&mut editor, "u");
+        assert_eq!(texts(&editor)[0].content, "abc");
+    }
+
+    #[test]
+    fn ビジュアルで選んだ文字をcで打ち直す() {
+        let mut editor = editor_with_abc();
+        feed(&mut editor, "v");
+        assert_eq!(editor.mode(), Mode::Visual);
+        feed(&mut editor, "c");
+        assert_eq!(editor.mode(), Mode::Text);
+        feed(&mut editor, "Z<Esc>");
+        assert_eq!(texts(&editor)[0].content, "Z");
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn cは文字1つだけを対象にとる() {
+        let mut editor = editor_with_abc();
+        feed(&mut editor, ":text def<CR>");
+        // 同じ場所に2つ重なっている。ビジュアルで両方を選ぶと打ち直せない。
+        editor.cursor = Point::new(40.0, 40.0);
+        feed(&mut editor, "<C-v>12l8j");
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection().len(), 2);
+        feed(&mut editor, "c");
+        assert!(
+            editor
+                .message()
+                .is_some_and(|m| m.is_error && m.text.contains("single text")),
+            "{:?}",
+            editor.message()
+        );
+        assert_eq!(editor.mode(), Mode::Visual, "選択は残る");
+    }
+
+    #[test]
+    fn 打ち直しはドットで繰り返さない() {
+        let mut editor = editor_with_abc();
+        feed(&mut editor, ":fill #ff0000<CR>ccxyz<Esc>");
+        editor.cursor = Point::new(200.0, 200.0);
+        feed(&mut editor, ":text ghi<CR>");
+        editor.cursor = Point::new(204.0, 196.0);
+        // `.` は打ち直しではなく、その前の `:fill` を繰り返す。
+        feed(&mut editor, ".");
+        assert_eq!(editor.mode(), Mode::Normal);
+        let contents: Vec<String> = texts(&editor).into_iter().map(|t| t.content).collect();
+        assert_eq!(contents, ["xyz", "ghi"]);
+        let ghi = editor.document.objects().nth(1).unwrap().style;
+        let abc = editor.document.objects().next().unwrap().style;
+        assert_eq!(ghi.fill, abc.fill);
+    }
+
+    #[test]
+    fn グループの中の文字にもaで打ち足す() {
+        let mut editor = editor_with_abc();
+        feed(&mut editor, ":group<CR>");
+        let world_before = editor.document.leaves().next().unwrap().anchor();
+        feed(&mut editor, "a!<Esc>");
+        assert_eq!(texts(&editor)[0].content, "abc!");
+        assert_eq!(
+            editor.document.leaves().next().unwrap().anchor(),
+            world_before
+        );
     }
 
     #[test]

@@ -110,6 +110,9 @@ impl ModeMap {
 #[derive(Debug, Clone)]
 pub struct Keymap {
     modes: HashMap<Mode, ModeMap>,
+    /// ノーマルモードでオペレータを打ったあと、目的語を待つあいだの表 (vim の
+    /// operator-pending)。ノーマルの `a` (文字の末尾から打つ) と目的語の `ag` を両立させる (§9)。
+    operator_pending: ModeMap,
     empty: ModeMap,
 }
 
@@ -134,6 +137,7 @@ impl Keymap {
         modes.insert(Mode::Transform, ModeMap::from_pairs(TRANSFORM_MODE)?);
         Ok(Self {
             modes,
+            operator_pending: ModeMap::from_tables(&[MOVEMENT, OPERATOR_PENDING])?,
             empty: ModeMap::default(),
         })
     }
@@ -141,6 +145,11 @@ impl Keymap {
     /// モードに対応する表。未実装のモードでは空の表を返す。
     pub fn mode(&self, mode: Mode) -> &ModeMap {
         self.modes.get(&mode).unwrap_or(&self.empty)
+    }
+
+    /// ノーマルモードでオペレータが目的語を待っているあいだの表。
+    pub fn operator_pending(&self) -> &ModeMap {
+        &self.operator_pending
     }
 
     /// 割り当てを1つ足す。設定ファイル (M10) はここを入口にする。
@@ -220,6 +229,8 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     // 重なり順。vim のインデント (`>>` `<<`) からの類推で、カウントは段数 (§4.1)。
     (">", Bind::Operator(Operator::BringForward)),
     ("<lt>", Bind::Operator(Operator::SendBackward)),
+    // 対象を消して描き直す。今は文字だけで、打ち直すテキストモードに入る (§4.1)。
+    ("c", Bind::Operator(Operator::Change)),
     // 変形動詞。目的語を取らず、押した瞬間に暗黙の対象を掴む (§4.1)。
     (
         "m",
@@ -256,12 +267,26 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     // モード遷移
     ("i", Bind::Simple(SimpleAction::EnterMode(Mode::Draw))),
     ("t", Bind::Simple(SimpleAction::EnterMode(Mode::Text))),
+    // カーソル直下の文字の末尾から打ち足す (§4.1)。
+    ("a", Bind::Simple(SimpleAction::Append)),
     ("o", Bind::Simple(SimpleAction::OpenLayer)),
     (":", Bind::Simple(SimpleAction::EnterMode(Mode::Command))),
     ("v", Bind::Simple(SimpleAction::VisualTouch)),
     ("<C-v>", Bind::Simple(SimpleAction::VisualBlock)),
     ("gv", Bind::Simple(SimpleAction::RestoreSelection)),
-    // グループ全体を指す目的語 (§4.1)。`dag` `yag` `>ag`。
+];
+
+/// ノーマルモードでオペレータが目的語を待っているあいだの割り当て (vim の operator-pending)。
+///
+/// モーションは共通の表 ([`MOVEMENT`]) から来る。オペレータを重ねた形 (`dd` `cc`) のために
+/// オペレータも並べる。グループを指す目的語 `ag` はここにだけあり、ノーマルの `a` とぶつからない。
+const OPERATOR_PENDING: &[(&str, Bind)] = &[
+    ("d", Bind::Operator(Operator::Delete)),
+    ("y", Bind::Operator(Operator::Yank)),
+    (">", Bind::Operator(Operator::BringForward)),
+    ("<lt>", Bind::Operator(Operator::SendBackward)),
+    ("c", Bind::Operator(Operator::Change)),
+    // グループ全体を指す目的語 (§4.1)。`dag` `yag` `>ag` `cag`。
     ("ag", Bind::GroupObject),
 ];
 
@@ -295,6 +320,7 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
     ("y", Bind::Operator(Operator::Yank)),
     (">", Bind::Operator(Operator::BringForward)),
     ("<lt>", Bind::Operator(Operator::SendBackward)),
+    ("c", Bind::Operator(Operator::Change)),
     // 直前の編集を選択集合へ繰り返す (§4.3)。
     (".", Bind::Simple(SimpleAction::Repeat)),
     // グループを選ぶ。重ねると外側へ広げる (§4.3)。

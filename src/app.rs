@@ -109,7 +109,12 @@ impl App {
         // 文字を打っているあいだは、候補窓を打つ位置のすぐ下に出す。
         if let Some(caret) = self.editor.typing_caret() {
             let at = self.editor.view.to_screen(caret);
-            let line = self.editor.text_size * self.editor.view.scale();
+            // 既にある文字に打っているなら、その文字の大きさで測る。
+            let size = self
+                .editor
+                .typing_preview()
+                .map_or(self.editor.text_size, |preview| preview.text.size);
+            let line = size * self.editor.view.scale();
             window.set_ime_cursor_area(
                 PhysicalPosition::new(at.x, at.y - line),
                 PhysicalSize::new(1.0, line * 1.3),
