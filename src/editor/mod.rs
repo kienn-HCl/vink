@@ -24,6 +24,7 @@ mod edit;
 mod ex;
 mod points;
 mod script;
+mod segment;
 mod selection;
 mod transform;
 mod typing;
@@ -583,6 +584,10 @@ impl Editor {
             // ドキュメントを変える単発の編集は `.` の対象になる (§4.1)。
             SimpleAction::DeleteUnderCursor => {
                 self.delete_under_cursor()?;
+                self.remember_edit(Action::Simple { action, count: 1 });
+            }
+            SimpleAction::ToggleSegment => {
+                self.toggle_segment()?;
                 self.remember_edit(Action::Simple { action, count: 1 });
             }
             SimpleAction::Paste(handle) => {
