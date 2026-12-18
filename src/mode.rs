@@ -18,6 +18,8 @@ pub enum Mode {
     Transform,
     /// ファイルI/O・設定・数値指定変形。
     Command,
+    /// キャンバスの上で文字を打つ (M13)。コマンドラインと同じく表を持たず、打鍵を字として受ける。
+    Text,
 }
 
 impl Mode {
@@ -29,6 +31,7 @@ impl Mode {
             Self::Visual => "VISUAL",
             Self::Transform => "TRANSFORM",
             Self::Command => "COMMAND",
+            Self::Text => "TEXT",
         }
     }
 }

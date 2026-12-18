@@ -133,6 +133,20 @@ fn 文字を描く() {
     );
 }
 
+/// キャンバスの上で打っている途中 (M13)。2行目の途中に打つ位置の縦線、変換中の字に下線が出る。
+/// 十字のカーソルは出さない。ステータスラインは TEXT。
+#[test]
+fn 打っている途中の文字を描く() {
+    let mut editor = Editor::default();
+    editor.set_view_area(canvas_area(WINDOW, 1.0), 1.0);
+    for key in Key::parse_seq(":set fontsize=40<CR>tvink<CR>日本<Left>").expect("キー列の記法")
+    {
+        editor.feed_key(key);
+    }
+    editor.set_preedit("ご");
+    assert_rendered("typing", render_from(editor, ""));
+}
+
 /// 矩形の注目点にヒントを出す (`F`)。ラベルと、指す点の印が入る。
 #[test]
 fn 注目点のヒントを出す() {

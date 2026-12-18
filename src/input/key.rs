@@ -28,6 +28,9 @@ pub enum KeyCode {
     BackTab,
     Up,
     Down,
+    /// 文字を打つモードで、打つ位置を動かす (M13)。
+    Left,
+    Right,
 }
 
 impl Key {
@@ -116,6 +119,8 @@ impl Key {
             "S-Tab" => KeyCode::BackTab,
             "Up" => KeyCode::Up,
             "Down" => KeyCode::Down,
+            "Left" => KeyCode::Left,
+            "Right" => KeyCode::Right,
             "Space" => KeyCode::Char(' '),
             "lt" => KeyCode::Char('<'),
             _ => return None,
@@ -143,6 +148,8 @@ impl fmt::Display for Key {
             KeyCode::BackTab => f.write_str("<S-Tab>"),
             KeyCode::Up => f.write_str("<Up>"),
             KeyCode::Down => f.write_str("<Down>"),
+            KeyCode::Left => f.write_str("<Left>"),
+            KeyCode::Right => f.write_str("<Right>"),
         }
     }
 }

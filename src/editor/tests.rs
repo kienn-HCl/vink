@@ -5867,6 +5867,131 @@ mod text_tests {
     }
 
     #[test]
+    fn tでカーソルの位置から打ちescで置く() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "t");
+        assert_eq!(editor.mode(), Mode::Text);
+        assert!(editor.accepts_text());
+        feed(&mut editor, "hjkl w<Esc>");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert!(!editor.accepts_text());
+        assert_eq!(
+            editor.cursor,
+            Point::new(80.0, 80.0),
+            "打つ字でカーソルは動かない"
+        );
+
+        let placed = texts(&editor);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].content, "hjkl w");
+        assert_eq!(
+            editor.document.leaves().next().unwrap().anchor(),
+            Point::new(80.0, 80.0)
+        );
+        feed(&mut editor, "u");
+        assert!(texts(&editor).is_empty(), "打った文字は undo 1回で消える");
+    }
+
+    #[test]
+    fn 文字の上でtを押しても新しい文字になる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "tabc<Esc>");
+        editor.cursor = Point::new(88.0, 80.0);
+        feed(&mut editor, "txyz<Esc>");
+        let placed = texts(&editor);
+        assert_eq!(placed.len(), 2, "ずらして重ねられる");
+        assert_eq!(placed[0].content, "abc");
+        assert_eq!(placed[1].content, "xyz");
+    }
+
+    #[test]
+    fn 何も打たずに抜ければ何も置かない() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "tab<BS><BS><Esc>");
+        assert!(texts(&editor).is_empty());
+        assert!(!editor.is_modified());
+    }
+
+    #[test]
+    fn 打つ位置を左右に動かして途中に足し消す() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(
+            &mut editor,
+            "tace<Left>d<Left><Left>b<Right><Right><BS><Esc>",
+        );
+        assert_eq!(texts(&editor)[0].content, "abce");
+
+        // 左右の端より先へは行かない。多バイトの字もまたぐ。
+        feed(
+            &mut editor,
+            "t日本<Left><Left><Left>x<Right><Right><Right>y<Esc>",
+        );
+        assert_eq!(texts(&editor)[1].content, "x日本y");
+    }
+
+    #[test]
+    fn enterは同じ文字の中の改行() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "tab<CR>cd<Esc>");
+        let placed = texts(&editor);
+        assert_eq!(placed.len(), 1, "改行しても1つの文字");
+        assert_eq!(placed[0].content, "ab\ncd");
+        let one_line = crate::text::layout("ab", BUNDLED_FAMILY, crate::text::DEFAULT_SIZE).bounds;
+        let bounds = placed[0].local_bounds();
+        assert!(
+            bounds.height() > one_line.height() * 1.5,
+            "2行ぶんの高さ: {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn 打つ位置は改行のあとの行の頭へ移る() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "tab");
+        let first = editor.typing_preview().unwrap().caret;
+        assert!(first.x > 0.0 && first.y == 0.0, "{first:?}");
+        feed(&mut editor, "<CR>");
+        let second = editor.typing_preview().unwrap().caret;
+        assert_eq!(second.x, 0.0);
+        assert!(second.y > 0.0, "次の行のベースライン: {second:?}");
+        assert_eq!(
+            editor.typing_caret().unwrap(),
+            Point::new(80.0, 80.0 + second.y),
+            "キャンバス座標の打つ位置"
+        );
+    }
+
+    #[test]
+    fn 打っているあいだimeの文字を受ける() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "ta");
+        editor.set_preedit("にほん");
+        let preview = editor.typing_preview().unwrap();
+        assert_eq!(preview.text.content, "aにほん", "変換中の字も見せる");
+        let (start, end, _) = preview.preedit.expect("下線の範囲");
+        assert!(start > 0.0 && end > start && preview.caret.x == end);
+
+        editor.feed_text("日本");
+        editor.set_preedit("");
+        assert!(editor.typing_preview().unwrap().preedit.is_none());
+        feed(&mut editor, "<Esc>");
+        assert_eq!(texts(&editor)[0].content, "a日本");
+    }
+
+    #[test]
+    fn 打った文字はマクロで繰り返せる() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "qatq");
+        editor.feed_text("あ");
+        feed(&mut editor, "<Esc>q");
+        editor.cursor = Point::new(80.0, 160.0);
+        feed(&mut editor, "@a");
+        let texts = texts(&editor);
+        assert_eq!(texts.len(), 2);
+        assert!(texts.iter().all(|t| t.content == "qあ"), "{texts:?}");
+    }
+
+    #[test]
     fn imeの文字もマクロに入る() {
         let mut editor = editor_at(80.0, 80.0);
         feed(&mut editor, "qa:text ");

@@ -108,15 +108,43 @@ fn write_object(out: &mut String, object: &Object, depth: usize) {
 /// 置き場所は画像と同じく、平行移動だけなら `x` `y`、それ以外は `transform="matrix(...)"`。
 /// `font-family` には選んだ名前のあとに同梱の名前を並べる。読む側にそのフォントが無くても
 /// 同梱と同じ字形に寄るように。空白をそのまま残すため `xml:space="preserve"` を付ける。
+///
+/// 改行のある文字は、行ごとに `<tspan>` にして `x` `y` で行の頭を置く。`y` は vink が並べた
+/// ベースラインの位置で、ほかのソフトで開いても同じ行送りになる。
 fn write_text(out: &mut String, indent: &str, text: &Text, style: &str) -> std::fmt::Result {
     let [a, b, c, d, e, f] = text.affine.as_coeffs();
-    let placement = if (a, b, c, d) == (1.0, 0.0, 0.0, 1.0) {
-        format!(" x=\"{}\" y=\"{}\"", number(e), number(f))
+    // 行の頭を置く位置 (要素の座標)。平行移動だけなら x y に入れ、それ以外は原点。
+    let (placement, (x, y)) = if (a, b, c, d) == (1.0, 0.0, 0.0, 1.0) {
+        (format!(" x=\"{}\" y=\"{}\"", number(e), number(f)), (e, f))
     } else {
-        format!(
-            " transform=\"matrix({})\"",
-            [a, b, c, d, e, f].map(number).join(" ")
+        (
+            format!(
+                " transform=\"matrix({})\"",
+                [a, b, c, d, e, f].map(number).join(" ")
+            ),
+            (0.0, 0.0),
         )
+    };
+    let body = if text.content.contains('\n') {
+        let baselines = &text.layout().baselines;
+        text.content
+            .split('\n')
+            .enumerate()
+            .map(|(i, line)| {
+                let baseline = baselines
+                    .get(i)
+                    .copied()
+                    .unwrap_or(i as f64 * text.size * 1.25);
+                format!(
+                    "<tspan x=\"{}\" y=\"{}\">{}</tspan>",
+                    number(x),
+                    number(y + baseline),
+                    escape(line)
+                )
+            })
+            .collect()
+    } else {
+        escape(&text.content)
     };
     let quoted = |name: &str| format!("&apos;{}&apos;", escape(name));
     let mut families = quoted(&text.family);
@@ -127,9 +155,8 @@ fn write_text(out: &mut String, indent: &str, text: &Text, style: &str) -> std::
     writeln!(
         out,
         "{indent}<text{placement} font-family=\"{families}\" font-size=\"{}\" \
-         xml:space=\"preserve\" {style}>{}</text>",
+         xml:space=\"preserve\" {style}>{body}</text>",
         number(text.size),
-        escape(&text.content)
     )
 }
 
@@ -375,28 +402,62 @@ fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
 
 /// `<text>` を読む (M13)。
 ///
-/// 中の文字は `<tspan>` も含めて1行につなぐ (複数行は扱わない)。`xml:space="preserve"` が
-/// 無ければ SVG の既定どおり、改行を捨て、続く空白を1つにまとめ、両端の空白を落とす。
-/// 置き場所は要素の `x` `y` (並びなら先頭)。`font-family` と `font-size` は要素か祖先の
+/// `y` か `dy` を持つ子の `<tspan>` は次の行の始まりとして読み、改行でつなぐ (行送りは
+/// vink のものに揃える)。ほかの `<tspan>` はその行に続ける。`xml:space="preserve"` が
+/// 無ければ SVG の既定どおり、行の中の改行を捨て、続く空白を1つにまとめ、両端の空白を落とす。
+/// 置き場所は要素の `x` `y` (並びなら先頭)。要素に無ければ先頭の `<tspan>` のもの。`font-family` と `font-size` は要素か祖先の
 /// 指定を使い、無ければ同梱のフォントと 16 (SVG の既定) にする。`font-family` の並びは
 /// 先頭の名前だけを持ち、`sans-serif` のような総称は同梱のフォントとして読む。
 fn parse_text(node: roxmltree::Node) -> Option<Shape> {
-    let raw: String = node
-        .descendants()
-        .filter(roxmltree::Node::is_text)
-        .filter_map(|n| n.text())
-        .collect();
+    let texts = |n: roxmltree::Node| -> String {
+        n.descendants()
+            .filter(roxmltree::Node::is_text)
+            .filter_map(|t| t.text())
+            .collect()
+    };
+    let mut lines = vec![String::new()];
+    let mut started = false;
+    for child in node.children() {
+        // `<tspan>` のあいだの改行と字下げは書式のためのもので、字ではない。
+        if child.is_text()
+            && child
+                .text()
+                .is_some_and(|t| t.contains('\n') && t.trim().is_empty())
+        {
+            continue;
+        }
+        if child.has_tag_name("tspan") {
+            let new_line = child.attribute("y").is_some() || child.attribute("dy").is_some();
+            if new_line && started {
+                lines.push(String::new());
+            }
+            started = true;
+        } else if child.is_text() && child.text().is_some_and(|t| !t.trim().is_empty()) {
+            started = true;
+        }
+        if let Some(line) = lines.last_mut() {
+            line.push_str(&texts(child));
+        }
+    }
     let preserve = node
         .ancestors()
         .find_map(|n| n.attribute(("http://www.w3.org/XML/1998/namespace", "space")))
         == Some("preserve");
-    let content = if preserve {
-        raw.replace(['\n', '\r'], "").replace('\t', " ")
-    } else {
-        raw.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
+    let content = lines
+        .iter()
+        .map(|raw| {
+            if preserve {
+                raw.replace(['\n', '\r'], "").replace('\t', " ")
+            } else {
+                raw.split_whitespace().collect::<Vec<_>>().join(" ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let first_tspan = node.children().find(|c| c.has_tag_name("tspan"));
     let first_number = |name: &str| {
         node.attribute(name)
+            .or_else(|| first_tspan.and_then(|t| t.attribute(name)))
             .and_then(|v| v.split([' ', ',']).find(|p| !p.is_empty()))
             .and_then(|v| v.trim_end_matches("px").parse::<f64>().ok())
             .unwrap_or(0.0)
@@ -972,6 +1033,63 @@ mod tests {
                 read.affine
             );
         }
+    }
+
+    #[test]
+    fn 改行のある文字は行ごとのtspanで往復する() {
+        let mut source = Document::default();
+        let mut text = Text::at(
+            Point::new(40.0, 80.0),
+            "一行目\n\n  三行目 ".to_owned(),
+            BUNDLED_FAMILY.to_owned(),
+            20.0,
+        );
+        let plain = source.new_object(Shape::Text(text.clone()), Style::default());
+        text.affine = Affine::rotate(0.5).then_translate(Vec2::new(100.0, 50.0));
+        let turned = source.new_object(Shape::Text(text.clone()), Style::default());
+        let mut layer = source.new_layer("layer0");
+        layer.push(plain);
+        layer.push(turned);
+        source.replace_layers(vec![layer]);
+
+        let svg = to_svg(&source);
+        let baselines = text.layout().baselines.clone();
+        assert_eq!(baselines.len(), 3, "{baselines:?}");
+        assert!(
+            svg.contains(&format!(
+                "<tspan x=\"40\" y=\"{}\"></tspan>",
+                number(80.0 + baselines[1])
+            )),
+            "空の行も行として書く: {svg}"
+        );
+        assert!(
+            svg.contains("<tspan x=\"0\" y=\"0\">一行目</tspan>"),
+            "{svg}"
+        );
+
+        let document = from_svg(&svg).expect("読み込めるはず");
+        let read = only_text(&document);
+        assert_eq!(read.content, "一行目\n\n  三行目 ");
+        assert_eq!(read.affine, Affine::translate((40.0, 80.0)));
+        let Shape::Text(read) = &document.nth_leaf(1).unwrap().shape else {
+            panic!("文字のはず");
+        };
+        assert_eq!(read.content, "一行目\n\n  三行目 ");
+    }
+
+    #[test]
+    fn ほかのツールの複数行の文字を読む() {
+        // Inkscape 風: 行ごとの tspan が y か dy を持ち、あいだに改行と字下げがある。
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+             <text xml:space="preserve" style="font-size:10px">
+               <tspan x="10" y="20">first</tspan>
+               <tspan x="10" dy="12">second <tspan>part</tspan></tspan>
+             </text>
+           </svg>"##;
+        let document = from_svg(svg).expect("読み込めるはず");
+        let read = only_text(&document);
+        assert_eq!(read.content, "first\nsecond part");
+        assert_eq!(read.affine, Affine::translate((10.0, 20.0)));
     }
 
     #[test]

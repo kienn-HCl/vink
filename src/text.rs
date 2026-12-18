@@ -47,6 +47,8 @@ pub struct Layout {
     pub runs: Vec<GlyphRun>,
     /// 字の並ぶ範囲。x は 0 から送り幅の合計まで、y は1行目の上端 (負) から最後の行の下端まで。
     pub bounds: Rect,
+    /// 各行のベースラインの y。1行目が 0 で、下の行ほど大きい (改行のある文字)。
+    pub baselines: Vec<f64>,
 }
 
 /// 同じフォント・同じ大きさで続く字形の列。描画はこの単位で渡す。
@@ -135,9 +137,11 @@ impl Fonts {
 
         let mut runs = Vec::new();
         let mut bounds: Option<Rect> = None;
+        let mut baselines = Vec::new();
         let first_baseline = f64::from(layout.first_baseline().unwrap_or(0.0));
         for line in layout.lines() {
             let metrics = line.metrics();
+            baselines.push(f64::from(metrics.baseline) - first_baseline);
             let top = f64::from(metrics.block_min_coord) - first_baseline;
             let bottom = f64::from(metrics.block_max_coord) - first_baseline;
             let line_rect = Rect::new(0.0, top, f64::from(metrics.advance), bottom);
@@ -171,7 +175,14 @@ impl Fonts {
         let bounds = bounds
             .filter(|b| b.width() > 0.0)
             .unwrap_or_else(|| Rect::new(0.0, -size * 0.88, size * 0.5, size * 0.12));
-        Layout { runs, bounds }
+        if baselines.is_empty() {
+            baselines.push(0.0);
+        }
+        Layout {
+            runs,
+            bounds,
+            baselines,
+        }
     }
 
     fn families(&mut self) -> Arc<Vec<String>> {
@@ -202,6 +213,15 @@ fn fonts() -> std::sync::MutexGuard<'static, Fonts> {
 /// `content` を `family` の `size` で整形する。同じ組み合わせは2回目から覚えた結果を返す。
 pub fn layout(content: &str, family: &str, size: f64) -> Arc<Layout> {
     fonts().layout(content, family, size)
+}
+
+/// `content` を1行として並べたときの送り幅。空なら 0 (空の整形結果は打つ位置の目安の幅を持つため)。
+pub fn advance(content: &str, family: &str, size: f64) -> f64 {
+    if content.is_empty() {
+        0.0
+    } else {
+        layout(content, family, size).bounds.x1
+    }
 }
 
 /// 選べるファミリー名。同梱と OS のフォントを合わせ、名前の順に並べる。

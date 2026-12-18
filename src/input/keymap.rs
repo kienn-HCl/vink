@@ -255,6 +255,7 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("@", Bind::Simple(SimpleAction::MacroPlay)),
     // モード遷移
     ("i", Bind::Simple(SimpleAction::EnterMode(Mode::Draw))),
+    ("t", Bind::Simple(SimpleAction::EnterMode(Mode::Text))),
     ("o", Bind::Simple(SimpleAction::OpenLayer)),
     (":", Bind::Simple(SimpleAction::EnterMode(Mode::Command))),
     ("v", Bind::Simple(SimpleAction::VisualTouch)),

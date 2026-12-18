@@ -106,7 +106,15 @@ impl App {
             window.set_ime_allowed(allowed);
             self.ime_allowed = allowed;
         }
-        if allowed {
+        // 文字を打っているあいだは、候補窓を打つ位置のすぐ下に出す。
+        if let Some(caret) = self.editor.typing_caret() {
+            let at = self.editor.view.to_screen(caret);
+            let line = self.editor.text_size * self.editor.view.scale();
+            window.set_ime_cursor_area(
+                PhysicalPosition::new(at.x, at.y - line),
+                PhysicalSize::new(1.0, line * 1.3),
+            );
+        } else if allowed {
             let size = window.inner_size();
             let height = render::status_height(window.scale_factor());
             window.set_ime_cursor_area(
