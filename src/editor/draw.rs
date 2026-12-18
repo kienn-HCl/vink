@@ -1,7 +1,9 @@
 //! ドローモード (§4.2)。確定した点の列から図形を組み立てる。
 
 use super::*;
+use crate::document::Placement;
 use crate::history::HistoryMark;
+use kurbo::PathEl;
 
 /// ドローモード中だけ存在する状態 (§4.2、頂点方式)。
 ///
@@ -28,6 +30,30 @@ pub(super) struct DrawState {
     /// `i` (または `o`) を押したときの履歴の位置。`ESC` で、ここから後の編集を1つの
     /// undo 単位にまとめる (§4.2。vim の挿入と同じ)。
     pub(super) undo_mark: HistoryMark,
+    /// `a` で入った作図で、始点から続けて描いたパスを継ぎ足す既にあるパス (§4.2)。
+    /// 最初の確定で使い切る。`Enter` で区切ったあとや、始点を取り消したあとは無い。
+    extend: Option<Extend>,
+    /// `c` で入った作図で、消した図形の代わりに描くものの置き場所とスタイル (§4.2)。
+    /// `Enter` で区切っても引き継ぐ。
+    replace: Option<Replacement>,
+}
+
+/// `a` の継ぎ足し先。
+#[derive(Debug, Clone, Copy)]
+struct Extend {
+    id: ObjectId,
+    style: Style,
+}
+
+/// `c` で消した図形の居場所とスタイル。描いたものはここへ並べて入れる。
+#[derive(Debug, Clone, Copy)]
+struct Replacement {
+    parent: ObjectId,
+    /// 次に入れる位置 (親の中の位置)。入れるたびに進める。
+    index: usize,
+    /// 親の座標系からキャンバス座標への変換。
+    frame: Affine,
+    style: Style,
 }
 
 /// 2点を対角とする外接矩形から図形を作る。潰れているあいだは `None`。
@@ -57,7 +83,21 @@ impl DrawState {
             made: Vec::new(),
             open_layer: false,
             undo_mark,
+            extend: None,
+            replace: None,
         }
+    }
+
+    /// 始点から続けてパスとして確定した区間の点 (`a` の継ぎ足しに使う)。継ぎ足し先が
+    /// 無いか、まだ1区間もパスで確定していなければ `None`。
+    fn extension(&self) -> Option<&[Point]> {
+        self.extend?;
+        let n = self
+            .steps
+            .iter()
+            .take_while(|&&kind| kind == DrawKind::Path)
+            .count();
+        (n > 0).then(|| &self.points[..=n])
     }
 
     /// 直前に確定した点。ここからカーソルまでが次の候補になる。
@@ -69,41 +109,110 @@ impl DrawState {
     ///
     /// 続いたパスの区間は1本にまとめ、矩形や楕円はそこで区切って別の図形にする。
     fn shapes(&self) -> Vec<Shape> {
-        let mut shapes = Vec::new();
-        let mut polyline: Vec<Point> = self.points.first().copied().into_iter().collect();
-        let flush = |polyline: &mut Vec<Point>, shapes: &mut Vec<Shape>| {
-            if polyline.len() >= 2 {
-                let mut path = BezPath::new();
-                path.move_to(polyline[0]);
-                for point in &polyline[1..] {
-                    path.line_to(*point);
-                }
-                shapes.push(Shape::Path(path));
+        // 継ぎ足すぶんは新しい図形にしない。
+        let skip = self.extension().map_or(0, |points| points.len() - 1);
+        shapes_of(&self.points[skip..], &self.steps[skip..])
+    }
+
+    /// 次に確定するものを描くペン。`c` なら消した図形のスタイル。
+    fn pen(&self, default: Style) -> Style {
+        self.replace.map_or(default, |replace| replace.style)
+    }
+}
+
+/// 確定した点の列と各区間の種類から図形を組み立てる ([`DrawState::shapes`])。
+fn shapes_of(points: &[Point], steps: &[DrawKind]) -> Vec<Shape> {
+    let mut shapes = Vec::new();
+    let mut polyline: Vec<Point> = points.first().copied().into_iter().collect();
+    let flush = |polyline: &mut Vec<Point>, shapes: &mut Vec<Shape>| {
+        if polyline.len() >= 2 {
+            let mut path = BezPath::new();
+            path.move_to(polyline[0]);
+            for point in &polyline[1..] {
+                path.line_to(*point);
             }
-            polyline.clear();
-        };
-        for (i, kind) in self.steps.iter().enumerate() {
-            let (from, to) = (self.points[i], self.points[i + 1]);
-            match kind {
-                DrawKind::Path => polyline.push(to),
-                _ => {
-                    flush(&mut polyline, &mut shapes);
-                    if let Some(shape) = shape_between(*kind, from, to) {
-                        shapes.push(shape);
-                    }
-                    polyline.push(to);
+            shapes.push(Shape::Path(path));
+        }
+        polyline.clear();
+    };
+    for (i, kind) in steps.iter().enumerate() {
+        let (from, to) = (points[i], points[i + 1]);
+        match kind {
+            DrawKind::Path => polyline.push(to),
+            _ => {
+                flush(&mut polyline, &mut shapes);
+                if let Some(shape) = shape_between(*kind, from, to) {
+                    shapes.push(shape);
                 }
+                polyline.push(to);
             }
         }
-        flush(&mut polyline, &mut shapes);
-        shapes
     }
+    flush(&mut polyline, &mut shapes);
+    shapes
 }
 
 impl Editor {
     /// 確定済みの図形。まだドキュメントには入っていないので、描画だけする。
+    /// `a` で継ぎ足すぶんは含まない ([`Editor::drawing_pieces`])。
+    #[cfg(test)]
     pub fn drawing_shapes(&self) -> Vec<Shape> {
         self.draw().map(DrawState::shapes).unwrap_or_default()
+    }
+
+    /// 確定済みのものを、描くスタイルと組にして返す (描画用)。`a` で継ぎ足すぶんは継ぎ足し先の
+    /// スタイルで、`c` なら消した図形のスタイルで、ほかはペンで描く。
+    pub fn drawing_pieces(&self) -> Vec<(Shape, Style)> {
+        let Some(draw) = self.draw() else {
+            return Vec::new();
+        };
+        let mut pieces = Vec::new();
+        // 継ぎ足し先は描かずにおき (`extending_target`)、継ぎ足した姿をここで描く。
+        if let Some(extend) = draw.extend
+            && let Some(path) = self.extended_path(extend.id, draw.extension().unwrap_or(&[]))
+        {
+            pieces.push((Shape::Path(path), extend.style));
+        }
+        let pen = draw.pen(self.default_style);
+        pieces.extend(draw.shapes().into_iter().map(|shape| (shape, pen)));
+        pieces
+    }
+
+    /// `a` で継ぎ足しているあいだ、描かずにおく継ぎ足し先のパス。
+    pub fn extending_target(&self) -> Option<ObjectId> {
+        let id = self.draw()?.extend?.id;
+        self.document.contains(id).then_some(id)
+    }
+
+    /// 継ぎ足し先のパスに `points` (キャンバス座標。先頭は継ぎ足し先の末尾) の2点目以降を
+    /// 繋いだキャンバス座標のパス。
+    fn extended_path(&self, id: ObjectId, points: &[Point]) -> Option<BezPath> {
+        let leaf = self.document.leaf(id)?;
+        let Shape::Path(path) = &leaf.object.shape else {
+            return None;
+        };
+        let mut path = path.clone();
+        path.apply_affine(leaf.world());
+        for point in points.iter().skip(1) {
+            path.line_to(*point);
+        }
+        Some(path)
+    }
+
+    /// 候補を描くスタイル。`a` で始点から続けてパスを描いているあいだは継ぎ足し先のもの。
+    pub fn drawing_pen(&self) -> Style {
+        let Some(draw) = self.draw() else {
+            return self.default_style;
+        };
+        match draw.extend {
+            Some(extend)
+                if draw.kind == DrawKind::Path
+                    && draw.steps.iter().all(|&kind| kind == DrawKind::Path) =>
+            {
+                extend.style
+            }
+            _ => draw.pen(self.default_style),
+        }
     }
 
     /// うっすら出す候補 (直前の確定点からカーソルまで)。ドローモード中のみ。
@@ -150,6 +259,71 @@ impl Editor {
         self.state = ModeState::Draw(draw);
     }
 
+    /// `a` — 開いたパスの末尾から描き足す (§4.2)。カーソルを末尾へ移してドローモードに入り、
+    /// 末尾から続けてパスとして確定したぶんは同じパスに繋がる。
+    pub(super) fn start_extending(&mut self, id: ObjectId) -> RunResult {
+        let Some(leaf) = self.document.leaf(id) else {
+            return Err("no object under the cursor".into());
+        };
+        let Shape::Path(path) = &leaf.object.shape else {
+            return Err("a works on an open path or a text".into());
+        };
+        if matches!(path.elements().last(), Some(PathEl::ClosePath) | None) {
+            return Err("the path is closed".into());
+        }
+        let end = leaf.end_point();
+        let style = leaf.object.style;
+        self.consume_selection();
+        self.cursor = end;
+        let mut draw = DrawState::new(end, self.history.mark());
+        draw.extend = Some(Extend { id, style });
+        self.state = ModeState::Draw(draw);
+        DONE
+    }
+
+    /// `c` — 図形を消し、その始点から描き直す (§4.2)。描いたものは消した図形のスタイルで、
+    /// 消した図形の居場所 (重なり順とグループ) に入る。消すことから `ESC` までが1つの undo 単位。
+    pub(super) fn start_redrawing(&mut self, id: ObjectId) -> RunResult {
+        let Some(leaf) = self.document.leaf(id) else {
+            return Err("c works on a single path, shape or text".into());
+        };
+        if !matches!(
+            leaf.object.shape,
+            Shape::Path(_) | Shape::Rect(_) | Shape::Ellipse(_)
+        ) {
+            return Err("c works on a single path, shape or text".into());
+        }
+        let (Some((parent, index)), Some(frame)) =
+            (self.document.location(id), self.document.parent_world(id))
+        else {
+            return Err("no object under the cursor".into());
+        };
+        let start = leaf.anchor();
+        let style = leaf.object.style;
+        let node = Node::Object(leaf.object.clone());
+        let undo_mark = self.history.mark();
+        self.consume_selection();
+        // 消した図形の入っていたグループは、空になってもここでは消さない (描いたものを戻す先)。
+        self.history.push(
+            EditCommand::new(CommandKind::Delete(vec![Placement {
+                parent,
+                index,
+                node,
+            }])),
+            &mut self.document,
+        );
+        self.cursor = start;
+        let mut draw = DrawState::new(start, undo_mark);
+        draw.replace = Some(Replacement {
+            parent,
+            index,
+            frame,
+            style,
+        });
+        self.state = ModeState::Draw(draw);
+        DONE
+    }
+
     /// `P` `R` `E` — 次に確定するものの種類を変える。点は置かない。
     pub(super) fn set_draw_kind(&mut self, kind: DrawKind) {
         if let Some(draw) = self.draw_mut() {
@@ -194,6 +368,10 @@ impl Editor {
         };
         draw.points.pop();
         draw.steps.pop();
+        // 始点 (継ぎ足し先の末尾) まで消したら、打ち直した点からは継ぎ足さない。
+        if draw.points.is_empty() {
+            draw.extend = None;
+        }
     }
 
     /// 確定済みのぶんをドキュメントへ入れる。
@@ -213,9 +391,25 @@ impl Editor {
     /// 確定済みのぶんをドキュメントへ入れ、作ったオブジェクトの ID を返す。
     ///
     /// `o` で入った作図なら、最初に確定するときに今のレイヤーのすぐ上へ新しいレイヤーを作り、
-    /// そこへ入れる。レイヤーを作るのと最初の確定は同じ undo 単位。
+    /// そこへ入れる。レイヤーを作るのと最初の確定は同じ undo 単位。`a` で入った作図なら、
+    /// 始点から続けて描いたパスは新しく作らず継ぎ足し先へ繋ぐ (作ったものには数えない)。
+    /// `c` で入った作図なら、消した図形のスタイルで消した図形の居場所へ入れる。
     pub(super) fn commit_path(&mut self, draw: &mut DrawState) -> Vec<ObjectId> {
+        // 作図中に継ぎ足し先が消えていたら (設定ファイルの割り当てなど)、新しいパスにする。
+        if draw
+            .extend
+            .is_some_and(|extend| !self.document.contains(extend.id))
+        {
+            draw.extend = None;
+        }
+        if let Some(extend) = draw.extend
+            && let Some(points) = draw.extension()
+        {
+            let points = points.to_vec();
+            self.extend_path(extend.id, &points);
+        }
         let shapes = draw.shapes();
+        draw.extend = None;
         if shapes.is_empty() {
             return Vec::new();
         }
@@ -226,17 +420,63 @@ impl Editor {
                 &mut self.document,
             );
         }
+        let style = draw.pen(self.default_style);
         let nodes: Vec<Node> = shapes
             .into_iter()
-            .map(|shape| self.document.new_object(shape, self.default_style).into())
+            .map(|shape| self.document.new_object(shape, style).into())
             .collect();
         let ids = nodes.iter().map(Node::id).collect();
-        let placements = self.document.append_placements(nodes);
+        let placements = match &mut draw.replace {
+            // 消した図形の親がまだあれば、その居場所へ並べる。
+            Some(replace) if self.document.node(replace.parent).is_some() => {
+                let inverse = replace.frame.inverse();
+                let placements: Vec<Placement> = nodes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(offset, mut node)| {
+                        if inverse != Affine::IDENTITY {
+                            node.transform_by(inverse);
+                        }
+                        Placement {
+                            parent: replace.parent,
+                            index: replace.index + offset,
+                            node,
+                        }
+                    })
+                    .collect();
+                replace.index += placements.len();
+                placements
+            }
+            _ => self.document.append_placements(nodes),
+        };
         self.history.push(
             EditCommand::new(CommandKind::Insert(placements)),
             &mut self.document,
         );
         ids
+    }
+
+    /// 既にあるパスの末尾に `points` (キャンバス座標。先頭は継ぎ足し先の末尾) の2点目以降を
+    /// 線で繋ぐ。パスでなくなっていたり消えていたりすれば何もしない。
+    fn extend_path(&mut self, id: ObjectId, points: &[Point]) {
+        let Some(leaf) = self.document.leaf(id) else {
+            return;
+        };
+        let mut object = leaf.object.clone();
+        let Shape::Path(path) = &mut object.shape else {
+            return;
+        };
+        for point in points.iter().skip(1) {
+            path.line_to(leaf.to_local(*point));
+        }
+        let before = vec![Node::Object(leaf.object.clone())];
+        self.history.push(
+            EditCommand::new(CommandKind::Replace {
+                before,
+                after: vec![Node::Object(object)],
+            }),
+            &mut self.document,
+        );
     }
 
     /// `ESC` — 確定してノーマルモードへ戻る。未確定の候補は破棄する。
@@ -254,8 +494,24 @@ impl Editor {
         // 作図中に設定ファイルの割り当てから消されたものは数えない。
         made.retain(|&id| self.document.contains(id));
         if made.len() >= 2 {
-            // 作ったものは今のレイヤーの末尾に並んでいるので、レイヤーをまたぐことはない。
+            // 作ったものは1つの親 (今のレイヤーか、`c` で消した図形の親) に並んでいるので、
+            // 親をまたぐことはない。
             let _ = self.group_objects(&made);
+        }
+        // `c` で消したきり何も描かず、消した図形の入っていたグループが空になったら、グループも
+        // 消す (`d` で消したときと同じ姿にする)。
+        if let Some(replace) = draw.replace {
+            let is_layer = self
+                .document
+                .layers()
+                .any(|layer| layer.id == replace.parent);
+            if made.is_empty()
+                && !is_layer
+                && self.document.node(replace.parent).is_some()
+                && self.document.child_count(replace.parent) == 0
+            {
+                self.delete_at(&[replace.parent]);
+            }
         }
         self.history.end_group();
         self.history.squash_since(draw.undo_mark);
@@ -280,6 +536,7 @@ impl Editor {
             next.made = made;
             next.open_layer = draw.open_layer;
             next.undo_mark = draw.undo_mark;
+            next.replace = draw.replace;
         }
     }
 }

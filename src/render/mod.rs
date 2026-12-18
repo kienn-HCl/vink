@@ -297,10 +297,11 @@ impl Painter {
         // 木を辿り、祖先のグループの変換を重ねて描く。変形中の対象はプレビューの姿で
         // 返ってくる。ドキュメントは確定まで変わらない。
         // 既にある文字に打っているあいだは、その文字は打っている途中の姿で描く (draw_typing)。
-        let typing = editor.typing_target();
+        // `a` でパスを継ぎ足しているあいだも、そのパスは継ぎ足した姿で描く (作図中の確定済み)。
+        let hidden = [editor.typing_target(), editor.extending_target()];
         for leaf in editor.visible_leaves() {
             let object = leaf.object;
-            if typing == Some(object.id) {
+            if hidden.contains(&Some(object.id)) {
                 continue;
             }
             // グループの変換は剛体なので、線の太さは変わらない (§9)。
@@ -336,13 +337,13 @@ impl Painter {
             }
         }
         // 作図中の確定済みは、確定したときと同じスタイルで見せる。
-        for shape in editor.drawing_shapes() {
-            self.stroke_shape(frame, transform, &shape.to_path(), &editor.default_style);
+        for (shape, style) in editor.drawing_pieces() {
+            self.stroke_shape(frame, transform, &shape.to_path(), &style);
         }
         // うっすら出す候補。まだ確定していないので薄い色で描く。
         if let Some(shape) = editor.drawing_preview() {
             frame.stroke(
-                &Stroke::new(editor.default_style.stroke_width),
+                &Stroke::new(editor.drawing_pen().stroke_width),
                 transform,
                 self.theme.draw_preview,
                 &shape.to_path(),

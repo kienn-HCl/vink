@@ -149,7 +149,10 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   `cc`・ビジュアルの `c`) で空にして打ち直す。どちらも同じテキストモードに入り、`TypingState` が新しい文字か既にある文字か
   (`TypingTarget`) を持つ。打っているあいだは元の文字を描かず (`Editor::typing_target`)、`ESC` で本文だけを `Replace` で差し替える。
   ノーマルの `a` と目的語の `ag` がぶつかるので、オペレータの後ろでだけ引く表 (`OPERATOR_PENDING`) を分けた。
-  パスへの `a` `c` (§4.2) はまだで、文字でなければエラーにしている。
+- **M13 の続き (パスの `a` `c`)** — `a` を開いたパスに使うと末尾へ移ってドローモードに入り、末尾から続けてパスで
+  描いた区間を同じパスに繋ぐ (`DrawState` の `extend`。描いている途中は元のパスを描かず `Editor::drawing_pieces` が継ぎ足した姿を出す)。
+  `c` をパス・矩形・楕円に使うと消して始点から描き直し、描いたものは消した図形のスタイルで同じ居場所へ入る (`DrawState` の `replace`)。
+  入口は `typing.rs` の `start_appending` / `change` で、文字なら打つほう、そうでなければ `draw.rs` の `start_extending` / `start_redrawing` へ分かれる。
   まだ実装していないものは §1〜§6 の本文にマイルストーン番号を添えてある。
 
 ### モジュール構成
@@ -174,7 +177,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 | `src/editor/selection.rs` | 対象の決め方 (§3.2)。カーソル直下・通過ルール・ビジュアルの選択集合と `TargetPolicy` |
 | `src/editor/edit.rs` | オペレータ・ペースト・`.`・マクロ・undo とレジスタ (§4.1) |
 | `src/editor/transform.rs` | 変形 (§4.1 の `m` `s` `r` `S` `R`)。プレビューの重ね描きと確定 |
-| `src/editor/draw.rs` | ドローモード (§4.2) の作図状態と確定 |
+| `src/editor/draw.rs` | ドローモード (§4.2) の作図状態と確定。パスへの描き足し (`a`) と図形の描き直し (`c`) もここ |
 | `src/editor/typing.rs` | テキストモード (§4.6、M13) の打っている途中の文字と確定、既にある文字の書き換え (`a` `c`)、文字のペン |
 | `src/editor/ex.rs` | `:` コマンドの登録表 `EX_COMMANDS` と `:set` の設定の登録表、その処理 (§4.4) |
 | `src/editor/script.rs` | 設定ファイルと拡張 (§4.5)。Lua の状態 `Script`、`vink.*` の本体、ユーザー定義コマンドの実行、`:source` |

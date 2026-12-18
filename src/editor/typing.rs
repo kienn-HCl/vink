@@ -161,19 +161,40 @@ impl Editor {
         }
     }
 
-    /// `a` — カーソル直下の文字の末尾から打ち足す。
+    /// `a` — カーソル直下の文字の末尾から打ち足す。パスなら末尾から描き足す (§4.2)。
     pub(super) fn start_appending(&mut self) -> RunResult {
-        let id = self.resolve(TargetPolicy::UnderCursor)?;
-        self.edit_text(id[0], false)
+        let id = self.resolve(TargetPolicy::UnderCursor)?[0];
+        if !matches!(self.state, ModeState::Normal | ModeState::Visual(_)) {
+            return DONE;
+        }
+        if self.is_text(id) {
+            self.edit_text(id, false)
+        } else {
+            self.start_extending(id)
+        }
     }
 
-    /// `c` — 対象の文字を空にして打ち直す。今は文字1つだけを対象にできる。
+    /// `c` — 対象の文字を空にして打ち直す。パス・矩形・楕円なら消して描き直す (§4.2)。
+    /// 対象は1つだけ。
     pub(super) fn change(&mut self, targets: &[ObjectId]) -> RunResult {
         let targets = self.document.outermost(targets);
         let [id] = targets[..] else {
-            return Err("c works on a single text for now".into());
+            return Err("c works on a single path, shape or text".into());
         };
-        self.edit_text(id, true)
+        if !matches!(self.state, ModeState::Normal | ModeState::Visual(_)) {
+            return DONE;
+        }
+        if self.is_text(id) {
+            self.edit_text(id, true)
+        } else {
+            self.start_redrawing(id)
+        }
+    }
+
+    fn is_text(&self, id: ObjectId) -> bool {
+        self.document
+            .leaf(id)
+            .is_some_and(|leaf| matches!(leaf.object.shape, Shape::Text(_)))
     }
 
     /// 既にある文字に打ち始める。`clear` なら中身を空にしてから。文字でなければエラー。
