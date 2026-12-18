@@ -246,17 +246,20 @@ pub enum Display {
     Ruler,
     /// `zg` / `:set grid` — グリッド線。
     Grid,
+    /// `:set focus` — 今のレイヤーのほかを薄く描き、選択とオペレータを今のレイヤーに限る。
+    Focus,
 }
 
 impl Display {
     /// すべての表示の設定。`:set` が名前を引き、補完が候補を作るのに使う。
-    pub const ALL: [Display; 2] = [Display::Grid, Display::Ruler];
+    pub const ALL: [Display; 3] = [Display::Grid, Display::Ruler, Display::Focus];
 
     /// `:set` での名前。
     pub fn name(self) -> &'static str {
         match self {
             Self::Ruler => "ruler",
             Self::Grid => "grid",
+            Self::Focus => "focus",
         }
     }
 }

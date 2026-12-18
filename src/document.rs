@@ -998,6 +998,8 @@ impl World {
 #[derive(Debug, Clone, Copy)]
 pub struct Leaf<'a> {
     pub object: &'a Object,
+    /// 自分が入っているレイヤー。`:set focus` が今のレイヤーかどうかを見る (§4.4)。
+    layer: Option<ObjectId>,
     /// 自分の座標系からキャンバス座標への変換。祖先のグループの変換を重ねたもの。
     /// 同じグループの子は同じ値を共有し、グループに入るときに1回だけ求める (§9)。
     world: World,
@@ -1006,6 +1008,11 @@ pub struct Leaf<'a> {
 impl<'a> Leaf<'a> {
     pub fn id(&self) -> ObjectId {
         self.object.id
+    }
+
+    /// 自分が入っているレイヤー。
+    pub fn layer(&self) -> Option<ObjectId> {
+        self.layer
     }
 
     /// 自分の座標系からキャンバス座標への変換。
@@ -1076,6 +1083,10 @@ pub struct Leaves<'a> {
     outer: Vec<(std::slice::Iter<'a, Node>, World)>,
     /// 辿らないレイヤー。根から辿るときだけ効く。
     skip: LayerSkip,
+    /// いま辿っているレイヤー。根から辿るときはレイヤーに入るたびに変わる。
+    layer: Option<ObjectId>,
+    /// 根から辿っているか (根の直下に入ったらそれがレイヤー)。
+    from_root: bool,
 }
 
 /// 葉を辿るときに飛ばすレイヤー (§4.4 の `:layerhide` `:layerlock`)。
@@ -1104,8 +1115,11 @@ impl<'a> Leaves<'a> {
     #[cold]
     fn enter(&mut self, group: &'a Group) {
         // 根の直下 (レイヤー) だけを見る。グループを使わない文書でも、ここはレイヤーごとに1回。
-        if self.outer.is_empty() && self.skip.skips(group) {
-            return;
+        if self.outer.is_empty() && self.from_root {
+            if self.skip.skips(group) {
+                return;
+            }
+            self.layer = Some(group.id);
         }
         let inner = self.world.then(group.transform);
         let rest = std::mem::replace(&mut self.nodes, group.children.iter());
@@ -1137,6 +1151,7 @@ impl<'a> Iterator for Leaves<'a> {
                 Some(Node::Object(object)) => {
                     return Some(Leaf {
                         object,
+                        layer: self.layer,
                         world: self.world,
                     });
                 }
@@ -1337,6 +1352,8 @@ impl Document {
             world: World::IDENTITY,
             outer: Vec::new(),
             skip,
+            layer: None,
+            from_root: true,
         }
     }
 
@@ -1346,6 +1363,7 @@ impl Document {
         match &parent.children[index] {
             Node::Object(object) => Some(Leaf {
                 object,
+                layer: self.layer_of(id),
                 world: World::from_affine(world),
             }),
             Node::Group(_) => None,
@@ -1705,12 +1723,16 @@ impl Document {
                 world: World::from_affine(world),
                 outer: Vec::new(),
                 skip: LayerSkip::Nothing,
+                layer: self.layer_of(id),
+                from_root: false,
             },
             None => Leaves {
                 nodes: [].iter(),
                 world: World::IDENTITY,
                 outer: Vec::new(),
                 skip: LayerSkip::Nothing,
+                layer: None,
+                from_root: false,
             },
         }
     }

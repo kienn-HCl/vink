@@ -98,6 +98,16 @@ impl Frame {
         &self.pixmap
     }
 
+    /// ここから [`Frame::pop_layer`] までに積んだものを、まとめて `opacity` の不透明度で重ねる。
+    /// 重なった図形どうしは普段どおりに合成してから薄めるので、重なりが濃くならない。
+    pub fn push_opacity(&mut self, opacity: f32) {
+        self.context.push_opacity_layer(opacity);
+    }
+
+    pub fn pop_layer(&mut self) {
+        self.context.pop_layer();
+    }
+
     /// `shape` を `transform` で写して塗る。
     pub fn fill(&mut self, transform: Affine, color: Color, shape: &impl Shape) {
         self.context.set_transform(transform);

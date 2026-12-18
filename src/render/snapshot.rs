@@ -225,3 +225,13 @@ fn 下敷きの上に描く() {
     assert!(editor.document.background.is_some());
     assert_rendered("background", render_from(editor, ""));
 }
+
+/// `:set focus` (§4.4)。今のレイヤー (上) の外の塗った矩形と線を薄く描く。
+/// 塗りと輪郭が重なるところも一様に薄まる。今のレイヤーの楕円はそのままの濃さ。
+#[test]
+fn 今のレイヤーのほかを薄く描く() {
+    assert_snapshot(
+        "focus",
+        "iR8l5j<Space><Esc>:fill #88aaee<CR>i8l5j<Space><Esc>o3lE8l5j<Space><Esc>:fill #cc3333<CR>:set focus<CR>",
+    );
+}

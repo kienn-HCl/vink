@@ -533,6 +533,7 @@ impl Editor {
         let flag = match display {
             Display::Grid => &mut self.show_grid,
             Display::Ruler => &mut self.relative_ruler,
+            Display::Focus => &mut self.focus,
         };
         *flag = action.apply(*flag);
     }
