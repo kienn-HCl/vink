@@ -20,6 +20,8 @@ pub enum Mode {
     Command,
     /// キャンバスの上で文字を打つ (M13)。コマンドラインと同じく表を持たず、打鍵を字として受ける。
     Text,
+    /// パスの頂点と制御点を動かす (M14)。掴んだ点がカーソルに付いて動く。
+    Points,
 }
 
 impl Mode {
@@ -32,6 +34,7 @@ impl Mode {
             Self::Transform => "TRANSFORM",
             Self::Command => "COMMAND",
             Self::Text => "TEXT",
+            Self::Points => "POINTS",
         }
     }
 }

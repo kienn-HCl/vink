@@ -54,6 +54,8 @@ const HINT_PADDING: f64 = 2.0;
 /// ヒントが指す点の印の半径 (論理px)。外側の輪と内側の芯。
 const HINT_MARK_RADIUS: f64 = 3.0;
 const HINT_MARK_CORE: f64 = 1.5;
+/// 制御点の編集で、頂点と制御点に付ける印の大きさ (画面の px)。
+const POINT_MARK_RADIUS: f64 = 4.0;
 
 pub struct Theme {
     /// キャンバスの外側。
@@ -159,6 +161,7 @@ impl Painter {
 
         self.draw_canvas(frame, editor, view);
         self.draw_objects(frame, editor, view);
+        self.draw_point_edit(frame, editor, view, scale);
         // 文字を打っているあいだは十字のカーソルの代わりに打つ位置を出す。
         if editor.mode() == Mode::Text {
             self.draw_typing(frame, editor, view, scale);
@@ -298,7 +301,11 @@ impl Painter {
         // 返ってくる。ドキュメントは確定まで変わらない。
         // 既にある文字に打っているあいだは、その文字は打っている途中の姿で描く (draw_typing)。
         // `a` でパスを継ぎ足しているあいだも、そのパスは継ぎ足した姿で描く (作図中の確定済み)。
-        let hidden = [editor.typing_target(), editor.extending_target()];
+        let hidden = [
+            editor.typing_target(),
+            editor.extending_target(),
+            editor.point_edit_target(),
+        ];
         for leaf in editor.visible_leaves() {
             let object = leaf.object;
             if hidden.contains(&Some(object.id)) {
@@ -350,6 +357,39 @@ impl Painter {
             );
         }
         self.draw_selection(frame, editor, view);
+    }
+
+    /// 制御点の編集 (§4.7)。編集中の形を確定後と同じスタイルで描き、その上に頂点 (四角) と
+    /// 制御点 (丸) を、制御点から頂点への細い線で結んで重ねる。掴んでいる点は塗りで区別する。
+    fn draw_point_edit(&self, frame: &mut Frame, editor: &Editor, view: View, scale: f64) {
+        let Some(edit) = editor.point_edit_view() else {
+            return;
+        };
+        let transform = view.affine();
+        self.stroke_shape(frame, transform, &edit.path, &edit.style);
+        let color = self.theme.selection;
+        let radius = POINT_MARK_RADIUS * scale;
+        let thin = Stroke::new(scale);
+        for (handle, vertex) in &edit.handles {
+            let line = Line::new(view.to_screen(*vertex), view.to_screen(*handle));
+            frame.stroke(&thin, Affine::IDENTITY, color, &line);
+        }
+        let ring = Stroke::new(1.5 * scale);
+        for (handle, _) in &edit.handles {
+            let circle = Circle::new(view.to_screen(*handle), radius);
+            frame.fill(Affine::IDENTITY, self.theme.paper, &circle);
+            frame.stroke(&ring, Affine::IDENTITY, color, &circle);
+        }
+        for vertex in &edit.vertices {
+            let at = view.to_screen(*vertex);
+            let square = Rect::from_center_size(at, (radius * 2.0, radius * 2.0));
+            frame.fill(Affine::IDENTITY, self.theme.paper, &square);
+            frame.stroke(&ring, Affine::IDENTITY, color, &square);
+        }
+        if let Some(grabbed) = edit.grabbed {
+            let at = view.to_screen(grabbed);
+            frame.fill(Affine::IDENTITY, color, &Circle::new(at, radius + scale));
+        }
     }
 
     /// 選択オブジェクトのハイライト枠、`v` の軌跡、`<C-v>` の選択矩形 (§6, §4.3)。
@@ -664,6 +704,10 @@ impl Painter {
         }
         // 図形の作図中は、種類と今の大きさを同じ位置に出す。
         if let Some(label) = editor.draw_label() {
+            put(&format!(" {label}"), self.theme.status_mode);
+        }
+        // 制御点を掴んでいるあいだは、反対側を揃えるかどうか。
+        if let Some(label) = editor.point_edit_label() {
             put(&format!(" {label}"), self.theme.status_mode);
         }
 
