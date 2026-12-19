@@ -326,6 +326,9 @@ impl Editor {
         if matches!(path.elements().last(), Some(PathEl::ClosePath) | None) {
             return Err("the path is closed".into());
         }
+        // 途中で `R` `E` に変えたものや `Enter` の先は `i` と同じく今のレイヤーへ入るので、
+        // `i` と同じく今のレイヤーが隠れているかロックされていれば入らない (§4.2)。
+        self.ensure_layer_editable(self.document.active_layer())?;
         let end = leaf.end_point();
         let style = leaf.object.style;
         self.consume_selection();
