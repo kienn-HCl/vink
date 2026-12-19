@@ -5573,6 +5573,53 @@ mod layer_ops_tests {
     }
 
     #[test]
+    fn 今のレイヤーが使えなければパスへのaもiと同じく断る() {
+        // R や Enter の先は今のレイヤーへ入るので、別のレイヤーのパスでも入らない。
+        for (command, expected) in [
+            (":layerlock<CR>", "layer is locked: layer1"),
+            (":layerhide<CR>", "layer is hidden: layer1"),
+        ] {
+            let mut editor = two_layers();
+            feed(&mut editor, command);
+            feed(&mut editor, "a");
+            assert_eq!(message(&editor), Some(expected), "{command}");
+            assert_eq!(editor.mode(), Mode::Normal, "{command}");
+            feed(&mut editor, "R2l2j<Space><Esc>");
+            assert_eq!(
+                layers(&editor),
+                named(&[("layer0", 1), ("layer1", 1)]),
+                "{command}"
+            );
+        }
+        // 使えるレイヤーへ移れば描き足せる。
+        let mut editor = two_layers();
+        feed(&mut editor, ":layerlock<CR>:layer 1<CR>a");
+        assert_eq!(editor.mode(), Mode::Draw);
+        feed(&mut editor, "2j<Space><Esc>");
+        assert_eq!(layers(&editor), named(&[("layer0", 1), ("layer1", 1)]));
+    }
+
+    #[test]
+    fn 今のレイヤーが使えなくても文字のaとパスのcは元の居場所で効く() {
+        let mut editor = two_layers();
+        // layer0 に文字を置いてから、今のレイヤー (layer1) をロックする。
+        editor.cursor = Point::new(200.0, 120.0);
+        feed(
+            &mut editor,
+            ":layer 1<CR>:text ab<CR>:layer 2<CR>:layerlock<CR>",
+        );
+        editor.cursor = Point::new(204.0, 116.0);
+        feed(&mut editor, "a");
+        assert_eq!(editor.mode(), Mode::Text);
+        feed(&mut editor, "c<Esc>");
+        assert_eq!(layers(&editor), named(&[("layer0", 2), ("layer1", 1)]));
+        // c は消した図形の居場所へ描き直す。
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "cc3j<Space><Esc>");
+        assert_eq!(layers(&editor), named(&[("layer0", 2), ("layer1", 1)]));
+    }
+
+    #[test]
     fn 表示とロックはsvgに残り読み直しても戻る() {
         let mut editor = two_layers();
         feed(&mut editor, ":layerhide 1<CR>:layerlock 2<CR>");
