@@ -68,6 +68,11 @@ impl Editor {
         target: Target,
         count: u32,
     ) -> RunResult {
+        // `al` はカウントを取らない (§4.1)。黙って無視すると `2ag` の癖で押し間違いに
+        // 気づけないのでエラーにする。何も変えずに返す。
+        if target == Target::Layer && count > 1 {
+            return Err("count is not allowed with al".into());
+        }
         let targets = self.resolve_target(target)?;
         // `c` は打ち直すテキストモードに入るので、選択の消費もそちらで行う。打った文字は
         // `.` で繰り返さない (§4.6)。
@@ -328,7 +333,24 @@ impl Editor {
     }
 
     /// レジスタ名の打鍵を受け取る。
+    ///
+    /// `"` の枠名待ち (名前つき選択) は、ESC で取り消せる (§4.3)。ビジュアルならその場で
+    /// 選択を覚え、ノーマルならさらに `v` を待つ (`"<reg>v` で復元 / §4.1)。
     pub(super) fn take_register_name(&mut self, awaiting: AwaitingRegister, key: Key) -> RunResult {
+        let esc = key.code == KeyCode::Esc && !key.ctrl;
+        if let AwaitingRegister::SelectionRestore { register } = awaiting {
+            // `"<reg>` の直後は `v` だけを受け付ける。
+            if esc {
+                return DONE;
+            }
+            if key == Key::char('v') {
+                return self.restore_named_selection(register);
+            }
+            return Err(format!("\"{register}\" must be followed by v").into());
+        }
+        if esc && awaiting == AwaitingRegister::Selection {
+            return DONE;
+        }
         let Some(register) = key.register_name() else {
             return Err("register must be a letter or digit".into());
         };
@@ -339,6 +361,18 @@ impl Editor {
                 DONE
             }
             AwaitingRegister::Play { count } => self.run(Action::PlayMacro { register, count }),
+            AwaitingRegister::Selection => {
+                if self.mode() == Mode::Visual {
+                    self.store_selection(register)
+                } else {
+                    self.pending =
+                        Some(PendingInput::Register(AwaitingRegister::SelectionRestore {
+                            register,
+                        }));
+                    DONE
+                }
+            }
+            AwaitingRegister::SelectionRestore { .. } => unreachable!("上で扱った"),
         }
     }
 

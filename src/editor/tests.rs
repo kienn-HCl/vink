@@ -7400,3 +7400,704 @@ mod segment_tests {
         assert_eq!(kinds(&only_path(&editor)), "MLLLZ");
     }
 }
+
+mod layer_object_tests {
+    //! `al` (§4.1、§4.3): レイヤーの葉すべてを指す目的語と、ビジュアルでの選択。
+    use super::basics::feed;
+    use super::*;
+
+    fn message(editor: &Editor) -> Option<&str> {
+        editor.message().map(|m| m.text.as_str())
+    }
+
+    fn leaf_ys(editor: &Editor) -> Vec<f64> {
+        editor
+            .document
+            .leaves()
+            .map(|leaf| leaf.bounding_box().y0)
+            .collect()
+    }
+
+    /// layer0 = グループ [線 (96,96), 線 (96,112)] と 線 (96,128)、
+    /// layer1 = 線 (96,304) と 線 (96,320)。今のレイヤーはいちばん上の layer1、
+    /// カーソルは layer0 の線の始点。
+    fn two_layers() -> Editor {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="layer0">
+            <g><path d="M96,96 L112,96"/><path d="M96,112 L112,112"/></g>
+            <path d="M96,128 L112,128"/>
+          </g>
+          <g id="layer1">
+            <path d="M96,304 L112,304"/>
+            <path d="M96,320 L112,320"/>
+          </g>
+        </svg>"##;
+        Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(96.0, 112.0),
+            ..Editor::default()
+        }
+    }
+
+    #[test]
+    fn dalはレイヤーの葉を消すがレイヤーは残す() {
+        let mut editor = two_layers();
+        feed(&mut editor, "dal");
+        // layer0 の葉 (96, 112, 128) が消え、layer1 はそのまま。グループも空なので消える。
+        assert_eq!(leaf_ys(&editor), vec![304.0, 320.0]);
+        // レイヤーの箱は指さない (§4.1)。削除は `:` コマンドのまま。
+        assert_eq!(editor.document.layers().count(), 2);
+        let bottom = editor.document.layers().next().unwrap().id;
+        assert_eq!(editor.document.leaves_in(bottom).count(), 0);
+        // undo で1回で戻る。
+        feed(&mut editor, "u");
+        assert_eq!(leaf_ys(&editor), vec![96.0, 112.0, 128.0, 304.0, 320.0]);
+    }
+
+    #[test]
+    fn alは今のレイヤーではなくカーソル直下のレイヤーを指す() {
+        // 今のレイヤーは layer1 だが、カーソルが layer0 の上にあるので layer0 が対象。
+        let mut editor = two_layers();
+        assert_eq!(
+            editor.document.active_layer(),
+            editor.document.layers().nth(1).unwrap().id
+        );
+        feed(&mut editor, "yal");
+        assert_eq!(message(&editor), Some("yanked 3 object(s)"));
+        editor.cursor = Point::new(96.0, 400.0);
+        feed(&mut editor, "p");
+        // 貼るのは今のレイヤー (layer1) へ。3本とも (96,112) からの相対配置で着く。
+        assert_eq!(
+            leaf_ys(&editor),
+            vec![96.0, 112.0, 128.0, 304.0, 320.0, 384.0, 400.0, 416.0]
+        );
+    }
+
+    #[test]
+    fn alの重なり順は同じ親の中で動く() {
+        // レイヤーの直下が [線128, グループ] の順。`>al` は葉をまとめて動かすので、
+        // 葉どうしの前後は変わらず、線128だけがグループの上へ越せる。
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="layer0">
+            <path d="M96,128 L112,128"/>
+            <g><path d="M96,96 L112,96"/><path d="M96,112 L112,112"/></g>
+          </g>
+        </svg>"##;
+        let mut editor = Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(96.0, 96.0),
+            ..Editor::default()
+        };
+        assert_eq!(leaf_ys(&editor), vec![128.0, 96.0, 112.0]);
+        feed(&mut editor, ">al");
+        assert_eq!(leaf_ys(&editor), vec![96.0, 112.0, 128.0]);
+        // 逆向き (`<al`) は元の並びへ戻す。
+        feed(&mut editor, "<lt>al");
+        assert_eq!(leaf_ys(&editor), vec![128.0, 96.0, 112.0]);
+        // 葉どうしは追い越さないので、これ以上は動かない。
+        feed(&mut editor, "<lt>al");
+        assert_eq!(message(&editor), Some("already at the back"));
+        assert_eq!(leaf_ys(&editor), vec![128.0, 96.0, 112.0]);
+    }
+
+    #[test]
+    fn alのカウントはエラーになる() {
+        let mut editor = two_layers();
+        let before = leaf_ys(&editor);
+        feed(&mut editor, "d2al");
+        assert_eq!(message(&editor), Some("count is not allowed with al"));
+        assert_eq!(leaf_ys(&editor), before, "何も変えていない");
+        // 前置でも同じ。
+        feed(&mut editor, "2dal");
+        assert_eq!(message(&editor), Some("count is not allowed with al"));
+        assert_eq!(leaf_ys(&editor), before);
+        // ビジュアルでも。
+        feed(&mut editor, "v2al");
+        assert_eq!(message(&editor), Some("count is not allowed with al"));
+        assert_eq!(editor.mode(), Mode::Visual, "ビジュアルのまま残る");
+        assert_eq!(editor.selection().len(), 1, "選択も変えない");
+    }
+
+    #[test]
+    fn カーソル直下に何も無ければalはエラー() {
+        let mut editor = two_layers();
+        editor.cursor = Point::new(400.0, 400.0);
+        feed(&mut editor, "dal");
+        assert_eq!(message(&editor), Some("no object under the cursor"));
+        assert_eq!(leaf_ys(&editor).len(), 5);
+        feed(&mut editor, "val");
+        assert_eq!(message(&editor), Some("no object under the cursor"));
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert!(editor.selection().is_empty(), "選択は変えない");
+    }
+
+    #[test]
+    fn ビジュアルのalはレイヤーの葉すべてに置き換える() {
+        let mut editor = two_layers();
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v");
+        assert_eq!(editor.selection().len(), 1);
+        feed(&mut editor, "al");
+        assert_eq!(editor.selection().len(), 3, "グループの中の葉も入る");
+        assert_eq!(editor.mode(), Mode::Visual);
+        // 置き換えた選択にそのままオペレータが効く。
+        feed(&mut editor, "d");
+        assert_eq!(leaf_ys(&editor), vec![304.0, 320.0]);
+    }
+
+    #[test]
+    fn focusのあいだは今のレイヤーの外をalで指さない() {
+        let mut editor = two_layers();
+        feed(&mut editor, ":set focus<CR>");
+        // 今のレイヤーは layer1。カーソルは layer0 の上なので見つからない。
+        feed(&mut editor, "dal");
+        assert_eq!(message(&editor), Some("no object under the cursor"));
+        assert_eq!(leaf_ys(&editor).len(), 5);
+        // 今のレイヤーの上なら、そのレイヤーの葉すべてを指す。
+        editor.cursor = Point::new(96.0, 304.0);
+        feed(&mut editor, "dal");
+        assert_eq!(leaf_ys(&editor), vec![96.0, 112.0, 128.0]);
+    }
+
+    #[test]
+    fn 隠したレイヤーの上ではalはエラー() {
+        let mut editor = two_layers();
+        feed(&mut editor, ":layerhide 1<CR>");
+        feed(&mut editor, "dal");
+        assert_eq!(message(&editor), Some("no object under the cursor"));
+        let bottom = editor.document.layers().next().unwrap().id;
+        assert_eq!(editor.document.leaves_in(bottom).count(), 3, "消えていない");
+    }
+
+    #[test]
+    fn calは対象が1つでなければエラー() {
+        let mut editor = two_layers();
+        feed(&mut editor, "cal");
+        assert_eq!(
+            message(&editor),
+            Some("c works on a single path, shape or text")
+        );
+        assert_eq!(leaf_ys(&editor).len(), 5);
+        // 葉が1つだけのレイヤーなら、消して描き直しに入る。
+        let mut editor = basics::editor_at(96.0, 96.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "cal");
+        assert_eq!(editor.mode(), Mode::Draw);
+        // 何も描かずに抜ければ文字・図形は消えたまま。
+        feed(&mut editor, "<Esc>");
+        assert_eq!(editor.document.leaf_count(), 0);
+    }
+}
+
+mod named_selection_tests {
+    //! 名前つき選択 (§4.1、§4.3): `"<reg>` で覚え、`"<reg>v` で戻す。
+    use super::basics::feed;
+    use super::*;
+
+    fn message(editor: &Editor) -> Option<&str> {
+        editor.message().map(|m| m.text.as_str())
+    }
+
+    fn ids(editor: &Editor) -> Vec<ObjectId> {
+        editor.document.leaves().map(|leaf| leaf.id()).collect()
+    }
+
+    /// y = 96, 128, 160 に3本の線。カーソルは (96,96)。
+    fn three_lines() -> Editor {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="layer0">
+            <path d="M96,96 L112,96"/><path d="M96,128 L112,128"/><path d="M96,160 L112,160"/>
+          </g>
+        </svg>"##;
+        Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(96.0, 96.0),
+            ..Editor::default()
+        }
+    }
+
+    #[test]
+    fn 選択を名前つきの枠へ覚えて戻す() {
+        let mut editor = three_lines();
+        feed(&mut editor, "v4j");
+        assert_eq!(editor.selection(), &ids(&editor)[..2]);
+        feed(&mut editor, "\"a");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(message(&editor), Some("stored selection \"a\""));
+        // 選択が消えてから戻す。
+        feed(&mut editor, "\"av");
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection(), &ids(&editor)[..2]);
+        assert!(editor.visual_rect().is_none(), "通過式 (Touch) で戻す");
+        feed(&mut editor, "d");
+        assert_eq!(ids(&editor).len(), 1);
+    }
+
+    #[test]
+    fn 枠は複数持てgvの枠とは別に残る() {
+        let mut editor = three_lines();
+        feed(&mut editor, "v4j\"a");
+        // gv は消費した選択をそのまま戻す。
+        feed(&mut editor, "gv");
+        assert_eq!(editor.selection(), &ids(&editor)[..2]);
+        feed(&mut editor, "<Esc>4jv\"b");
+        assert_eq!(editor.mode(), Mode::Normal, "覚えるとノーマルへ戻る");
+        feed(&mut editor, "gv");
+        assert_eq!(
+            editor.selection(),
+            &ids(&editor)[2..],
+            "gv は最後に消費した選択"
+        );
+        feed(&mut editor, "<Esc>\"av");
+        assert_eq!(editor.selection(), &ids(&editor)[..2], "枠 a は残る");
+        feed(&mut editor, "<Esc>\"bv");
+        assert_eq!(editor.selection(), &ids(&editor)[2..], "枠 b も残る");
+    }
+
+    #[test]
+    fn 空の選択を覚えようとするとエラー() {
+        let mut editor = three_lines();
+        editor.cursor = Point::new(400.0, 400.0);
+        feed(&mut editor, "v");
+        assert!(editor.selection().is_empty());
+        feed(&mut editor, "\"a");
+        assert_eq!(message(&editor), Some("nothing selected"));
+        assert_eq!(editor.mode(), Mode::Visual, "ビジュアルのまま残る");
+        // 枠は作られない。
+        feed(&mut editor, "<Esc>\"av");
+        assert_eq!(message(&editor), Some("no selection in \"a\""));
+    }
+
+    #[test]
+    fn 無い枠を戻すとエラー() {
+        let mut editor = three_lines();
+        feed(&mut editor, "\"zv");
+        assert_eq!(message(&editor), Some("no selection in \"z\""));
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn 覚えたものが消えたらその分は戻さない() {
+        let mut editor = three_lines();
+        feed(&mut editor, "v4j\"a");
+        // 1つ消す。
+        editor.cursor = Point::new(96.0, 128.0);
+        feed(&mut editor, "x");
+        feed(&mut editor, "\"av");
+        assert_eq!(editor.selection(), &ids(&editor)[..1], "消えた分は落とす");
+        // 残りも消えればエラー。
+        feed(&mut editor, "<Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "x");
+        feed(&mut editor, "\"av");
+        assert_eq!(message(&editor), Some("selection \"a\" is gone"));
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn 枠名の入力はescで取り消せる() {
+        let mut editor = three_lines();
+        feed(&mut editor, "\"");
+        assert_eq!(editor.pending_display(), "\"");
+        feed(&mut editor, "a");
+        assert_eq!(editor.pending_display(), "\"a");
+        feed(&mut editor, "<Esc>");
+        assert_eq!(editor.pending_display(), "");
+        // 取り消したあとは普通に動く。
+        feed(&mut editor, "2j");
+        assert_eq!(editor.cursor(), Point::new(96.0, 112.0));
+        // 枠の直後 (v を待っている間) の esc も取り消しになる。
+        feed(&mut editor, "\"a<Esc>");
+        assert_eq!(editor.pending_display(), "");
+        feed(&mut editor, "\"av");
+        assert_eq!(message(&editor), Some("no selection in \"a\""));
+        // ビジュアルでの枠名待ちも取り消せる。
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v4j\"");
+        feed(&mut editor, "<Esc>");
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection().len(), 2);
+    }
+
+    #[test]
+    fn 枠名は英数字1文字で次はvだけ() {
+        let mut editor = three_lines();
+        feed(&mut editor, "v4j\",");
+        assert_eq!(message(&editor), Some("register must be a letter or digit"));
+        assert_eq!(editor.mode(), Mode::Visual);
+        feed(&mut editor, "<Esc>\"-");
+        assert_eq!(message(&editor), Some("register must be a letter or digit"));
+        // 枠名の次は `v` だけ。ほかのキーはエラー。
+        feed(&mut editor, "v4j\"a<Esc>");
+        feed(&mut editor, "\"ax");
+        assert_eq!(message(&editor), Some("\"a\" must be followed by v"));
+        assert_eq!(editor.mode(), Mode::Normal);
+        // 数字も枠名になる (マクロのレジスタと同じ規則)。
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "v4j\"1<Esc>\"1v");
+        assert_eq!(editor.selection().len(), 2);
+    }
+
+    #[test]
+    fn focusのあいだは今のレイヤーの外を戻さない() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="layer0"><path d="M96,96 L112,96"/></g>
+          <g id="layer1"><path d="M96,304 L112,304"/></g>
+        </svg>"##;
+        let mut editor = Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(88.0, 88.0),
+            ..Editor::default()
+        };
+        // 矩形選択で両方のレイヤーの線を囲んで覚える。
+        feed(&mut editor, "<C-v>4l28j");
+        assert_eq!(editor.selection().len(), 2);
+        feed(&mut editor, "\"a");
+        // 今のレイヤーは layer1 (読み込みで最も上が今のレイヤーになる)。
+        feed(&mut editor, ":set focus<CR>");
+        feed(&mut editor, "\"av");
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection().len(), 1, "layer1 の線だけ残る");
+        let layer1 = editor.document.layers().nth(1).unwrap().id;
+        let expected: Vec<ObjectId> = editor
+            .document
+            .leaves_in(layer1)
+            .map(|leaf| leaf.id())
+            .collect();
+        assert_eq!(editor.selection(), expected.as_slice());
+    }
+
+    #[test]
+    fn 枠はドキュメントにも履歴にも入らない() {
+        let mut editor = three_lines();
+        feed(&mut editor, "v4j\"a");
+        assert!(!editor.is_modified(), "履歴に積まないので未保存にならない");
+        // undo しても枠は残る (履歴の外にある)。
+        feed(&mut editor, "u");
+        assert_eq!(message(&editor), Some("already at oldest change"));
+        feed(&mut editor, "\"av");
+        assert_eq!(editor.selection().len(), 2);
+        // 保存した SVG にも出ない。
+        let svg = crate::svg::to_svg(&editor.document);
+        assert!(!svg.contains("selection"), "{svg}");
+    }
+
+    #[test]
+    fn 名前つき選択はマクロに録って再生できる() {
+        let mut editor = three_lines();
+        feed(&mut editor, "v4j\"a");
+        // 録画しながら実行される: 枠を戻して2本消す。
+        feed(&mut editor, "qz\"avdq");
+        assert_eq!(ids(&editor).len(), 1);
+        feed(&mut editor, "u");
+        assert_eq!(ids(&editor).len(), 3);
+        // 再生でも同じく枠を戻して消す。
+        feed(&mut editor, "@z");
+        assert_eq!(ids(&editor).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+    use crate::editor::popup::{default_palette, hex_color};
+    use crate::input::key::Key;
+
+    fn feed(editor: &mut Editor, keys: &str) {
+        for key in Key::parse_seq(keys).unwrap() {
+            editor.feed_key(key);
+        }
+    }
+
+    fn draw_line(editor: &mut Editor) {
+        feed(editor, "i2l<Space><Esc>");
+    }
+
+    fn two_lines(editor: &mut Editor) {
+        feed(editor, "i2l<Space><Esc>4j2h");
+        feed(editor, "i2l<Space><Esc>");
+    }
+
+    fn popup(editor: &Editor) -> &Popup {
+        editor.popup().expect("ポップアップが開いていない")
+    }
+
+    fn title(editor: &Editor) -> &str {
+        popup(editor).title.as_deref().expect("題が無い")
+    }
+
+    fn error_text(editor: &Editor) -> String {
+        let message = editor.message().expect("エラーが出ていない");
+        assert!(message.is_error, "エラーではない: {}", message.text);
+        message.text.clone()
+    }
+
+    /// 選択の枠の位置から、何番目の色を選んでいるか。
+    fn selected_index(editor: &Editor) -> usize {
+        let (x, y) = popup(editor)
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::Frame { x, y, .. } => Some((*x, *y)),
+                _ => None,
+            })
+            .expect("選択の枠が無い");
+        let step = 26.0;
+        let col = ((x + 1.0) / step).round() as usize;
+        let row = ((y + 1.0) / step).round() as usize;
+        row * 8 + col
+    }
+
+    #[test]
+    fn 既定の色表は灰8色と彩度の高い24色を8列4行に並べる() {
+        let mut editor = Editor::default();
+        draw_line(&mut editor);
+        feed(&mut editor, ":fill<CR>");
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        let popup = popup(&editor);
+        assert_eq!(popup.title.as_deref(), Some("#000000"));
+        assert_eq!(popup.commands.len(), 33, "32色と選択の枠");
+        let swatches: Vec<(f64, f64, Color)> = popup
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::Swatch { x, y, color, .. } => Some((*x, *y, *color)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(swatches.len(), 32);
+        for (index, &(x, y, _)) in swatches.iter().enumerate() {
+            let (col, row) = (index % 8, index / 8);
+            assert_eq!(x, col as f64 * 26.0);
+            assert_eq!(y, row as f64 * 26.0);
+        }
+        let c = |color: Color| color.to_rgba8();
+        for &(_, _, color) in &swatches[..8] {
+            let c = c(color);
+            assert_eq!((c.r, c.g, c.b), (c.r, c.r, c.r), "灰である");
+        }
+        for &(_, _, color) in &swatches[8..] {
+            let c = c(color);
+            let max = c.r.max(c.g).max(c.b);
+            let min = c.r.min(c.g).min(c.b);
+            assert!(max - min > 100, "彩度が高い: {c:?}");
+        }
+        assert_eq!(selected_index(&editor), 0);
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert!(!editor.accepts_text());
+    }
+
+    #[test]
+    fn 色選択はhjklと矢印で端で止まり題が変わる() {
+        let mut editor = Editor::default();
+        draw_line(&mut editor);
+        feed(&mut editor, ":fill<CR>");
+        let palette = default_palette();
+        assert_eq!(title(&editor), hex_color(palette[0]));
+        for keys in ["h", "k"] {
+            feed(&mut editor, keys);
+            assert_eq!(selected_index(&editor), 0, "{keys}");
+        }
+        feed(&mut editor, "l");
+        assert_eq!(selected_index(&editor), 1);
+        assert_eq!(title(&editor), hex_color(palette[1]));
+        feed(&mut editor, "j");
+        assert_eq!(selected_index(&editor), 9);
+        assert_eq!(title(&editor), hex_color(palette[9]));
+        feed(&mut editor, "l<Right><Down><Left><Up>");
+        assert_eq!(selected_index(&editor), 10);
+        // 右端で止まる。
+        feed(&mut editor, "lllll");
+        assert_eq!(selected_index(&editor), 15);
+        feed(&mut editor, "l");
+        assert_eq!(selected_index(&editor), 15);
+        // 下端で止まる。
+        feed(&mut editor, "jj");
+        assert_eq!(selected_index(&editor), 31);
+        feed(&mut editor, "j");
+        assert_eq!(selected_index(&editor), 31);
+        assert_eq!(title(&editor), hex_color(palette[31]));
+        // 上端で止まる。
+        feed(&mut editor, "kkkkk");
+        assert_eq!(selected_index(&editor), 7);
+        feed(&mut editor, "k");
+        assert_eq!(selected_index(&editor), 7);
+    }
+
+    #[test]
+    fn 色選択で確定すると塗りが変わりundoで戻る() {
+        let mut editor = Editor::default();
+        draw_line(&mut editor);
+        feed(&mut editor, ":fill<CR>");
+        feed(&mut editor, "lllll<CR>");
+        assert!(editor.popup().is_none());
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        let palette = default_palette();
+        assert_eq!(
+            editor.document.nth_leaf(0).unwrap().style.fill,
+            Some(palette[5])
+        );
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.nth_leaf(0).unwrap().style.fill, None);
+    }
+
+    #[test]
+    fn 色選択の確定はビジュアルの選択を消費し取り消しは保つ() {
+        let mut editor = Editor::default();
+        two_lines(&mut editor);
+        feed(&mut editor, "v4k");
+        assert_eq!(editor.selection().len(), 2);
+        feed(&mut editor, ":fill<CR>");
+        assert!(editor.popup().is_some());
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection().len(), 2, "開いているあいだは選択を保つ");
+        feed(&mut editor, "<Esc>");
+        assert!(editor.popup().is_none());
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        assert_eq!(editor.mode(), Mode::Visual, "取り消すとビジュアルへ戻る");
+        assert_eq!(editor.selection().len(), 2);
+        assert_eq!(fills(&editor), [None, None]);
+
+        feed(&mut editor, ":fill<CR>");
+        feed(&mut editor, "lll<CR>");
+        assert!(editor.popup().is_none());
+        assert_eq!(editor.mode(), Mode::Normal, "確定で選択を消費する");
+        assert!(editor.selection().is_empty());
+        let palette = default_palette();
+        assert_eq!(fills(&editor), [Some(palette[3]), Some(palette[3])]);
+        feed(&mut editor, "u");
+        assert_eq!(fills(&editor), [None, None], "1回の undo で戻る");
+    }
+
+    fn fills(editor: &Editor) -> Vec<Option<Color>> {
+        editor.document.objects().map(|o| o.style.fill).collect()
+    }
+
+    #[test]
+    fn 色選択で確定した塗りはドットで繰り返せる() {
+        let mut editor = Editor::default();
+        two_lines(&mut editor);
+        // カーソルは2本目の終点にいる。
+        feed(&mut editor, ":fill<CR>");
+        feed(&mut editor, "llll<CR>");
+        let palette = default_palette();
+        assert_eq!(fills(&editor), [None, Some(palette[4])]);
+        feed(&mut editor, "4k.");
+        assert_eq!(fills(&editor), [Some(palette[4]), Some(palette[4])]);
+    }
+
+    #[test]
+    fn 色選択を開いて取り消してもドットの対象は変わらない() {
+        let mut editor = Editor::default();
+        draw_line(&mut editor);
+        feed(&mut editor, ":fill #00ff00<CR>");
+        feed(&mut editor, ":fill<CR>");
+        feed(&mut editor, "<Esc>");
+        assert!(editor.popup().is_none());
+        feed(&mut editor, ".");
+        assert!(editor.popup().is_none(), "`.` は窓を開かない");
+        assert_eq!(
+            editor.document.nth_leaf(0).unwrap().style.fill,
+            Some(Color::from_rgb8(0, 255, 0))
+        );
+
+        // 前の編集が無ければ、`.` はエラーのまま。
+        let mut editor = Editor::default();
+        draw_line(&mut editor);
+        feed(&mut editor, ":fill<CR><Esc>.");
+        assert_eq!(error_text(&editor), "nothing to repeat");
+    }
+
+    #[test]
+    fn 対象がなければfillとstrokeは窓を開かずエラー() {
+        let mut editor = Editor::default();
+        for command in [":fill<CR>", ":stroke<CR>"] {
+            feed(&mut editor, command);
+            assert_eq!(error_text(&editor), "no object under the cursor");
+            assert!(editor.popup().is_none(), "{command}");
+        }
+        assert_eq!(editor.default_style, Style::default());
+
+        // ビジュアルで選択が空なら、選択のエラーのまま。
+        let mut editor = Editor::default();
+        draw_line(&mut editor);
+        feed(&mut editor, "20jv:fill<CR>");
+        assert_eq!(error_text(&editor), "nothing selected");
+        assert!(editor.popup().is_none());
+        assert_eq!(editor.mode(), Mode::Visual);
+    }
+
+    #[test]
+    fn strokeの色選択は色だけを変え幅は保つ() {
+        let mut editor = Editor::default();
+        draw_line(&mut editor);
+        feed(&mut editor, ":stroke #00ff00 5<CR>");
+        feed(&mut editor, ":stroke<CR>");
+        feed(&mut editor, "ll<CR>");
+        let palette = default_palette();
+        let style = editor.document.nth_leaf(0).unwrap().style;
+        assert_eq!(style.stroke, Some(palette[2]));
+        assert_eq!(style.stroke_width, 5.0);
+        assert_eq!(style.fill, None);
+        feed(&mut editor, "u");
+        let style = editor.document.nth_leaf(0).unwrap().style;
+        assert_eq!(style.stroke, Some(Color::from_rgb8(0, 255, 0)));
+        assert_eq!(style.stroke_width, 5.0);
+    }
+
+    #[test]
+    fn setの空の値はペンの色選択を開き履歴に積まない() {
+        let mut editor = Editor::default();
+        let palette = default_palette();
+        feed(&mut editor, ":set fill=<CR>");
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        assert_eq!(title(&editor), "#000000");
+        feed(&mut editor, "lll<CR>");
+        assert!(editor.popup().is_none());
+        assert_eq!(editor.default_style.fill, Some(palette[3]));
+        assert!(!editor.is_modified(), "ペンはドキュメントの編集ではない");
+
+        // 今のペンの色が色表にあれば、それを最初に選ぶ。
+        feed(&mut editor, ":set fill=<CR>");
+        assert_eq!(title(&editor), hex_color(palette[3]));
+        feed(&mut editor, "h<Esc>");
+        assert!(editor.popup().is_none());
+        assert_eq!(
+            editor.default_style.fill,
+            Some(palette[3]),
+            "取り消しは変えない"
+        );
+
+        feed(&mut editor, ":set stroke=<CR>");
+        assert_eq!(title(&editor), "#000000");
+        feed(&mut editor, "llll<CR>");
+        assert_eq!(editor.default_style.stroke, Some(palette[4]));
+        assert!(!editor.is_modified());
+    }
+
+    #[test]
+    fn ビジュアルからのsetの色選択も確定で選択を消費する() {
+        let mut editor = Editor::default();
+        two_lines(&mut editor);
+        feed(&mut editor, "v4k:set fill=<CR>");
+        assert_eq!(editor.mode(), Mode::Visual);
+        feed(&mut editor, "<CR>");
+        assert!(editor.popup().is_none());
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert!(editor.selection().is_empty());
+        assert_eq!(editor.default_style.fill, Some(default_palette()[0]));
+    }
+
+    #[test]
+    fn setの使い方と補完に色選択の形が入る() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":set<CR>");
+        let message = error_text(&editor);
+        assert!(message.contains("fill=[#RRGGBB|none]"), "{message}");
+        assert!(message.contains("stroke=[#RRGGBB|none]"), "{message}");
+        let vocabulary = editor.vocabulary();
+        assert!(vocabulary.settings.iter().any(|s| s == "fill="));
+        assert!(vocabulary.settings.iter().any(|s| s == "stroke="));
+    }
+}

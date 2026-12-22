@@ -144,7 +144,9 @@ impl Editor {
     /// `:stroke` を続けて呼ぶと、1つめが選択を消費して2つめがカーソル直下に効いてしまう。
     /// 最も外側の呼び出しが終わったところで消費する。
     pub(super) fn consume_selection(&mut self) {
-        if self.script_depth > 0 {
+        // ポップアップが開いているあいだは、閉じるまで選択を保つ (色選択の取り消しで
+        // ビジュアルへ戻れるように)。
+        if self.script_depth > 0 || self.popup.is_some() {
             return;
         }
         let selection = match std::mem::replace(&mut self.state, ModeState::Normal) {
@@ -384,7 +386,29 @@ impl Editor {
             }
             Target::Implicit => self.resolve(TargetPolicy::Implicit),
             Target::Group(levels) => Ok(vec![self.group_at_cursor(levels)?]),
+            Target::Layer => Ok(self.layer_targets_at_cursor()?),
         }
+    }
+
+    /// `al` が指す葉 — カーソル直下の葉が属するレイヤーの葉すべて (§4.1)。z順。
+    ///
+    /// レイヤーの箱は指さない。箱の操作 (削除・名前・表示・ロック) は `:` コマンドに
+    /// 揃っている。隠したレイヤーとロックしたレイヤーは [`Document::leaves`] が飛ばす
+    /// ので、カーソル直下に見つかることもなければ、指されることもない。
+    pub(super) fn layer_targets_at_cursor(&self) -> Result<Vec<ObjectId>, Error> {
+        let under = self
+            .target_under_cursor()
+            .ok_or("no object under the cursor")?;
+        let layer = self
+            .document
+            .layer_of(under)
+            .ok_or("no object under the cursor")?;
+        Ok(self
+            .document
+            .leaves()
+            .filter(|leaf| leaf.layer() == Some(layer))
+            .map(|leaf| leaf.id())
+            .collect())
     }
 
     /// `ag` が指すグループ (§4.1)。カーソル直下の葉を含むグループの、内側から `levels` 段目。
@@ -463,6 +487,59 @@ impl Editor {
             .selection
             .retain(|_| !kept.next().copied().unwrap_or(false));
         visual.selection.push(chosen);
+        DONE
+    }
+
+    /// ビジュアルの `al` — カーソル直下の葉が属するレイヤーの葉すべてを選ぶ (§4.3)。
+    /// すでに選んでいても置き換える。カーソル直下に何も無ければエラーで、選択はそのまま。
+    pub(super) fn select_layer(&mut self, count: u32) -> RunResult {
+        if count > 1 {
+            return Err("count is not allowed with al".into());
+        }
+        let leaves = self.layer_targets_at_cursor()?;
+        let Some(visual) = self.visual_mut() else {
+            return DONE;
+        };
+        visual.selection = leaves;
+        DONE
+    }
+
+    /// ビジュアルの `"<reg>` — 今の選択集合を名前つきの枠へ覚えてノーマルへ戻る (§4.3)。
+    ///
+    /// 選択が空ならエラーにしてビジュアルのまま残す。覚えたあとも通常の操作と同じく
+    /// `gv` で戻せるように控える (`last_selection` とは別の枠)。
+    pub(super) fn store_selection(&mut self, register: char) -> RunResult {
+        let selection = self.selection().to_vec();
+        if selection.is_empty() {
+            return Err("nothing selected".into());
+        }
+        self.named_selections.insert(register, selection);
+        self.consume_selection();
+        info(format!("stored selection \"{register}\""))
+    }
+
+    /// ノーマルの `"<reg>v` — 名前つきの枠に覚えた選択を復元してビジュアルへ入る (§4.1)。
+    ///
+    /// `gv` と同じく、消えたオブジェクトと `:set focus` のあいだに今のレイヤーの外にある
+    /// ものは落とす。枠が無い、または覚えたものがすべて消えていればエラー。
+    pub(super) fn restore_named_selection(&mut self, register: char) -> RunResult {
+        let Some(stored) = self.named_selections.get(&register) else {
+            return Err(format!("no selection in \"{register}\"").into());
+        };
+        let restored: Vec<ObjectId> = stored
+            .iter()
+            .copied()
+            .filter(|&id| self.document.contains(id) && self.id_in_focus(id))
+            .collect();
+        if restored.is_empty() {
+            return Err(format!("selection \"{register}\" is gone").into());
+        }
+        self.state = ModeState::Visual(VisualState {
+            kind: VisualKind::Touch,
+            selection: restored,
+            anchor: self.cursor,
+            trail: vec![self.cursor],
+        });
         DONE
     }
 

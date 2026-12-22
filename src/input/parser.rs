@@ -158,6 +158,27 @@ impl Parser {
                 self.reset();
                 Outcome::Action(action)
             }
+            Bind::LayerObject => {
+                // `al` はカウントを取らない。取ったぶんは操作の `count` に渡して、
+                // エディタ側で「付けられない」と返す (黙って無視すると `2ag` の癖で
+                // 押し間違えに気づけない / §4.1)。
+                let count = self.effective_count();
+                let action = match self.operator {
+                    Some(operator) => Action::Operate {
+                        operator,
+                        target: Target::Layer,
+                        count,
+                    },
+                    None if mode == Mode::Visual => Action::Simple {
+                        action: SimpleAction::SelectLayer,
+                        count,
+                    },
+                    // ノーマルで単独の `al` は目的語だけで、動詞が無い。
+                    None => return self.unbound(),
+                };
+                self.reset();
+                Outcome::Action(action)
+            }
             Bind::Operator(operator) => {
                 // ビジュアルモードでは選択が既にできているので、オペレータは
                 // 目的語を待たずにその場で実行される (§4.3)。
@@ -563,5 +584,74 @@ mod tests {
                 count: 1,
             })
         );
+    }
+
+    #[test]
+    fn alはオペレータの目的語になる() {
+        for (keys, operator) in [
+            ("dal", Operator::Delete),
+            ("yal", Operator::Yank),
+            (">al", Operator::BringForward),
+            ("<lt>al", Operator::SendBackward),
+            ("cal", Operator::Change),
+        ] {
+            assert_eq!(
+                feed(keys),
+                Outcome::Action(Action::Operate {
+                    operator,
+                    target: Target::Layer,
+                    count: 1,
+                }),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn alのカウントは捨てずに操作へ渡す() {
+        // `al` はカウントを取らない (§4.1)。パーサが黙って捨てると押し間違いに気づけない
+        // ので、打たれた数は `count` に残してエディタがエラーを返す。
+        for keys in ["d2al", "2dal", "2d3al"] {
+            let expected = match keys {
+                "d2al" => 2,
+                "2dal" => 2,
+                _ => 6,
+            };
+            assert_eq!(
+                feed(keys),
+                Outcome::Action(Action::Operate {
+                    operator: Operator::Delete,
+                    target: Target::Layer,
+                    count: expected,
+                }),
+                "{keys}"
+            );
+        }
+        // ビジュアルの `2al` も同じ (選択を作る単発の動作になる)。
+        let mut parser = Parser::default();
+        parser.feed(Key::char('2'), Mode::Visual);
+        assert_eq!(parser.feed(Key::char('a'), Mode::Visual), Outcome::Pending);
+        assert_eq!(
+            parser.feed(Key::char('l'), Mode::Visual),
+            Outcome::Action(Action::Simple {
+                action: SimpleAction::SelectLayer,
+                count: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn ダブルクォートは名前つき選択を始める() {
+        for mode in [Mode::Normal, Mode::Visual] {
+            let mut parser = Parser::default();
+            assert_eq!(
+                parser.feed(Key::char('"'), mode),
+                Outcome::Action(Action::Simple {
+                    action: SimpleAction::NamedSelection,
+                    count: 1,
+                }),
+                "{mode:?}"
+            );
+        }
     }
 }
