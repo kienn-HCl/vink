@@ -45,7 +45,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - グループ: 一回の作図で描いたものをまとめる、`ag` で指す (`dag` `yag` `vag`)、`:group` `:ungroup`
 - レイヤー: `o` で新しいレイヤーに描く、`:layer` で一覧と切り替え、`:tolayer` で図形を別のレイヤーへ移す、並べ替え・名前の変更・削除・隠す・ロック、`:set focus` で今のレイヤーに絞る。`al` でカーソル直下の図形が属するレイヤーの葉全体を指す (`dal` `yal` `>al`)
 - 画像 (PNG / JPEG) の配置 (`:image`)。他のオブジェクトと同じく動かす・回す・拡大縮小できる。SVG には埋め込んで書き出す
-- トレース用の下敷き画像 (`:background`)。キャンバスに収めて薄く敷き、上から線を写せる
+- トレース用の下敷き画像 (`:background`)。キャンバスに収めて薄く敷き、上から線を写せる。`:set backgroundvisible` で隠し、`:set backgroundopacity=N` で濃さを変えられる
 - 文字 (`:text`)。日本語を含む。フォント (同梱の Noto Sans JP か OS のフォント) と大きさを選べ、他のオブジェクトと同じく動かす・回す・拡大縮小できる。`t` でキャンバスの上に直接打て、改行もできる。既にある文字は `a` で打ち足し、`c` で打ち直せる。SVG には `<text>` で書き出す。IME で日本語を打てる
 - `:w` での保存と `:e` での読み込み
 - コマンドラインの入力履歴と補完
@@ -203,6 +203,8 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 | `:resize WxH` | キャンバスサイズを変える |
 | `:image file` | PNG か JPEG の画像を、左上をカーソルに合わせて置く。1 画素が 1 単位の大きさで、`s` `r` などで変形できる。掴むときは画像の縁にカーソルを置く |
 | `:background file` / `:nobackground` | 写すための下敷き画像 (PNG / JPEG) を敷く / 外す。キャンバスに収まる大きさで中央に置き、薄く描く。図形ではないので掴めない。引数なしの `:background` は今の下敷きの大きさを知らせる |
+| `:set backgroundvisible` / `nobackgroundvisible` / `backgroundvisible!` | 下敷きを描くか (下敷きは消さない) |
+| `:set backgroundopacity=N` | 下敷きの濃さ (0〜1、既定 0.5) |
 | `:move X Y` / `:scale N%` / `:rotate N` | 対象を数値指定で変形する。基準点は対象の中心 |
 | `:source [file]` | 設定ファイルを読み直す。`file` を渡せば、そのファイルを今の設定に足して読む |
 

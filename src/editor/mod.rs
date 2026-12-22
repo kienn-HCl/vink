@@ -46,6 +46,10 @@ use script::Script;
 /// グリッド幅の既定値 (§3.3)。`:set gridwidth=N` で変更する。
 pub const DEFAULT_GRID: f64 = 8.0;
 
+/// 下敷きの濃さの既定値 (§4.4)。`:set backgroundopacity=N` で変更する。
+/// 1 が元の濃さで、0 が紙の色に埋もれて見えない状態。
+pub const DEFAULT_BACKGROUND_OPACITY: f32 = 0.5;
+
 /// ジャンプリストに残す位置の数 (§4.1)。vim の `'jumplist'` と同じ 100。
 const JUMP_LIST_LIMIT: usize = 100;
 
@@ -256,6 +260,14 @@ pub struct Editor {
     /// 選択とオペレータ (カーソル直下・通過ルール・矩形選択) を今のレイヤーの図形に限る。
     /// モーションとヒントはほかのレイヤーにも止まる (描くときにつなげられるように)。
     pub focus: bool,
+    /// トレース用の下敷きを描くか (§6)。`:set backgroundvisible` で切り替える。
+    ///
+    /// 下敷きそのもの (`Document::background`) は残すので、隠しているあいだも
+    /// 保存・`u`・`:background` は下敷きを保つ。
+    pub show_background: bool,
+    /// 下敷きの濃さ (§6)。`:set backgroundopacity=N` で 0〜1 に変える。
+    /// 紙の色を `1 - 濃さ` で重ねるので、1 なら下敷きが元の色のまま出る。
+    pub background_opacity: f32,
     register: Option<Register>,
     /// コマンドラインの入力状態 — 文字列・履歴・補完 (§4.4)。
     command_line: CommandLine,
@@ -295,6 +307,8 @@ impl Default for Editor {
             show_grid: true,
             relative_ruler: false,
             focus: false,
+            show_background: true,
+            background_opacity: DEFAULT_BACKGROUND_OPACITY,
             register: None,
             command_line: CommandLine::default(),
             message: None,

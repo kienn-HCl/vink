@@ -210,6 +210,15 @@ fn 回した画像の上に描く() {
     reason = "Editor のほかのフィールドは非公開で、初期化子には書けない"
 )]
 fn 下敷きの上に描く() {
+    assert_rendered("background", render_from(background_editor(), ""));
+}
+
+/// 下敷きと線を置いたエディタ。スナップショットの共通の下ごしらえ。
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "Editor のほかのフィールドは非公開で、初期化子には書けない"
+)]
+fn background_editor() -> Editor {
     let png = crate::image::ImageData::decode(crate::image::tests::png(4, 3)).expect("読める");
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
@@ -223,7 +232,25 @@ fn 下敷きの上に描く() {
     let mut editor = Editor::default();
     editor.document = crate::svg::from_svg(&svg).expect("読める");
     assert!(editor.document.background.is_some());
-    assert_rendered("background", render_from(editor, ""));
+    editor
+}
+
+/// `:set backgroundopacity=1` で下敷きが薄まらず元の色のまま出る。
+#[test]
+fn 下敷きを薄めずに描く() {
+    assert_rendered(
+        "background_opacity",
+        render_from(background_editor(), ":set backgroundopacity=1<CR>"),
+    );
+}
+
+/// `:set backgroundvisible!` で下敷きを隠す。グリッドと線はそのまま残る。
+#[test]
+fn 下敷きを隠して描く() {
+    assert_rendered(
+        "background_hidden",
+        render_from(background_editor(), ":set backgroundvisible!<CR>"),
+    );
 }
 
 /// `:set focus` (§4.4)。今のレイヤー (上) の外の塗った矩形と線を薄く描く。

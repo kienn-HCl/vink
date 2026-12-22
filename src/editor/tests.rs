@@ -6067,6 +6067,51 @@ mod image_tests {
         let _ = std::fs::remove_file(&png);
         let _ = std::fs::remove_file(&svg);
     }
+
+    #[test]
+    fn 下敷きの表示を切り替えても下敷きは残る() {
+        let path = png_file("background-visible", 40, 20);
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, &format!(":background {}<CR>", path.display()));
+        assert!(editor.show_background, "既定は表示する");
+
+        feed(&mut editor, ":set nobackgroundvisible<CR>");
+        assert!(!editor.show_background);
+        assert!(editor.document.background.is_some(), "隠しても消さない");
+        feed(&mut editor, ":set backgroundvisible!<CR>");
+        assert!(editor.show_background);
+        feed(&mut editor, ":set backgroundvisible!<CR>");
+        assert!(!editor.show_background);
+        feed(&mut editor, ":set backgroundvisible<CR>");
+        assert!(editor.show_background);
+
+        // 見え方の設定なので、履歴にも未保存にも乗らない。
+        feed(&mut editor, "u");
+        assert!(editor.document.background.is_none());
+        assert!(!editor.is_modified());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 下敷きの濃さを0から1まで変えられる() {
+        let mut editor = Editor::default();
+        assert_eq!(editor.background_opacity, 0.5);
+        feed(&mut editor, ":set backgroundopacity=0.25<CR>");
+        assert_eq!(editor.background_opacity, 0.25);
+        feed(&mut editor, ":set backgroundopacity=1<CR>");
+        assert_eq!(editor.background_opacity, 1.0);
+        feed(&mut editor, ":set backgroundopacity=0<CR>");
+        assert_eq!(editor.background_opacity, 0.0);
+        for bad in ["1.5", "-0.1", "abc", "NaN", ""] {
+            feed(&mut editor, &format!(":set backgroundopacity={bad}<CR>"));
+            assert!(
+                editor.message().is_some_and(|m| m.is_error),
+                "{bad:?} はエラー"
+            );
+            assert_eq!(editor.background_opacity, 0.0, "{bad:?} は値を変えない");
+        }
+        assert!(!editor.is_modified(), ":set は履歴に積まない");
+    }
 }
 
 #[cfg(test)]

@@ -255,11 +255,19 @@ pub enum Display {
     Grid,
     /// `:set focus` — 今のレイヤーのほかを薄く描き、選択とオペレータを今のレイヤーに限る。
     Focus,
+    /// `:set backgroundvisible` — トレース用の下敷きを描くか。下敷きそのものは消さない
+    /// (`:nobackground` とは別)。
+    BackgroundVisible,
 }
 
 impl Display {
     /// すべての表示の設定。`:set` が名前を引き、補完が候補を作るのに使う。
-    pub const ALL: [Display; 3] = [Display::Grid, Display::Ruler, Display::Focus];
+    pub const ALL: [Display; 4] = [
+        Display::Grid,
+        Display::Ruler,
+        Display::Focus,
+        Display::BackgroundVisible,
+    ];
 
     /// `:set` での名前。
     pub fn name(self) -> &'static str {
@@ -267,6 +275,7 @@ impl Display {
             Self::Ruler => "ruler",
             Self::Grid => "grid",
             Self::Focus => "focus",
+            Self::BackgroundVisible => "backgroundvisible",
         }
     }
 }
