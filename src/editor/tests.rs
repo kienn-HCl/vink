@@ -7795,6 +7795,9 @@ mod named_selection_tests {
         // 再生でも同じく枠を戻して消す。
         feed(&mut editor, "@z");
         assert_eq!(ids(&editor).len(), 1);
+    }
+}
+
 #[cfg(test)]
 mod popup_tests {
     use super::*;

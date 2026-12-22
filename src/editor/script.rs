@@ -1,7 +1,7 @@
 //! 設定と拡張 (M10) — 埋め込みの Lua 5.4 (mlua)。
 //!
-//! 設定ファイル (`init.lua`) を読み、スクリプトに次の3つを開く (§4.4、§9)。境界は `:`
-//! コマンドの文字列で、エディタの内部の型は見せない。
+//! 設定ファイル (`init.lua`) を読み、スクリプトに次の関数を開く (§4.4、§9)。境界は `:`
+//! コマンドの文字列と Lua の表・文字列で、エディタの内部の型は見せない。
 //!
 //! - `vink.map(mode, lhs, rhs)` — キー割り当て。`rhs` は `:` コマンド1行
 //!   (`Bind::Action(Action::Ex(..))` になる) か Lua の関数 (名前の無いユーザーコマンドとして
@@ -10,6 +10,9 @@
 //!   名前は大文字で始める (vim と同じ。組み込みと衝突しない)
 //! - `vink.ex(line)` — `:` コマンドを1行実行する。[`Editor::run`] を通るので、打鍵から
 //!   実行したのと同じになる。失敗すれば Lua のエラーになる
+//! - `vink.layers()` — レイヤーを下から順に表で返す (§4.5)
+//! - `vink.history()` — undo ツリーを表で返す (§4.5)
+//! - `vink.history_goto(id)` — 履歴のその位置へ移る (`nil` で根)。新しいノードは作らない
 //!
 //! `print` はステータスラインに出す (Windows の release にはコンソールが無い)。
 //!
@@ -38,7 +41,7 @@ use kurbo::Point;
 use super::popup::{PickerAction, default_palette};
 use super::{Action, Editor, Error, RunResult};
 use crate::cmdline::{ArgKind, Vocabulary};
-use crate::history::History;
+use crate::history::{GotoError, History};
 use crate::input::key::KeyParseError;
 use crate::input::keymap::{Bind, Keymap, KeymapError};
 use crate::mode::Mode;
@@ -79,6 +82,7 @@ end
 vink = {
   map = api("map"), command = api("command"), ex = api("ex"),
   popup = api("popup"), pick_color = api("pick_color"),
+  layers = api("layers"), history = api("history"), history_goto = api("history_goto"),
 }
 -- 標準の print はコンソールへ書くが、Windows の release にはコンソールが無い。
 -- ステータスラインへ回す。引数は空白で繋ぐ (タブはステータスラインで読めないため)。
@@ -383,6 +387,31 @@ impl Editor {
                 self.open_lua_pick_color(opts)?;
                 Ok(Value::Nil)
             }
+            "layers" => self.script_layers(lua),
+            "history" => self.script_history(lua),
+            "history_goto" => {
+                let id: Value = lua.unpack_multi(args).map_err(bad)?;
+                let target = match id {
+                    Value::Nil => None,
+                    Value::Integer(index) => match usize::try_from(index) {
+                        Ok(index) => Some(index),
+                        Err(_) => return Err(format!("no such history node: {index}")),
+                    },
+                    _ => return Err("id must be a history node id (an integer) or nil".into()),
+                };
+                self.history
+                    .goto(target, &mut self.document)
+                    .map_err(|reason| match (reason, target) {
+                        (GotoError::UnknownNode, Some(id)) => {
+                            format!("no such history node: {id}")
+                        }
+                        (GotoError::UnknownNode, None) => "no such history node".into(),
+                        (GotoError::Recording, _) => {
+                            "cannot jump in history while a command is editing".into()
+                        }
+                    })?;
+                Ok(Value::Nil)
+            }
             _ => Err(format!("unknown function: {name}")),
         }
     }
@@ -535,6 +564,53 @@ impl Editor {
         let script = self.script.as_mut().ok_or("no script state")?;
         script.commands.insert(name, function);
         Ok(())
+    }
+
+    /// `vink.layers()` — レイヤーを下から順に
+    /// `{ name, active, hidden, locked }` の表の並びで返す (§4.5)。
+    fn script_layers(&self, lua: &Lua) -> Result<Value, String> {
+        let fail = |error: mlua::Error| message_of(&error);
+        let active = self.document.active_layer();
+        let list = lua.create_table().map_err(fail)?;
+        for (index, layer) in self.document.layers().enumerate() {
+            let entry = lua.create_table().map_err(fail)?;
+            // 名前は必ず付くが、`:layer` の一覧と同じく、無ければ位置で呼ぶ。
+            let name = layer
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("layer{index}"));
+            entry.set("name", name).map_err(fail)?;
+            entry.set("active", layer.id == active).map_err(fail)?;
+            entry.set("hidden", layer.hidden).map_err(fail)?;
+            entry.set("locked", layer.locked).map_err(fail)?;
+            list.set(index + 1, entry).map_err(fail)?;
+        }
+        Ok(Value::Table(list))
+    }
+
+    /// `vink.history()` — undo ツリーを
+    /// `{ current, nodes = { { id, parent, label }, ... } }` で返す (§4.5)。
+    ///
+    /// `id` は 0 始まりの節の番号で、`nil` は何も編集していない根。
+    fn script_history(&self, lua: &Lua) -> Result<Value, String> {
+        let fail = |error: mlua::Error| message_of(&error);
+        let history = lua.create_table().map_err(fail)?;
+        history
+            .set("current", self.history.current().map(|index| index as i64))
+            .map_err(fail)?;
+        let nodes = lua.create_table().map_err(fail)?;
+        for index in 0..self.history.node_count() {
+            let (parent, label) = self.history.node(index).ok_or("no such history node")?;
+            let entry = lua.create_table().map_err(fail)?;
+            entry.set("id", index as i64).map_err(fail)?;
+            entry
+                .set("parent", parent.map(|parent| parent as i64))
+                .map_err(fail)?;
+            entry.set("label", label).map_err(fail)?;
+            nodes.set(index + 1, entry).map_err(fail)?;
+        }
+        history.set("nodes", nodes).map_err(fail)?;
+        Ok(Value::Table(history))
     }
 }
 
@@ -1563,6 +1639,176 @@ vink.popup({
         feed(&mut editor, "c");
         assert!(editor.popup().is_some());
         assert!(error_text(&editor).contains("already open"));
+    }
+
+    /// `vink.layers()` の中身を1行にして返すコマンド。`名前+位置+表示+ロック` を下から順に。
+    const LAYERS_COMMAND: &str = r#"
+vink.command("Layers", function()
+  local parts = {}
+  for _, layer in ipairs(vink.layers()) do
+    parts[#parts + 1] = layer.name
+      .. (layer.active and "*" or "-")
+      .. (layer.hidden and "h" or "-")
+      .. (layer.locked and "l" or "-")
+  end
+  return table.concat(parts, ",")
+end)
+"#;
+
+    #[test]
+    fn layersはレイヤーを下から順に返す() {
+        let mut editor = configured(LAYERS_COMMAND);
+        // 起動直後は1枚だけで、今のレイヤー。
+        feed(&mut editor, ":Layers<CR>");
+        assert_eq!(editor.message().unwrap().text, "layer0*--");
+
+        // 2枚目を描いて作り、名前・表示・ロックを変える。
+        feed(&mut editor, "o2l<Space><Esc>");
+        feed(&mut editor, ":layername sky<CR>");
+        feed(&mut editor, ":layerhide<CR>");
+        feed(&mut editor, ":layerlock 1<CR>");
+        feed(&mut editor, ":Layers<CR>");
+        assert_eq!(
+            editor.message().unwrap().text,
+            "layer0--l,sky*h-",
+            "下から順に、layer0 はロック、sky は今のレイヤーで隠している"
+        );
+    }
+
+    /// `vink.history()` の中身を1行にして返すコマンド。`現在位置|節…`。
+    const TREE_COMMAND: &str = r#"
+vink.command("Tree", function()
+  local h = vink.history()
+  local parts = {}
+  for _, node in ipairs(h.nodes) do
+    parts[#parts + 1] = node.id .. ":" .. (node.parent or "root") .. ":" .. node.label
+  end
+  return (h.current or "root") .. "|" .. table.concat(parts, ",")
+end)
+"#;
+
+    #[test]
+    fn historyはundoツリーの形を返す() {
+        let mut editor = configured(TREE_COMMAND);
+        // 何も編んでいなければ根で、節は無い。
+        feed(&mut editor, ":Tree<CR>");
+        assert_eq!(editor.message().unwrap().text, "root|");
+
+        two_lines(&mut editor);
+        feed(&mut editor, ":Tree<CR>");
+        assert_eq!(editor.message().unwrap().text, "1|0:root:insert,1:0:insert");
+
+        // undo してから別の編集をすると、同じ親から枝が分かれる。
+        feed(&mut editor, "u4ji2l<Space><Esc>");
+        feed(&mut editor, ":Tree<CR>");
+        assert_eq!(
+            editor.message().unwrap().text,
+            "2|0:root:insert,1:0:insert,2:0:insert"
+        );
+    }
+
+    /// 葉の上端を下から順に。枝ごとにどの線が残っているかの比べに使う。
+    fn tops(editor: &Editor) -> Vec<f64> {
+        let mut tops: Vec<f64> = editor
+            .document
+            .leaves()
+            .map(|leaf| leaf.bounding_box().y0)
+            .collect();
+        tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        tops
+    }
+
+    const GOTO_COMMAND: &str =
+        r#"vink.command("Goto", function(args) vink.history_goto(tonumber(args)) end)"#;
+
+    #[test]
+    fn history_gotoで枝をまたいで移る() {
+        let mut editor = configured(GOTO_COMMAND);
+        two_lines(&mut editor);
+        let branch1 = tops(&editor);
+        // undo してから下へずらして描き直すので、別の枝の線は位置が違う。
+        feed(&mut editor, "u4ji2l<Space><Esc>");
+        let branch2 = tops(&editor);
+        assert_ne!(branch1, branch2);
+        assert_eq!(editor.document.leaf_count(), 2);
+
+        // 別の枝へ。移れたら知らせは出ない。
+        feed(&mut editor, ":Goto 1<CR>");
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        assert_eq!(tops(&editor), branch1);
+        // 根へ。何も描いていない状態。
+        feed(&mut editor, ":Goto<CR>");
+        assert_eq!(editor.document.leaf_count(), 0);
+        // 根から目的の枝へ一気に進む。
+        feed(&mut editor, ":Goto 2<CR>");
+        assert_eq!(tops(&editor), branch2);
+        // 今の位置へは何もしない。
+        feed(&mut editor, ":Goto 2<CR>");
+        assert_eq!(tops(&editor), branch2);
+        // 知らない節はエラーで何も変わらない。
+        feed(&mut editor, ":Goto 99<CR>");
+        assert_eq!(
+            error_text(&editor),
+            "init.lua:1: vink.history_goto: no such history node: 99"
+        );
+        assert_eq!(tops(&editor), branch2);
+        // 移ったあとも `u` は今の位置から戻る。
+        feed(&mut editor, "u");
+        assert_eq!(tops(&editor), vec![branch1[0]]);
+    }
+
+    #[test]
+    fn history_gotoは未保存の判定に反映される() {
+        let mut editor = configured(GOTO_COMMAND);
+        feed(&mut editor, "i2l<Space><Esc>");
+        editor.history.mark_saved();
+        feed(&mut editor, "i2l<Space><Esc>");
+        assert!(editor.is_modified());
+        // 保存した節へ戻れば未保存ではなくなる (`u` と同じ)。
+        feed(&mut editor, ":Goto 0<CR>");
+        assert!(!editor.is_modified());
+        feed(&mut editor, ":Goto 1<CR>");
+        assert!(editor.is_modified());
+        feed(&mut editor, ":Goto 0<CR>");
+        assert!(!editor.is_modified());
+    }
+
+    #[test]
+    fn history_gotoの引数の誤りはエラー() {
+        for (source, expected) in [
+            (
+                "vink.history_goto(1.5)",
+                "id must be a history node id (an integer) or nil",
+            ),
+            (
+                "vink.history_goto(\"x\")",
+                "id must be a history node id (an integer) or nil",
+            ),
+            ("vink.history_goto(-1)", "no such history node: -1"),
+            ("vink.history_goto(0)", "no such history node: 0"),
+        ] {
+            let editor = configured(source);
+            let message = error_text(&editor);
+            assert!(message.contains(expected), "{source}: {message}");
+            assert!(message.contains("vink.history_goto"), "{source}: {message}");
+        }
+    }
+
+    #[test]
+    fn 編集の途中ではhistory_gotoは移れない() {
+        let mut editor = configured(
+            r#"vink.command("Busy", function() vink.ex("resize 100x100"); vink.history_goto(nil) end)"#,
+        );
+        let canvas = editor.document.canvas;
+        feed(&mut editor, ":Busy<CR>");
+        assert_eq!(
+            error_text(&editor),
+            "init.lua:1: vink.history_goto: cannot jump in history while a command is editing"
+        );
+        // 失敗するまでの `:resize` は積まれているので、`u` で戻る。
+        assert_ne!(editor.document.canvas, canvas);
+        feed(&mut editor, "u");
+        assert_eq!(editor.document.canvas, canvas);
     }
 
     /// 起動時間のうちスクリプトが足す分。`cargo test --release -- --ignored --nocapture 起動時間`
