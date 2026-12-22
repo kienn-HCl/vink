@@ -41,8 +41,6 @@ const RULER_STEP: u32 = 5;
 const RULER_TICK: f64 = 4.0;
 /// 目印線と数値のあいだの隙間 (論理px)。
 const RULER_GAP: f64 = 2.0;
-/// 下敷きの上に重ねる紙の色の不透明度。0.5 で下敷きが半分の濃さに見える。
-const BACKGROUND_WASH: f32 = 0.5;
 /// `:set focus` のあいだ、今のレイヤーのほかの図形を描く不透明度 (§4.4)。形は読めて、今のレイヤーと
 /// 見分けがつく濃さ。
 const FOCUS_DIM: f32 = 0.3;
@@ -683,18 +681,30 @@ impl Painter {
 
     /// トレース用の下敷き (§4.4 の `:background`、M12)。グリッドと図形より下に敷く。
     ///
-    /// 上に描く線が読めるよう、紙の色を半分重ねて薄くする (不透明度 50% と同じ見た目)。
+    /// 上に描く線が読めるよう、紙の色を重ねて薄くする。重ねる濃さは `:set backgroundopacity=N`
+    /// で決まり、既定の 0.5 なら不透明度 50% と同じ見た目。`:set backgroundvisible` で
+    /// 隠しているあいだは描かない。
     fn draw_background(&self, frame: &mut Frame, editor: &Editor, view: View) {
+        if !editor.show_background {
+            return;
+        }
         let Some(image) = &editor.document.background else {
             return;
         };
+        let opacity = editor.background_opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
         let transform = view.affine() * image.affine;
         frame.image(transform, image.data.pixmap());
-        frame.fill(
-            transform,
-            self.theme.paper.with_alpha(BACKGROUND_WASH),
-            &image.pixel_rect(),
-        );
+        let wash = 1.0 - opacity;
+        if wash > 0.0 {
+            frame.fill(
+                transform,
+                self.theme.paper.with_alpha(wash),
+                &image.pixel_rect(),
+            );
+        }
     }
 
     /// カーソルの十字マーカー (§6)。

@@ -317,6 +317,15 @@ const VALUE_SETTINGS: &[ValueSetting] = &[
             DONE
         },
     },
+    // 下敷きの濃さ。0 で紙の色に埋もれ、1 で元の色のまま出る。見え方の設定なので履歴には積まない。
+    ValueSetting {
+        name: "backgroundopacity",
+        set: |editor, value| {
+            editor.background_opacity =
+                parse_opacity(value).ok_or("backgroundopacity must be between 0 and 1")?;
+            DONE
+        },
+    },
 ];
 
 /// 補完の材料。登録表から作るので、表に無いものは候補に出ない。
@@ -504,7 +513,8 @@ impl Editor {
     /// ドキュメントの編集ではないので履歴には積まない (vim の `:set` も undo できない)。
     fn set_option(&mut self, argument: Option<&str>) -> RunResult {
         const USAGE: &str = "usage: :set gridwidth=N | fill=[#RRGGBB|none] | stroke=[#RRGGBB|none] \
-                             | strokewidth=N | font=NAME | fontsize=N | [no]grid[!] | [no]ruler[!]";
+                             | strokewidth=N | font=NAME | fontsize=N | backgroundopacity=N \
+                             | [no]grid[!] | [no]ruler[!] | [no]backgroundvisible[!]";
         let argument = argument.ok_or(USAGE)?;
         if let Some((name, value)) = argument.split_once('=') {
             let name = name.trim();
@@ -536,6 +546,7 @@ impl Editor {
             Display::Grid => &mut self.show_grid,
             Display::Ruler => &mut self.relative_ruler,
             Display::Focus => &mut self.focus,
+            Display::BackgroundVisible => &mut self.show_background,
         };
         *flag = action.apply(*flag);
     }
@@ -1156,6 +1167,14 @@ fn no_font(name: &str) -> Error {
 
 fn parse_positive(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| *v > 0.0)
+}
+
+/// 下敷きの濃さ (0〜1) を読む。`NaN` は範囲の比較が偽になるので弾かれる。
+fn parse_opacity(text: &str) -> Option<f32> {
+    text.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| (0.0..=1.0).contains(v))
 }
 
 /// 塗りや線の指定を読む。`#RRGGBB` か、`none` で「無し」(§4.4)。読めなければ `None`。

@@ -182,6 +182,9 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   `:fill` `:stroke` の引数省略、`:set fill=` `:stroke=` の値省略、`vink.pick_color` が同じものを使う。
   `vink.layers` `vink.history` `vink.history_goto` は単純な表を返す/受け取るだけで、UI は `docs/init.lua` の例
   (`:Layers` `:History`、`gl` `gh` に割り当て) に置いた。`al` と名前つき選択 (`"<reg>` `"<reg>v`) も M15 に入る。
+- **M14 のあと (下敷きの見え方)** — `:set backgroundvisible` / `nobackgroundvisible` / `backgroundvisible!` で下敷きを隠し、
+  `:set backgroundopacity=N` (0〜1、既定 0.5) で濃さを変える。どちらも見え方の設定 (`Editor` のフィールド) で、履歴にも SVG にも入らない。
+  隠しても下敷きそのものは消さない (`:nobackground` とは別)。
   実装は M15 まで追いついており、§1〜§6 の本文にマイルストーン番号を添えてある。
 
 ### モジュール構成
