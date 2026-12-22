@@ -759,7 +759,7 @@ impl Painter {
             put(&format!(" | {selected} sel"), self.theme.status_foreground);
         }
         put(
-            &format!(" | {}", editor.parser.pending_display()),
+            &format!(" | {}", editor.pending_display()),
             self.theme.status_foreground,
         );
 

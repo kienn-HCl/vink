@@ -22,6 +22,8 @@ pub enum Bind {
     /// テキストオブジェクト (§4.1 の `ag`)。オペレータの目的語になり、ビジュアルでは
     /// 選択を作る。ノーマルで単独に打っても意味を持たない。
     GroupObject,
+    /// テキストオブジェクト (§4.1 の `al`)。`ag` と同じくだが、レイヤーの葉すべてを指す。
+    LayerObject,
     Simple(SimpleAction),
     /// 引数まで決まった操作。`:fill #ff0000` のようなものを1つのキーに割り当てる。
     /// オペレータの目的語にはならず、カウントも取らない。既定の表には無く、
@@ -280,12 +282,15 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     ("gv", Bind::Simple(SimpleAction::RestoreSelection)),
     ("B", Bind::Simple(SimpleAction::EditPoints)),
     ("~", Bind::Simple(SimpleAction::ToggleSegment)),
+    // 名前つき選択の枠を扱う (§4.1)。`"<reg>v` で覚えた選択を復元する。
+    ("\"", Bind::Simple(SimpleAction::NamedSelection)),
 ];
 
 /// ノーマルモードでオペレータが目的語を待っているあいだの割り当て (vim の operator-pending)。
 ///
 /// モーションは共通の表 ([`MOVEMENT`]) から来る。オペレータを重ねた形 (`dd` `cc`) のために
-/// オペレータも並べる。グループを指す目的語 `ag` はここにだけあり、ノーマルの `a` とぶつからない。
+/// オペレータも並べる。グループを指す目的語 `ag` とレイヤーを指す `al` はここにだけあり、
+/// ノーマルの `a` (文字に打ち足す) とぶつからない。
 const OPERATOR_PENDING: &[(&str, Bind)] = &[
     ("d", Bind::Operator(Operator::Delete)),
     ("y", Bind::Operator(Operator::Yank)),
@@ -294,6 +299,8 @@ const OPERATOR_PENDING: &[(&str, Bind)] = &[
     ("c", Bind::Operator(Operator::Change)),
     // グループ全体を指す目的語 (§4.1)。`dag` `yag` `>ag` `cag`。
     ("ag", Bind::GroupObject),
+    // レイヤーの葉すべてを指す目的語 (§4.1)。`dal` `yal` `>al` `cal`。
+    ("al", Bind::LayerObject),
 ];
 
 /// 変形中の割り当て (§4.1)。量の指定と確定だけ。
@@ -331,6 +338,10 @@ const VISUAL_MODE: &[(&str, Bind)] = &[
     (".", Bind::Simple(SimpleAction::Repeat)),
     // グループを選ぶ。重ねると外側へ広げる (§4.3)。
     ("ag", Bind::GroupObject),
+    // レイヤーの葉すべてを選ぶ。選んでいても置き換える (§4.3)。
+    ("al", Bind::LayerObject),
+    // 今の選択集合を名前つきの枠へ覚える (§4.3)。
+    ("\"", Bind::Simple(SimpleAction::NamedSelection)),
     (
         "m",
         Bind::Simple(SimpleAction::Transform(TransformVerb::Move)),
@@ -564,5 +575,39 @@ mod tests {
             map.mode(Mode::Normal).lookup(&keys("<C-r>")),
             Lookup::Bound(Bind::Simple(SimpleAction::Redo))
         );
+    }
+
+    #[test]
+    fn alはオペレータ待ちとビジュアルに割り当てている() {
+        let map = Keymap::default();
+        assert_eq!(
+            map.operator_pending().lookup(&keys("al")),
+            Lookup::Bound(Bind::LayerObject)
+        );
+        assert_eq!(
+            map.mode(Mode::Visual).lookup(&keys("al")),
+            Lookup::Bound(Bind::LayerObject)
+        );
+        // ノーマルで単独に打った `a` は打ち足す動詞なので、`al` は目的語として引けない。
+        assert_eq!(
+            map.mode(Mode::Normal).lookup(&keys("a")),
+            Lookup::Bound(Bind::Simple(SimpleAction::Append))
+        );
+        assert_eq!(map.mode(Mode::Normal).lookup(&keys("al")), Lookup::None);
+        // ドローモードには無い。
+        assert_eq!(map.mode(Mode::Draw).lookup(&keys("al")), Lookup::None);
+    }
+
+    #[test]
+    fn ダブルクォートはノーマルとビジュアルに割り当てている() {
+        let map = Keymap::default();
+        for mode in [Mode::Normal, Mode::Visual] {
+            assert_eq!(
+                map.mode(mode).lookup(&keys("\"")),
+                Lookup::Bound(Bind::Simple(SimpleAction::NamedSelection)),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(map.mode(Mode::Draw).lookup(&keys("\"")), Lookup::None);
     }
 }

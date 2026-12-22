@@ -108,7 +108,16 @@ pub struct Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AwaitingRegister {
     Record,
-    Play { count: u32 },
+    Play {
+        count: u32,
+    },
+    /// `"` の直後 (§4.3)。次の打鍵が名前つき選択の枠名になる。ビジュアルなら覚え、
+    /// ノーマルならさらに `v` を待つ。
+    Selection,
+    /// `"<reg>` の直後 (§4.1、ノーマル)。次に `v` が来たら枠を復元する。
+    SelectionRestore {
+        register: char,
+    },
 }
 
 /// 打鍵をキーマップより先に横取りする入力待ち。
@@ -210,6 +219,9 @@ pub struct Editor {
     history: History,
     /// `gv` で復元する直前の選択 (§4.3)。オペレータが選択を消費するときに控える。
     last_selection: Vec<ObjectId>,
+    /// 名前つき選択の枠 (§4.3 の `"<reg>`)。`gv` の枠とは別に、エディタの中にだけ持つ。
+    /// ドキュメントにも履歴にも入らず、ファイルにも残らない。
+    named_selections: HashMap<char, Vec<ObjectId>>,
     /// `.` が繰り返す直前の編集 (§4.1)。
     ///
     /// キー列ではなく確定した操作を覚える。対象は再生時に解決し直すので、別の
@@ -268,6 +280,7 @@ impl Default for Editor {
             parser: Parser::default(),
             history: History::default(),
             last_selection: Vec::new(),
+            named_selections: HashMap::new(),
             last_edit: None,
             repeating: false,
             macros: Macros::default(),
@@ -431,6 +444,25 @@ impl Editor {
         self.quit
     }
 
+    /// 入力待ちのキー列。ステータスラインの showcmd (§6) に出す。
+    ///
+    /// パーサが溜めている未確定の入力に、`"` の枠名待ちを足す。`q` / `@` のレジスタ名待ちは
+    /// 出さない (録画中の表示 `rec @a` がすでにあり、重ねると読みにくいため)。
+    pub fn pending_display(&self) -> String {
+        let mut display = self.parser.pending_display().to_owned();
+        if let Some(PendingInput::Register(awaiting)) = &self.pending {
+            match awaiting {
+                AwaitingRegister::Selection => display.push('"'),
+                AwaitingRegister::SelectionRestore { register } => {
+                    display.push('"');
+                    display.push(*register);
+                }
+                AwaitingRegister::Record | AwaitingRegister::Play { .. } => {}
+            }
+        }
+        display
+    }
+
     /// 1打鍵を処理する。
     ///
     /// コマンドラインモードだけはキーマップを引かず、文字入力としてそのまま受ける。
@@ -579,6 +611,10 @@ impl Editor {
             SimpleAction::SetDrawKind(kind) => self.set_draw_kind(kind),
             SimpleAction::Undo => return self.undo(),
             SimpleAction::SelectGroup => return self.select_group(count),
+            SimpleAction::SelectLayer => return self.select_layer(count),
+            SimpleAction::NamedSelection => {
+                self.pending = Some(PendingInput::Register(AwaitingRegister::Selection));
+            }
             SimpleAction::OpenLayer => self.start_path_on_new_layer(),
             SimpleAction::Redo => return self.redo(),
             // ドキュメントを変える単発の編集は `.` の対象になる (§4.1)。
