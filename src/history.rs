@@ -2,8 +2,8 @@
 //!
 //! すべての編集はコマンドとして表現し、undo/redo はその逆適用と再適用で行う。
 //! 履歴は線形ではなく木になっている。undo してから別の編集をすると枝が分かれ、
-//! 古い枝も残る。分岐を辿る操作 (§8 の履歴リプレイ) はまだ無く、`u` / `<C-r>` は
-//! 最新の枝だけを行き来する。
+//! 古い枝も残る。`u` / `<C-r>` は最新の枝だけを行き来する。任意の節へ移るのは
+//! [`History::goto`] (§4.5 の `vink.history_goto`) で、これも同じ逆適用と再適用を使う。
 
 use std::time::SystemTime;
 
@@ -110,6 +110,31 @@ pub enum CommandKind {
     /// マクロ再生のように、一度の打鍵が内部で何度も編集を起こす場合に使う。
     /// 逆適用は逆順に行う。
     Group(Vec<Command>),
+}
+
+impl CommandKind {
+    /// 種類の名前 (§4.5 の `vink.history()` の `label`)。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Insert(_) => "insert",
+            Self::Delete(_) => "delete",
+            Self::Replace { .. } => "replace",
+            Self::Reorder(_) => "reorder",
+            Self::Resize { .. } => "resize",
+            Self::Background { .. } => "background",
+            Self::Layer { .. } => "layer",
+            Self::Group(_) => "group",
+        }
+    }
+}
+
+/// [`History::goto`] が移れない理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GotoError {
+    /// その番号の節が無い。
+    UnknownNode,
+    /// グループの記録中で、まだノードになっていない編集が溜まっている。
+    Recording,
 }
 
 fn replace_all(document: &mut Document, nodes: &[document::Node]) {
@@ -412,6 +437,85 @@ impl History {
         self.nodes[next].command.apply(document);
         self.current = Some(next);
         true
+    }
+
+    /// いまの位置。`None` は何も適用していない根。
+    pub fn current(&self) -> Option<usize> {
+        self.current
+    }
+
+    /// 木の節の数。
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// `index` 番目の節の (親、種類の名前)。範囲外なら `None`。
+    pub fn node(&self, index: usize) -> Option<(Option<usize>, &'static str)> {
+        self.nodes
+            .get(index)
+            .map(|node| (node.parent, node.command.kind.label()))
+    }
+
+    /// 履歴の位置を `target` へ移す (§4.5 の `vink.history_goto`)。
+    ///
+    /// 今の位置と目的の節の共通の先祖まで戻り、そこから目的の節へ適用し直す。
+    /// `None` は根 (何も適用していない状態)。新しいノードは作らないので、枝をまたいでも
+    /// 木は変わらず、未保存の判定 (`is_modified`) も今の位置との比較のまま正しい。
+    /// 今の位置へ移るのは何もしない。
+    ///
+    /// グループ記録中は、まだノードになっていない溜めた編集が取り残されるので移れない
+    /// (今の位置へでも。ドキュメントは溜めた編集の分だけ節の状態から進んでいる)。
+    /// 何も溜まっていないときだけ、グループの行き先を変える。
+    pub fn goto(
+        &mut self,
+        target: Option<usize>,
+        document: &mut Document,
+    ) -> Result<(), GotoError> {
+        if target.is_some_and(|index| index >= self.nodes.len()) {
+            return Err(GotoError::UnknownNode);
+        }
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|group| !group.commands.is_empty())
+        {
+            return Err(GotoError::Recording);
+        }
+        if target == self.current {
+            return Ok(());
+        }
+        // 今の位置と目的の位置から、それぞれ親を根まで辿る。
+        let chain = |from: Option<usize>| {
+            let mut chain = Vec::new();
+            let mut at = from;
+            while let Some(index) = at {
+                chain.push(index);
+                at = self.nodes[index].parent;
+            }
+            chain
+        };
+        let from_here = chain(self.current);
+        let to_there = chain(target);
+        // 両方の鎖の末尾 (根側) から共通の先祖まで数える。
+        let shared = from_here
+            .iter()
+            .rev()
+            .zip(to_there.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        for &index in &from_here[..from_here.len() - shared] {
+            self.nodes[index].command.revert(document);
+        }
+        for &index in to_there[..to_there.len() - shared].iter().rev() {
+            self.nodes[index].command.apply(document);
+        }
+        self.current = target;
+        // グループの始まりで保存していたなら、保存した状態は移動前の節だった。
+        if self.group.is_some() && self.saved_in_group == Some(0) {
+            self.saved_in_group = None;
+            self.saved = SavePoint::At(from_here.first().copied());
+        }
+        Ok(())
     }
 }
 
@@ -786,5 +890,230 @@ mod tests {
         assert!(history.undo(&mut document));
         assert_eq!(xs(&document), vec![0.0]);
         history.end_group();
+    }
+
+    /// 枝の分かれた木。0 を根に、1 と 2 がそれぞれ 0 の子。
+    ///
+    /// ```text
+    ///        0 (insert 0.0)
+    ///       / \
+    ///   1 (100) 2 (200)
+    /// ```
+    fn branched() -> (History, Document) {
+        let (mut history, mut document) = (History::default(), Document::default());
+        add(&mut history, &mut document, 0.0);
+        add(&mut history, &mut document, 100.0);
+        history.undo(&mut document);
+        add(&mut history, &mut document, 200.0);
+        (history, document)
+    }
+
+    #[test]
+    fn gotoは枝をまたいで移る() {
+        let (mut history, mut document) = branched();
+        assert_eq!(history.current(), Some(2));
+        assert_eq!(xs(&document), vec![0.0, 200.0]);
+
+        // 別の枝の 1 へ。共通の先祖 0 まで戻り、そこから 1 を適用する。
+        assert_eq!(history.goto(Some(1), &mut document), Ok(()));
+        assert_eq!(history.current(), Some(1));
+        assert_eq!(xs(&document), vec![0.0, 100.0]);
+
+        // 根へ。何も適用していない状態。
+        assert_eq!(history.goto(None, &mut document), Ok(()));
+        assert_eq!(history.current(), None);
+        assert_eq!(xs(&document), Vec::<f64>::new());
+
+        // 根からは 2 へ一気に進む。
+        assert_eq!(history.goto(Some(2), &mut document), Ok(()));
+        assert_eq!(xs(&document), vec![0.0, 200.0]);
+
+        // 今の位置へは何もしない。
+        assert_eq!(history.goto(Some(2), &mut document), Ok(()));
+        assert_eq!(history.current(), Some(2));
+        assert_eq!(xs(&document), vec![0.0, 200.0]);
+
+        // 祖先へ戻る・子孫へ進む。
+        assert_eq!(history.goto(Some(0), &mut document), Ok(()));
+        assert_eq!(xs(&document), vec![0.0]);
+        assert_eq!(history.goto(Some(2), &mut document), Ok(()));
+        assert_eq!(xs(&document), vec![0.0, 200.0]);
+    }
+
+    #[test]
+    fn gotoは木を変えない() {
+        let (mut history, mut document) = branched();
+        let (count, roots) = (history.node_count(), history.roots.clone());
+        for target in [None, Some(0), Some(1), Some(2)] {
+            history.goto(target, &mut document).unwrap();
+        }
+        assert_eq!(history.node_count(), count, "節は増えない");
+        assert_eq!(history.roots, roots);
+        assert_eq!(history.node_count(), 3);
+        assert_eq!(history.node(0), Some((None, "insert")));
+        assert_eq!(history.node(1), Some((Some(0), "insert")));
+        assert_eq!(history.node(2), Some((Some(0), "insert")));
+        assert_eq!(history.node(3), None, "範囲外");
+    }
+
+    #[test]
+    fn gotoの知らない節はエラーで何も変わらない() {
+        let (mut history, mut document) = branched();
+        for bad in [3, 100] {
+            assert_eq!(
+                history.goto(Some(bad), &mut document),
+                Err(GotoError::UnknownNode)
+            );
+            assert_eq!(history.current(), Some(2));
+            assert_eq!(xs(&document), vec![0.0, 200.0]);
+        }
+    }
+
+    #[test]
+    fn gotoのあともundoとredoが動く() {
+        let (mut history, mut document) = branched();
+        history.goto(Some(1), &mut document).unwrap();
+        assert_eq!(xs(&document), vec![0.0, 100.0]);
+        // `u` は今の位置から 1 つ戻る。
+        assert!(history.undo(&mut document));
+        assert_eq!(xs(&document), vec![0.0]);
+        // redo は最新の枝 (2) を辿るので、100.0 ではなく 200.0 が戻る。
+        assert!(history.redo(&mut document));
+        assert_eq!(history.current(), Some(2));
+        assert_eq!(xs(&document), vec![0.0, 200.0]);
+    }
+
+    #[test]
+    fn gotoは未保存の判定に反映される() {
+        let (mut history, mut document) = branched();
+        // 0 を適用した状態で保存したとする。
+        history.goto(Some(0), &mut document).unwrap();
+        history.mark_saved();
+        assert!(!history.is_modified());
+
+        history.goto(Some(1), &mut document).unwrap();
+        assert!(history.is_modified());
+        history.goto(Some(0), &mut document).unwrap();
+        assert!(!history.is_modified(), "保存した節へ戻れば未保存ではない");
+        history.goto(None, &mut document).unwrap();
+        assert!(history.is_modified(), "保存より前へ戻ると未保存");
+        // 別の枝でも、保存した節そのものなら未保存ではない。
+        history.goto(Some(2), &mut document).unwrap();
+        assert!(history.is_modified());
+        history.goto(Some(0), &mut document).unwrap();
+        assert!(!history.is_modified());
+    }
+
+    #[test]
+    fn 記録中のgotoは溜めた編集があると移れない() {
+        let (mut history, mut document) = branched();
+        history.begin_group();
+        add(&mut history, &mut document, 300.0);
+        add(&mut history, &mut document, 350.0);
+        assert_eq!(
+            history.goto(Some(1), &mut document),
+            Err(GotoError::Recording)
+        );
+        // 今の位置へでも、溜めた編集の分だけ節の状態から進んでいるので移れない。
+        assert_eq!(
+            history.goto(Some(2), &mut document),
+            Err(GotoError::Recording)
+        );
+        assert_eq!(history.current(), Some(2), "移れていない");
+        assert_eq!(
+            xs(&document),
+            vec![0.0, 200.0, 300.0, 350.0],
+            "ドキュメントも同じ"
+        );
+        history.end_group();
+        assert_eq!(history.node(3), Some((Some(2), "group")));
+
+        // 何も溜めていないときは、グループの行き先を変えられる。
+        history.begin_group();
+        assert_eq!(history.goto(Some(1), &mut document), Ok(()));
+        assert_eq!(xs(&document), vec![0.0, 100.0]);
+        // そのあとに編集すれば、移った先の子としてまとまる。
+        add(&mut history, &mut document, 300.0);
+        add(&mut history, &mut document, 400.0);
+        history.end_group();
+        assert_eq!(history.node(4), Some((Some(1), "group")));
+        assert_eq!(xs(&document), vec![0.0, 100.0, 300.0, 400.0]);
+        assert!(history.undo(&mut document));
+        assert_eq!(xs(&document), vec![0.0, 100.0]);
+    }
+
+    #[test]
+    fn 空の記録の始まりで保存していればgotoのあとも判定は正しい() {
+        let (mut history, mut document) = (History::default(), Document::default());
+        add(&mut history, &mut document, 0.0);
+        history.mark_saved();
+        add(&mut history, &mut document, 100.0);
+        history.begin_group();
+        // 何も溜まっていないうちの保存は、今の位置の状態。
+        history.mark_saved();
+        assert!(!history.is_modified());
+        history.goto(Some(0), &mut document).unwrap();
+        history.end_group();
+        assert!(
+            history.is_modified(),
+            "保存した状態 (1) とは違う位置 (0) にいる"
+        );
+        history.goto(Some(1), &mut document).unwrap();
+        assert!(!history.is_modified());
+    }
+
+    #[test]
+    fn 節の種類の名前は編集の種類ごとに決まる() {
+        let (mut history, mut document) = (History::default(), Document::default());
+        add(&mut history, &mut document, 0.0);
+        let layer = document.active_layer();
+        let state = document.layer_state(layer).unwrap();
+        let canvas = document.canvas;
+        let kinds = [
+            // 消す対象の居場所は先に作っておく (push はドキュメントを変えるので)。
+            CommandKind::Delete(document.placements_for_delete(&[id_at(&document, 0)])),
+            CommandKind::Replace {
+                before: Vec::new(),
+                after: Vec::new(),
+            },
+            CommandKind::Reorder(Vec::new()),
+            CommandKind::Resize {
+                from: canvas,
+                to: canvas,
+            },
+            CommandKind::Background {
+                before: None,
+                after: None,
+            },
+            CommandKind::Layer {
+                id: layer,
+                before: state.clone(),
+                after: state,
+            },
+        ];
+        for kind in kinds {
+            history.push(Command::new(kind), &mut document);
+        }
+        history.begin_group();
+        add(&mut history, &mut document, 100.0);
+        add(&mut history, &mut document, 200.0);
+        history.end_group();
+
+        let labels: Vec<&str> = (0..history.node_count())
+            .map(|index| history.node(index).unwrap().1)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "insert",
+                "delete",
+                "replace",
+                "reorder",
+                "resize",
+                "background",
+                "layer",
+                "group"
+            ]
+        );
     }
 }
