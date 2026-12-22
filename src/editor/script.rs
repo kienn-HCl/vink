@@ -35,6 +35,7 @@ use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, V
 
 use kurbo::Point;
 
+use super::popup::{PickerAction, default_palette};
 use super::{Action, Editor, Error, RunResult};
 use crate::cmdline::{ArgKind, Vocabulary};
 use crate::history::History;
@@ -75,7 +76,10 @@ local function api(name)
     return result
   end
 end
-vink = { map = api("map"), command = api("command"), ex = api("ex") }
+vink = {
+  map = api("map"), command = api("command"), ex = api("ex"),
+  popup = api("popup"), pick_color = api("pick_color"),
+}
 -- 標準の print はコンソールへ書くが、Windows の release にはコンソールが無い。
 -- ステータスラインへ回す。引数は空白で繋ぐ (タブはステータスラインで読めないため)。
 local say = api("print")
@@ -96,7 +100,7 @@ const ANONYMOUS_PREFIX: &str = "<Lua#";
 
 /// Lua の状態と、スクリプトが足したもの。
 pub(super) struct Script {
-    lua: Lua,
+    pub(super) lua: Lua,
     /// 前置きが `vink.*` の呼び先として見るテーブル。
     host: Table,
     /// ユーザー定義の `:` コマンド。名前の順に並ぶので、補完にそのまま出せる。
@@ -223,6 +227,7 @@ impl Editor {
         if fresh {
             *self.parser.keymap_mut() = Keymap::default();
             self.script = None;
+            self.popup = None;
         }
         if self.script.is_none() {
             self.script = Some(Script::new().map_err(script_error)?);
@@ -368,7 +373,112 @@ impl Editor {
                 script.printed.push(text);
                 Ok(Value::Nil)
             }
+            "popup" => {
+                let (opts,): (Table,) = lua.unpack_multi(args).map_err(bad)?;
+                self.open_lua_popup(opts)?;
+                Ok(Value::Nil)
+            }
+            "pick_color" => {
+                let (opts,): (Table,) = lua.unpack_multi(args).map_err(bad)?;
+                self.open_lua_pick_color(opts)?;
+                Ok(Value::Nil)
+            }
             _ => Err(format!("unknown function: {name}")),
+        }
+    }
+
+    /// `vink.pick_color(opts)` — 色選択の窓を開く (§4.5)。
+    fn open_lua_pick_color(&mut self, opts: Table) -> Result<(), String> {
+        let colors = match opts.get::<Value>("colors").map_err(|e| message_of(&e))? {
+            Value::Nil => default_palette(),
+            Value::Table(list) => {
+                let mut colors = Vec::new();
+                for item in list.sequence_values::<Value>() {
+                    let item = item.map_err(|e| message_of(&e))?;
+                    let Value::String(text) = item else {
+                        return Err("colors must be a list of color strings".into());
+                    };
+                    let text = text.to_string_lossy();
+                    let color = super::ex::parse_color(&text)
+                        .ok_or_else(|| format!("bad color: {}", text.trim()))?;
+                    colors.push(color);
+                }
+                if colors.is_empty() {
+                    return Err("colors must not be empty".into());
+                }
+                colors
+            }
+            _ => return Err("colors must be a list of color strings".into()),
+        };
+        let current = match opts.get::<Value>("current").map_err(|e| message_of(&e))? {
+            Value::Nil => None,
+            Value::String(text) => {
+                let text = text.to_string_lossy();
+                Some(
+                    super::ex::parse_color(&text)
+                        .ok_or_else(|| format!("bad color: {}", text.trim()))?,
+                )
+            }
+            _ => return Err("current must be a color string".into()),
+        };
+        let on_confirm = match opts
+            .get::<Value>("on_confirm")
+            .map_err(|e| message_of(&e))?
+        {
+            Value::Function(function) => function,
+            _ => return Err("on_confirm must be a function".into()),
+        };
+        let on_cancel = match opts.get::<Value>("on_cancel").map_err(|e| message_of(&e))? {
+            Value::Nil => None,
+            Value::Function(function) => Some(function),
+            _ => return Err("on_cancel must be a function".into()),
+        };
+        self.open_picker(
+            PickerAction::Lua {
+                on_confirm,
+                on_cancel,
+            },
+            colors,
+            current,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    /// ポップアップのコールバックを呼ぶ (§4.5)。
+    ///
+    /// 1回の呼び出しを undo 1単位にまとめ、時間・メモリの上限を掛ける。`.` の対象には
+    /// しない (前の編集を戻す)。戻り値は Lua の値と、`print` で出た知らせ。
+    pub(super) fn call_script_callback<A: mlua::IntoLuaMulti>(
+        &mut self,
+        function: &Function,
+        args: A,
+    ) -> Result<(Value, Option<String>), Error> {
+        let previous_edit = self.last_edit.take();
+        self.history.begin_group();
+        let result = self.with_host(|_| function.call::<Value>(args));
+        self.history.end_group();
+        self.last_edit = previous_edit;
+        match result {
+            Ok(value) => {
+                let printed = if self.script_depth > 0 {
+                    None
+                } else {
+                    self.script
+                        .as_mut()
+                        .map(|script| std::mem::take(&mut script.printed))
+                        .filter(|lines| !lines.is_empty())
+                        .map(|lines| lines.join(" | "))
+                };
+                Ok((value, printed))
+            }
+            Err(error) => {
+                if self.script_depth == 0
+                    && let Some(script) = self.script.as_mut()
+                {
+                    script.printed.clear();
+                }
+                Err(script_error(error))
+            }
         }
     }
 
@@ -467,7 +577,7 @@ fn script_error(error: mlua::Error) -> Error {
 }
 
 /// 包まれた原因まで辿って、中身の文言を取り出す。
-fn message_of(error: &mlua::Error) -> String {
+pub(super) fn message_of(error: &mlua::Error) -> String {
     match error {
         mlua::Error::CallbackError { cause, .. } => message_of(cause),
         mlua::Error::SyntaxError { message, .. } | mlua::Error::RuntimeError(message) => {
@@ -932,6 +1042,527 @@ assert(dofile == nil and loadfile == nil)
             "{}",
             error_text(&editor)
         );
+    }
+
+    // --- ポップアップと色選択 (§4.5) ---
+
+    use crate::editor::DrawCommand;
+
+    fn popup_text(editor: &Editor) -> String {
+        editor
+            .popup()
+            .expect("ポップアップが開いていない")
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn popupは描画コマンドを確かめて開く() {
+        let editor = configured(
+            r##"
+vink.popup({
+  title = "Test",
+  width = 100, height = 50,
+  render = function(state)
+    return {
+      { kind = "fill", x = 0, y = 0, w = 100, h = 20, color = "#112233" },
+      { kind = "frame", x = 1, y = 2, w = 10, h = 10, color = "#445566" },
+      { kind = "line", x1 = 0, y1 = 0, x2 = 10, y2 = 10, color = "#778899" },
+      { kind = "line", x1 = 0, y1 = 0, x2 = 10, y2 = 10, color = "#778899", width = 3 },
+      { kind = "text", x = 2, y = 12, text = "hi", color = "#aabbcc" },
+      { kind = "swatch", x = 5, y = 5, w = 10, h = 10, color = "#ddeeff" },
+    }
+  end,
+})
+"##,
+        );
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        let popup = editor.popup().expect("開いている");
+        assert_eq!(popup.title.as_deref(), Some("Test"));
+        assert_eq!((popup.width, popup.height), (100.0, 50.0));
+        assert_eq!(popup.commands.len(), 6);
+        match &popup.commands[3] {
+            DrawCommand::Line { width, .. } => assert_eq!(*width, 3.0),
+            other => panic!("line ではない: {other:?}"),
+        }
+        match &popup.commands[4] {
+            DrawCommand::Text { text, .. } => assert_eq!(text, "hi"),
+            other => panic!("text ではない: {other:?}"),
+        }
+        // モードは変わらず、文字も受けない。
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert!(!editor.accepts_text());
+    }
+
+    const COUNTER_POPUP: &str = r##"
+result = {}
+vink.popup({
+  title = "count",
+  width = 80, height = 20,
+  state = { count = 0 },
+  render = function(s)
+    return { { kind = "text", x = 0, y = 12, text = "n=" .. s.count, color = "#ffffff" } }
+  end,
+  keys = {
+    ["+"] = function(s) s.count = s.count + 1 end,
+    ["x"] = function() return "close" end,
+  },
+  on_confirm = function(s) result.confirmed = s.count end,
+  on_cancel = function(s) result.cancelled = s.count end,
+})
+vink.command("Confirmed", function() return tostring(result.confirmed) end)
+vink.command("Cancelled", function() return tostring(result.cancelled) end)
+"##;
+
+    #[test]
+    fn popupのキーで状態を変え描き直し確定で同じ表を渡す() {
+        let mut editor = configured(COUNTER_POPUP);
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        assert_eq!(popup_text(&editor), "n=0");
+        // 窓が入力を一手に受ける。`i` も `j` も下のモードへ届かない。
+        let cursor = editor.cursor();
+        feed(&mut editor, "ij");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(editor.cursor(), cursor);
+        assert_eq!(popup_text(&editor), "n=0");
+
+        feed(&mut editor, "++");
+        assert!(editor.popup().is_some());
+        assert_eq!(popup_text(&editor), "n=2");
+        // 知らないキーは黙って捨てる。
+        feed(&mut editor, "z");
+        assert!(editor.message().is_none());
+        assert_eq!(popup_text(&editor), "n=2");
+
+        // Enter は閉じてから on_confirm を呼ぶ。状態の表は同じもの。
+        feed(&mut editor, "<CR>");
+        assert!(editor.popup().is_none());
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        feed(&mut editor, ":Confirmed<CR>");
+        assert_eq!(editor.message().unwrap().text, "2");
+    }
+
+    #[test]
+    fn popupのescはon_cancelを呼んでから閉じる() {
+        let mut editor = configured(COUNTER_POPUP);
+        feed(&mut editor, "+<Esc>");
+        assert!(editor.popup().is_none());
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        feed(&mut editor, ":Cancelled<CR>");
+        assert_eq!(editor.message().unwrap().text, "1");
+        // Esc を呼んだら確定は呼ばれない。
+        feed(&mut editor, ":Confirmed<CR>");
+        assert_eq!(editor.message().unwrap().text, "nil");
+    }
+
+    #[test]
+    fn popupのcloseで返すとon_cancelは呼ばない() {
+        let mut editor = configured(
+            r##"
+vink.popup({
+  width = 10, height = 10,
+  render = function() return {} end,
+  keys = { ["x"] = function() return "close" end },
+  on_cancel = function() error("should not be called") end,
+})
+"##,
+        );
+        feed(&mut editor, "x");
+        assert!(editor.popup().is_none());
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+    }
+
+    #[test]
+    fn popupのキー処理のエラーは窓を開いたまま知らせる() {
+        let mut editor = configured(
+            r##"
+vink.popup({
+  width = 10, height = 10,
+  render = function() return {} end,
+  keys = { ["e"] = function() error("boom") end },
+})
+"##,
+        );
+        feed(&mut editor, "e");
+        assert!(editor.popup().is_some(), "窓は開いたまま");
+        assert!(error_text(&editor).contains("boom"));
+    }
+
+    #[test]
+    fn popupの確定のエラーは閉じたあとに知らせる() {
+        let mut editor = configured(
+            r##"
+vink.popup({
+  width = 10, height = 10,
+  render = function() return {} end,
+  on_confirm = function() error("bad confirm") end,
+})
+"##,
+        );
+        feed(&mut editor, "<CR>");
+        assert!(editor.popup().is_none(), "先に閉じる");
+        assert!(error_text(&editor).contains("bad confirm"));
+    }
+
+    #[test]
+    fn popupの取り消しのエラーは窓を開いたまま知らせる() {
+        let mut editor = configured(
+            r##"
+vink.popup({
+  width = 10, height = 10,
+  render = function() return {} end,
+  on_cancel = function() error("bad cancel") end,
+})
+"##,
+        );
+        feed(&mut editor, "<Esc>");
+        assert!(editor.popup().is_some(), "窓は開いたまま");
+        assert!(error_text(&editor).contains("bad cancel"));
+    }
+
+    #[test]
+    fn popupは開いているあいだ別のpopupを開けない() {
+        let mut editor = configured(
+            r##"
+vink.popup({
+  width = 10, height = 10,
+  render = function() return {} end,
+  keys = {
+    ["p"] = function()
+      vink.popup({ width = 10, height = 10, render = function() return {} end })
+    end,
+    ["c"] = function()
+      vink.pick_color({ on_confirm = function() end })
+    end,
+  },
+})
+"##,
+        );
+        feed(&mut editor, "p");
+        assert!(editor.popup().is_some());
+        assert!(error_text(&editor).contains("already open"));
+        feed(&mut editor, "c");
+        assert!(editor.popup().is_some());
+        assert!(error_text(&editor).contains("already open"));
+    }
+
+    #[test]
+    fn popupの描画コマンドの誤りはエラーになる() {
+        let bad_renders = [
+            "return 42",
+            r#"return { { kind = "fill", x = 0, y = 0, w = 10, h = 10, color = "nope" } }"#,
+            r#"return { { kind = "nope", x = 0, y = 0 } }"#,
+            r#"return { { kind = "fill", x = 0, y = 0, w = 10, h = 10 } }"#,
+            r##"return { { kind = "fill", x = "a", y = 0, w = 10, h = 10, color = "#000000" } }"##,
+            r##"return { { kind = "fill", x = 0, y = 0, w = -1, h = 10, color = "#000000" } }"##,
+            r##"return { { kind = "line", x1 = 0, y1 = 0, x2 = 1, y2 = 1, color = "#000000", width = 0 } }"##,
+            r##"return { { kind = "text", x = 0, y = 0, text = 3, color = "#000000" } }"##,
+        ];
+        for render in bad_renders {
+            let source = format!(
+                "vink.popup({{ width = 10, height = 10, render = function() {render} end }})"
+            );
+            let editor = configured(&source);
+            let message = error_text(&editor);
+            assert!(message.contains("vink.popup"), "{render}: {message}");
+            assert!(editor.popup().is_none(), "{render}");
+        }
+    }
+
+    #[test]
+    fn popupの描き直しの誤りは窓を開いたまま知らせる() {
+        let mut editor = configured(
+            r##"
+vink.popup({
+  width = 10, height = 10,
+  state = { broken = false },
+  render = function(s)
+    if s.broken then
+      return { { kind = "fill", x = 0, y = 0, w = 10, h = 10, color = "nope" } }
+    end
+    return {}
+  end,
+  keys = { ["b"] = function(s) s.broken = true end },
+})
+"##,
+        );
+        feed(&mut editor, "b");
+        assert!(editor.popup().is_some(), "窓は開いたまま");
+        assert!(error_text(&editor).contains("bad color"));
+    }
+
+    #[test]
+    fn popupの引数とキーを確かめる() {
+        let bad = [
+            "vink.popup()",
+            "vink.popup({ height = 10, render = function() return {} end })",
+            "vink.popup({ width = -1, height = 10, render = function() return {} end })",
+            "vink.popup({ width = 10, height = 10 })",
+            "vink.popup({ width = 10, height = 10, render = 1 })",
+            "vink.popup({ width = 10, height = 10, render = function() return {} end, title = 1 })",
+            "vink.popup({ width = 10, height = 10, render = function() return {} end, state = 1 })",
+            "vink.popup({ width = 10, height = 10, render = function() return {} end, on_confirm = 1 })",
+            r##"vink.popup({ width = 10, height = 10, render = function() return {} end, keys = { ["gg"] = function() end } })"##,
+            r##"vink.popup({ width = 10, height = 10, render = function() return {} end, keys = { ["<Esc>"] = function() end } })"##,
+            r##"vink.popup({ width = 10, height = 10, render = function() return {} end, keys = { ["<CR>"] = function() end } })"##,
+            r##"vink.popup({ width = 10, height = 10, render = function() return {} end, keys = { ["<Nope>"] = function() end } })"##,
+            r##"vink.popup({ width = 10, height = 10, render = function() return {} end, keys = { ["x"] = 1 } })"##,
+        ];
+        for source in bad {
+            let editor = configured(source);
+            assert!(editor.message().is_some_and(|m| m.is_error), "{source}");
+            assert!(editor.popup().is_none(), "{source}");
+        }
+    }
+
+    #[test]
+    fn popupのコールバックはundo1回にまとまりドットの対象にならない() {
+        let source = r##"
+vink.command("Open", function()
+  vink.popup({
+    width = 10, height = 10,
+    render = function() return {} end,
+    keys = {
+      ["a"] = function()
+        vink.ex("fill #e76f51")
+        vink.ex("stroke #264653")
+      end,
+    },
+  })
+end)
+"##;
+        let mut editor = configured(source);
+        two_lines(&mut editor);
+        feed(&mut editor, ":fill #00ff00<CR>");
+        assert_eq!(fills(&editor), [None, Some(Color::from_rgb8(0, 255, 0))]);
+        feed(&mut editor, ":Open<CR>");
+        assert!(editor.popup().is_some());
+        feed(&mut editor, "a");
+        assert_eq!(fills(&editor), [None, Some(ACCENT)]);
+        let strokes: Vec<Option<Color>> =
+            editor.document.objects().map(|o| o.style.stroke).collect();
+        assert_eq!(strokes, [Some(Color::BLACK), Some(INK)]);
+        feed(&mut editor, "<Esc>");
+        // `.` はポップアップの前の `:fill #00ff00` のまま。
+        feed(&mut editor, ".");
+        assert_eq!(fills(&editor), [None, Some(Color::from_rgb8(0, 255, 0))]);
+        // 1回の undo でキーの処理の中の2つの編集がまとめて戻る。
+        feed(&mut editor, "uu");
+        assert_eq!(fills(&editor), [None, Some(Color::from_rgb8(0, 255, 0))]);
+        let strokes: Vec<Option<Color>> =
+            editor.document.objects().map(|o| o.style.stroke).collect();
+        assert_eq!(strokes, [Some(Color::BLACK), Some(Color::BLACK)]);
+    }
+
+    #[test]
+    fn 確定コールバックの編集もundo1回にまとまる() {
+        let mut editor = configured(
+            r##"
+vink.command("Open", function()
+  vink.popup({
+    width = 10, height = 10,
+    render = function() return {} end,
+    on_confirm = function()
+      vink.ex("fill #e76f51")
+      vink.ex("stroke #264653")
+    end,
+  })
+end)
+"##,
+        );
+        two_lines(&mut editor);
+        feed(&mut editor, ":Open<CR>");
+        assert!(editor.popup().is_some());
+        feed(&mut editor, "<CR>");
+        assert!(editor.popup().is_none());
+        let styles: Vec<(Option<Color>, Option<Color>)> = editor
+            .document
+            .objects()
+            .map(|o| (o.style.fill, o.style.stroke))
+            .collect();
+        assert_eq!(
+            styles,
+            [(None, Some(Color::BLACK)), (Some(ACCENT), Some(INK))]
+        );
+        feed(&mut editor, "u");
+        let styles: Vec<(Option<Color>, Option<Color>)> = editor
+            .document
+            .objects()
+            .map(|o| (o.style.fill, o.style.stroke))
+            .collect();
+        assert_eq!(
+            styles,
+            [(None, Some(Color::BLACK)), (None, Some(Color::BLACK))]
+        );
+    }
+
+    #[test]
+    fn pick_colorは色を選んで確定するとhexを渡す() {
+        let mut editor = configured(
+            r##"
+picked = {}
+function open_pick()
+  vink.pick_color({
+    colors = { "#ff0000", "#00ff00", "#0000ff" },
+    current = "#00ff00",
+    on_confirm = function(hex) picked.confirm = hex end,
+    on_cancel = function() picked.cancel = true end,
+  })
+end
+vink.command("Pick", function() open_pick() end)
+vink.command("Picked", function()
+  return tostring(picked.confirm) .. "/" .. tostring(picked.cancel)
+end)
+"##,
+        );
+        feed(&mut editor, ":Pick<CR>");
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        let popup = editor.popup().expect("開いている");
+        assert_eq!(popup.title.as_deref(), Some("#00ff00"));
+        assert_eq!(popup.commands.len(), 4, "3色と選択の枠");
+        // 端で止まる。
+        feed(&mut editor, "l");
+        assert_eq!(editor.popup().unwrap().title.as_deref(), Some("#0000ff"));
+        feed(&mut editor, "l");
+        assert_eq!(editor.popup().unwrap().title.as_deref(), Some("#0000ff"));
+        feed(&mut editor, "h");
+        assert_eq!(editor.popup().unwrap().title.as_deref(), Some("#00ff00"));
+        feed(&mut editor, "j");
+        assert_eq!(editor.popup().unwrap().title.as_deref(), Some("#00ff00"));
+        feed(&mut editor, "<CR>");
+        assert!(editor.popup().is_none());
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        feed(&mut editor, ":Picked<CR>");
+        assert_eq!(editor.message().unwrap().text, "#00ff00/nil");
+
+        // 取り消すと on_cancel を呼び、確定は呼ばない。
+        feed(&mut editor, ":Pick<CR>");
+        feed(&mut editor, "l<Esc>");
+        assert!(editor.popup().is_none());
+        feed(&mut editor, ":Picked<CR>");
+        assert_eq!(editor.message().unwrap().text, "#00ff00/true");
+    }
+
+    #[test]
+    fn pick_colorは既定の32色を使う() {
+        let editor = configured(
+            r#"
+vink.pick_color({ on_confirm = function() end })
+"#,
+        );
+        assert!(editor.message().is_none(), "{:?}", editor.message());
+        let popup = editor.popup().expect("開いている");
+        assert_eq!(popup.title.as_deref(), Some("#000000"));
+        assert_eq!(popup.commands.len(), 33, "32色と選択の枠");
+    }
+
+    #[test]
+    fn pick_colorの確定のエラーは閉じたあとに知らせる() {
+        let mut editor = configured(
+            r#"
+vink.pick_color({ on_confirm = function() error("bad color pick") end })
+"#,
+        );
+        feed(&mut editor, "<CR>");
+        assert!(editor.popup().is_none());
+        assert!(error_text(&editor).contains("bad color pick"));
+    }
+
+    #[test]
+    fn pick_colorの取り消しのエラーは窓を開いたまま知らせる() {
+        let mut editor = configured(
+            r#"
+vink.pick_color({
+  on_confirm = function() end,
+  on_cancel = function() error("bad cancel") end,
+})
+"#,
+        );
+        feed(&mut editor, "<Esc>");
+        assert!(editor.popup().is_some());
+        assert!(error_text(&editor).contains("bad cancel"));
+    }
+
+    #[test]
+    fn pick_colorの引数を確かめる() {
+        let bad = [
+            "vink.pick_color()",
+            "vink.pick_color({})",
+            "vink.pick_color({ on_confirm = 1 })",
+            "vink.pick_color({ colors = 1, on_confirm = function() end })",
+            "vink.pick_color({ colors = {}, on_confirm = function() end })",
+            r##"vink.pick_color({ colors = { "#ff0000", "nope" }, on_confirm = function() end })"##,
+            r#"vink.pick_color({ colors = { 1 }, on_confirm = function() end })"#,
+            r#"vink.pick_color({ current = "nope", on_confirm = function() end })"#,
+            r#"vink.pick_color({ on_confirm = function() end, on_cancel = 1 })"#,
+        ];
+        for source in bad {
+            let editor = configured(source);
+            assert!(editor.message().is_some_and(|m| m.is_error), "{source}");
+            assert!(editor.popup().is_none(), "{source}");
+        }
+    }
+
+    #[test]
+    fn pick_colorのコールバックの編集はundo1回にまとまる() {
+        let mut editor = configured(
+            r##"
+vink.command("Pick", function()
+  vink.pick_color({
+    colors = { "#e76f51" },
+    on_confirm = function(hex)
+      vink.ex("fill " .. hex)
+      vink.ex("stroke #264653")
+    end,
+  })
+end)
+"##,
+        );
+        two_lines(&mut editor);
+        feed(&mut editor, ":Pick<CR>");
+        assert!(editor.popup().is_some());
+        feed(&mut editor, "<CR>");
+        assert!(editor.popup().is_none());
+        let styles: Vec<(Option<Color>, Option<Color>)> = editor
+            .document
+            .objects()
+            .map(|o| (o.style.fill, o.style.stroke))
+            .collect();
+        assert_eq!(
+            styles,
+            [(None, Some(Color::BLACK)), (Some(ACCENT), Some(INK))]
+        );
+        feed(&mut editor, "u");
+        let styles: Vec<(Option<Color>, Option<Color>)> = editor
+            .document
+            .objects()
+            .map(|o| (o.style.fill, o.style.stroke))
+            .collect();
+        assert_eq!(
+            styles,
+            [(None, Some(Color::BLACK)), (None, Some(Color::BLACK))]
+        );
+    }
+
+    #[test]
+    fn pick_colorは表示中のpopupの間は開けない() {
+        let mut editor = configured(
+            r#"
+vink.popup({
+  width = 10, height = 10,
+  render = function() return {} end,
+  keys = { ["c"] = function() vink.pick_color({ on_confirm = function() end }) end },
+})
+"#,
+        );
+        feed(&mut editor, "c");
+        assert!(editor.popup().is_some());
+        assert!(error_text(&editor).contains("already open"));
     }
 
     /// 起動時間のうちスクリプトが足す分。`cargo test --release -- --ignored --nocapture 起動時間`

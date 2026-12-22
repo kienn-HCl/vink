@@ -235,3 +235,10 @@ fn 今のレイヤーのほかを薄く描く() {
         "iR8l5j<Space><Esc>:fill #88aaee<CR>i8l5j<Space><Esc>o3lE8l5j<Space><Esc>:fill #cc3333<CR>:set focus<CR>",
     );
 }
+
+/// 色選択のポップアップ。既定の32色を 8×4 に並べ、選んでいる色を枠で示す。
+/// 題には選んでいる色の `#rrggbb` が出る。
+#[test]
+fn 色選択を開く() {
+    assert_snapshot("color_picker", "i6l<Space><Esc>:fill<CR>llllljj");
+}
