@@ -29,8 +29,9 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 
 - 心配していた C のビルドは Windows (MSVC) の CI でそのまま通った。バイナリの増分は +0.6〜0.7MB
   (Rhai は +3.3MB)、クリーンビルドの増分は数秒。
-- スクリプトへ開くのは `vink.map` `vink.command` `vink.ex` の3つで、境界は `:` コマンドの文字列。
-  内部の型 (`Action` など) は見せない。広げるのは §8 の課題。
+- スクリプトへ開くのは当初 `vink.map` `vink.command` `vink.ex` の3つで、境界は `:` コマンドの文字列。
+  M15 で `vink.popup` `vink.pick_color` (描画コマンドの列) と `vink.layers` `vink.history` `vink.history_goto`
+  (単純な表) を足した。内部の型 (`Action` など) は見せない。広げるのは §8 の課題。
 - 結線は `src/editor/script.rs` に閉じている。`&mut Editor` は `Lua::scope` で実行中だけ貸すので
   `unsafe` は無い。
 
@@ -175,7 +176,13 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   ビジュアルなら枠名の打鍵でその場で覚えて (`store_selection`) ノーマルへ戻り、ノーマルならさらに `v` を待って戻す (`restore_named_selection`。
   `gv` と同じく消えたものと focus の外を落とす)。枠はエディタの中だけ (`named_selections`) で、ドキュメントにも履歴にも乗らない。
   showcmd は `Editor::pending_display` がパーサの未確定入力に枠名待ちを足して出す (render はこちらを引く)。
-  まだ実装していないものは §1〜§6 の本文にマイルストーン番号を添えてある。
+- **M15 (拡張の窓) 完了** — `vink.popup` (`editor/popup.rs`) はキャンバスに重ねるモーダルの窓で、Lua が返す描画コマンドの列
+  (fill / frame / line / text / swatch) を描く。開いたときとキー処理のあとに `render(state)` を呼び直し、`keys` の関数が
+  `"close"` を返せば閉じる。Enter / Esc は `on_confirm` / `on_cancel`。色選択の窓は同じ `Popup` の形の組み込みで、
+  `:fill` `:stroke` の引数省略、`:set fill=` `:stroke=` の値省略、`vink.pick_color` が同じものを使う。
+  `vink.layers` `vink.history` `vink.history_goto` は単純な表を返す/受け取るだけで、UI は `docs/init.lua` の例
+  (`:Layers` `:History`、`gl` `gh` に割り当て) に置いた。`al` と名前つき選択 (`"<reg>` `"<reg>v`) も M15 に入る。
+  実装は M15 まで追いついており、§1〜§6 の本文にマイルストーン番号を添えてある。
 
 ### モジュール構成
 
@@ -203,6 +210,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 | `src/editor/points.rs` | 点の編集 (§4.7、M14)。パスの頂点と制御点を掴んで動かす状態と確定 |
 | `src/editor/segment.rs` | `~` (§4.1、M14)。区間の直線と曲線の切り替え |
 | `src/editor/typing.rs` | テキストモード (§4.6、M13) の打っている途中の文字と確定、既にある文字の書き換え (`a` `c`)、文字のペン |
+| `src/editor/popup.rs` | ポップアップと色選択 (§4.5、§6、M15)。Lua の描画コマンドの列、組み込みの色選択の窓、`vink.popup` `vink.pick_color` の本体 |
 | `src/editor/ex.rs` | `:` コマンドの登録表 `EX_COMMANDS` と `:set` の設定の登録表、その処理 (§4.4) |
 | `src/editor/script.rs` | 設定ファイルと拡張 (§4.5)。Lua の状態 `Script`、`vink.*` の本体、ユーザー定義コマンドの実行、`:source` |
 | `src/editor/tests.rs` | エディタのテスト。打鍵を流して振る舞いを確かめる |
@@ -251,6 +259,9 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   `lua.unpack_multi` で受け、失敗は英字の `Err(String)` で返す (前置きが呼んだ行の位置を付けて
   Lua のエラーにする)。ホスト関数の中では `&mut self` がそのまま使える。スクリプトの実行中は
   `script_depth > 0` で、`consume_selection` はこの間何もしない。
+- **ポップアップで一覧や選択の UI を作る** → `vink.popup` (§4.5) に `render` (描画コマンドの列を返す) と
+  `keys` を渡す。コールバックはユーザーコマンドと同じく undo 1回にまとまる。読み取りは `vink.layers` /
+  `vink.history` の表で、見本は `docs/init.lua` の `:Layers` `:History` (テストもこのファイルを読む)。
 - **`:` コマンドを増やす** → `editor/ex.rs` の `EX_COMMANDS` に名前・引数の種類 (`ArgKind`)・
   処理を1行足す。実行も補完もこの表を引くので、ほかに書き足す所は無い。暗黙の対象を変える
   編集なら `repeatable: true` にすると、成功したときに行ごと `.` の対象として覚える。`:set` の設定は

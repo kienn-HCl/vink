@@ -27,7 +27,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 
 ## 現在の状態
 
-開発初期であり、M14 (曲線) まで実装した。
+開発初期であり、M15 (拡張の窓) まで実装した。
 線と図形を描き、オブジェクトを選んで編集や変形をして、SVG として読み書きできる。
 
 - グリッド付きキャンバスの表示
@@ -41,7 +41,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - ドットリピート、マクロ、ヒントジャンプ (`f` でオブジェクトへ、`F` で図形の角や中点へ)
 - グリッドの行・列番号への移動 (`10G` `20|`)
 - カーソルからの相対目盛り(`15j` のようにカウントを打つのに使う)
-- 線と塗りの指定 (`:fill` `:stroke`)
+- 線と塗りの指定 (`:fill` `:stroke`)。引数を省くと色選択のポップアップが開く (`:set fill=` `:set stroke=` と値を省いでも、ペンの色を選ぶ窓が開く)
 - グループ: 一回の作図で描いたものをまとめる、`ag` で指す (`dag` `yag` `vag`)、`:group` `:ungroup`
 - レイヤー: `o` で新しいレイヤーに描く、`:layer` で一覧と切り替え、`:tolayer` で図形を別のレイヤーへ移す、並べ替え・名前の変更・削除・隠す・ロック、`:set focus` で今のレイヤーに絞る。`al` でカーソル直下の図形が属するレイヤーの葉全体を指す (`dal` `yal` `>al`)
 - 画像 (PNG / JPEG) の配置 (`:image`)。他のオブジェクトと同じく動かす・回す・拡大縮小できる。SVG には埋め込んで書き出す
@@ -54,6 +54,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 - ステータスライン(モード / カーソル座標 / 表示倍率 / 入力中のキーシーケンス / 直前のコマンドの結果)
 - Linux と Windows のバイナリの配布 (下の「入手」)
 - Lua の設定ファイルによるキー割り当て・既定値・ユーザー定義コマンド (下の「設定ファイル」)
+- Lua からのポップアップ (`vink.popup`)・色選択 (`vink.pick_color`)・レイヤーと履歴の読み取りと移動 (`vink.layers` `vink.history` `vink.history_goto`)。レイヤーパネルと履歴の一覧は `docs/init.lua` の例 (`:Layers` `:History`)
 
 マイルストーンの全体像と今後の課題は [vink-spec.md](vink-spec.md) の §7 と §8 を参照。
 
@@ -84,6 +85,7 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 | `S` / `R` | 拡大縮小 / 回転。基準点は対象自身の中心 |
 | `v` / `Ctrl-v` | ビジュアルモードへ。通過したものを選ぶ / 矩形で囲って選ぶ |
 | `gv` | 直前の選択を復元してビジュアルモードへ戻る |
+| `"<reg>` | ビジュアルモードでは今の選択を枠 `<reg>` へ覚えてノーマルへ戻る。ノーマルモードでは続く `v` でその枠を戻す (`"<reg>v`)。`<reg>` は英数字1文字 |
 | `"<reg>v` | ビジュアルの `"<reg>` で覚えた選択を復元してビジュアルモードへ戻る。`<reg>` は英数字1文字 |
 | `zi` / `zo` | 拡大 / 縮小。1押しで 1.25 倍、`3zi` のようにカウントを前置できる。固定点はカーソル |
 | `zz` | カーソルを表示領域の中央へ持ってくる |
@@ -187,10 +189,10 @@ Rust + [vello_cpu](https://github.com/linebender/vello) + [softbuffer](https://g
 | `:enew` / `:enew!` | 新しい空のドキュメントを開く |
 | `:q` / `:q!` | 終了 / 未保存の変更を破棄して終了 |
 | `:wq` | 保存して終了 |
-| `:fill #RRGGBB` / `:fill none` | 対象の塗りを指定 / 塗りなし |
-| `:stroke #RRGGBB [幅]` / `:stroke none` | 対象の線の色と幅を指定 / 線なし |
-| `:set fill=#RRGGBB` / `fill=none` | 以後に描くものの塗り |
-| `:set stroke=#RRGGBB` / `stroke=none` / `strokewidth=N` | 以後に描くものの線の色 / 線なし / 線幅 |
+| `:fill #RRGGBB` / `:fill none` | 対象の塗りを指定 / 塗りなし。引数を省くと (`:fill`) 対象の塗りの色を選ぶ窓が開く |
+| `:stroke #RRGGBB [幅]` / `:stroke none` | 対象の線の色と幅を指定 / 線なし。引数を省くと (`:stroke`) 対象の線の色を選ぶ窓が開く |
+| `:set fill=#RRGGBB` / `fill=none` | 以後に描くものの塗り。値を省くと (`:set fill=`) ペンの塗りの色を選ぶ窓が開く |
+| `:set stroke=#RRGGBB` / `stroke=none` / `strokewidth=N` | 以後に描くものの線の色 / 線なし / 線幅。`:set stroke=` と値を省くとペンの線の色を選ぶ窓が開く |
 | `:set gridwidth=N` | グリッド幅を変える |
 | `:text 文字列` | カーソルの位置 (1行目のベースラインの始まり) に文字を置く。色はペンの塗り (無ければ線の色) |
 | `:font 名前` / `:fontsize N` | 対象の文字のフォント / 大きさ。フォント名は `Tab` で補える |
@@ -261,9 +263,18 @@ end)
 vink.map("n", "gs", function() vink.ex("Accent 8") end)
 ```
 
-スクリプトから使えるのは `vink.map` `vink.command` `vink.ex` の3つ。
-エディタへは `:` コマンドの文字列を通して頼む。
+スクリプトから使えるのは次の関数。
+エディタへの編集は `:` コマンドの文字列を通して頼み、読み取りや窓は表と描画コマンドで受け渡す。
+
+- `vink.map(mode, lhs, rhs)` / `vink.command(name, function(args))` / `vink.ex(line)` — キー割り当て・ユーザー定義コマンド・`:` コマンドの実行
+- `vink.popup(opts)` — キャンバスの上にモーダルのポップアップを開く。`render` が描画コマンド (塗り・枠・線・文字・色の見本) の列を返し、`keys` でキーを処理する
+- `vink.pick_color(opts)` — 色選択のポップアップを開く。確定で `on_confirm(hex)` を呼ぶ
+- `vink.layers()` / `vink.history()` / `vink.history_goto(id)` — レイヤーの一覧 (下から順)、undo ツリー、履歴のその位置への移動
+
 もっと長い例は [docs/init.lua](docs/init.lua) にある。
+レイヤーパネル (`:Layers`、`gl`) と履歴の一覧 (`:History`、`gh`) もポップアップで書いてあり、そのまま使える。
+レイヤーパネルは `j` `k` で選んで Enter で切り替え、`h` で隠す・戻す、`l` でロック・外す。
+履歴の一覧は `j` `k` で節を選んで Enter でその位置へ移る。
 
 - `:Accent` は `Tab` で補完に出る。中で何回 `:` コマンドを呼んでも `u` 1回で戻り、`.` で丸ごと繰り返せる。
 - ビジュアルモードで選んでから実行すると、中のどの `vink.ex` も同じ選択に効く。

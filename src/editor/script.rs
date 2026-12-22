@@ -1137,6 +1137,33 @@ assert(dofile == nil and loadfile == nil)
             .unwrap_or_default()
     }
 
+    /// ポップアップの文字を上から順に。
+    fn popup_texts(editor: &Editor) -> Vec<String> {
+        editor
+            .popup()
+            .expect("ポップアップが開いていない")
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 選んでいる行 (塗りの矩形の y)。行の位置 = 行番号 × 18。
+    fn popup_selected_row(editor: &Editor) -> Option<f64> {
+        editor
+            .popup()
+            .expect("ポップアップが開いていない")
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::Fill { y, .. } => Some(*y),
+                _ => None,
+            })
+    }
+
     #[test]
     fn popupは描画コマンドを確かめて開く() {
         let editor = configured(
@@ -1809,6 +1836,80 @@ end)
         assert_ne!(editor.document.canvas, canvas);
         feed(&mut editor, "u");
         assert_eq!(editor.document.canvas, canvas);
+    }
+
+    /// `docs/init.lua` の `:Layers` の例。レイヤーの一覧・切り替え・隠す・ロック。
+    #[test]
+    fn docsのレイヤーパネルの例() {
+        let mut editor = configured(include_str!("../../docs/init.lua"));
+        // 2枚目のレイヤーを作り、名前を変える。下から layer0, sky。
+        feed(&mut editor, "o2l<Space><Esc>");
+        feed(&mut editor, ":layername sky<CR>");
+        // gl にも割り当ててある。初期選択は今のレイヤー (sky)。
+        feed(&mut editor, "gl");
+        assert_eq!(
+            popup_texts(&editor),
+            vec!["  layer0", "* sky"],
+            "下から順に、* が今のレイヤー"
+        );
+        assert_eq!(popup_selected_row(&editor), Some(18.0));
+        // j は端で止まり、k で下の行へ。
+        feed(&mut editor, "j");
+        assert_eq!(popup_selected_row(&editor), Some(18.0));
+        feed(&mut editor, "k");
+        assert_eq!(popup_selected_row(&editor), Some(0.0));
+        // h で隠す。表示は fresh な vink.layers() から作り直される。
+        feed(&mut editor, "h");
+        assert_eq!(popup_texts(&editor), vec!["  layer0 (hidden)", "* sky"]);
+        feed(&mut editor, "h");
+        // l でロック。どちらもキーを押すたびに切り替わる。
+        feed(&mut editor, "l");
+        assert_eq!(popup_texts(&editor), vec!["  layer0 (locked)", "* sky"]);
+        feed(&mut editor, "l");
+        assert_eq!(popup_texts(&editor), vec!["  layer0", "* sky"]);
+        // Enter で選んだレイヤー (layer0) へ切り替えて閉じる。
+        let bottom = editor.document.layers().next().unwrap().id;
+        feed(&mut editor, "<CR>");
+        assert!(editor.popup().is_none());
+        assert_eq!(editor.document.active_layer(), bottom);
+        // Esc で閉じる。
+        feed(&mut editor, "gh");
+        assert!(editor.popup().is_some());
+        feed(&mut editor, "<Esc>");
+        assert!(editor.popup().is_none());
+    }
+
+    /// `docs/init.lua` の `:History` の例。undo ツリーの一覧と history_goto での移動。
+    #[test]
+    fn docsの履歴の例() {
+        let mut editor = configured(include_str!("../../docs/init.lua"));
+        two_lines(&mut editor);
+        // 節は線2本で親子。字下げが深さ、* が今の位置、初期選択は今の位置。
+        feed(&mut editor, "gh");
+        assert_eq!(
+            popup_texts(&editor),
+            vec![" (start)", "   insert", "*    insert"]
+        );
+        assert_eq!(popup_selected_row(&editor), Some(36.0));
+        // k で根まで戻り、Enter でそこへ移る。窓は閉じる。
+        feed(&mut editor, "kk");
+        assert_eq!(popup_selected_row(&editor), Some(0.0));
+        feed(&mut editor, "<CR>");
+        assert!(editor.popup().is_none());
+        assert_eq!(editor.document.leaf_count(), 0);
+        // 開き直すと今の位置は根。j で2つ目の節へ進み、Enter で線2本に戻る。
+        feed(&mut editor, "gh");
+        assert_eq!(
+            popup_texts(&editor),
+            vec!["*(start)", "   insert", "     insert"]
+        );
+        feed(&mut editor, "jj");
+        feed(&mut editor, "<CR>");
+        assert_eq!(editor.document.leaf_count(), 2);
+        // Esc で閉じる。
+        feed(&mut editor, "gh");
+        feed(&mut editor, "<Esc>");
+        assert!(editor.popup().is_none());
     }
 
     /// 起動時間のうちスクリプトが足す分。`cargo test --release -- --ignored --nocapture 起動時間`
