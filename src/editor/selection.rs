@@ -144,7 +144,9 @@ impl Editor {
     /// `:stroke` を続けて呼ぶと、1つめが選択を消費して2つめがカーソル直下に効いてしまう。
     /// 最も外側の呼び出しが終わったところで消費する。
     pub(super) fn consume_selection(&mut self) {
-        if self.script_depth > 0 {
+        // ポップアップが開いているあいだは、閉じるまで選択を保つ (色選択の取り消しで
+        // ビジュアルへ戻れるように)。
+        if self.script_depth > 0 || self.popup.is_some() {
             return;
         }
         let selection = match std::mem::replace(&mut self.state, ModeState::Normal) {

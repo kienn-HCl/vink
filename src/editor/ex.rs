@@ -10,6 +10,7 @@ use std::sync::Arc;
 use kurbo::{Point, Size};
 use peniko::Color;
 
+use super::popup::{PickerAction, StyleField, current_color, default_palette};
 use super::{
     Action, CommandReturn, DONE, Editor, Error, ModeState, ObjectId, RunResult, TargetPolicy, info,
 };
@@ -287,17 +288,11 @@ const VALUE_SETTINGS: &[ValueSetting] = &[
     // ペン。既にあるオブジェクトは変えない。それは `:fill` `:stroke` の役目 (§9)。
     ValueSetting {
         name: "fill",
-        set: |editor, value| {
-            editor.default_style.fill = parse_paint(value).ok_or_else(|| bad_color(value))?;
-            DONE
-        },
+        set: |editor, value| editor.set_pen_color(StyleField::Fill, value),
     },
     ValueSetting {
         name: "stroke",
-        set: |editor, value| {
-            editor.default_style.stroke = parse_paint(value).ok_or_else(|| bad_color(value))?;
-            DONE
-        },
+        set: |editor, value| editor.set_pen_color(StyleField::Stroke, value),
     },
     ValueSetting {
         name: "strokewidth",
@@ -382,7 +377,10 @@ impl Editor {
     }
 
     /// 実行せずにコマンドラインを抜け、入る前のモードへ戻る。
-    fn leave_command_line(&mut self) {
+    pub(super) fn leave_command_line(&mut self) {
+        if !matches!(self.state, ModeState::Command { .. }) {
+            return;
+        }
         if let ModeState::Command { return_to } =
             std::mem::replace(&mut self.state, ModeState::Normal)
         {
@@ -455,8 +453,12 @@ impl Editor {
                 None => Err(format!("unknown command: {name}").into()),
             };
         };
+        let popup_before = self.popup.is_some();
         let result = (command.run)(self, argument)?;
-        if command.repeatable {
+        // 色選択の窓を開いただけの `:fill` は `.` の対象にしない。確定したときに
+        // `:fill #rrggbb` として覚える。
+        let opened_popup = self.popup.is_some() && !popup_before;
+        if command.repeatable && !opened_popup {
             // 行ごと覚え、`.` で読み直す。`:move` などは変形として覚えた量を上書きするが、
             // 同じ行を読めば同じ量になる。
             self.remember_edit(Action::Ex(line.to_owned()));
@@ -501,7 +503,7 @@ impl Editor {
     ///
     /// ドキュメントの編集ではないので履歴には積まない (vim の `:set` も undo できない)。
     fn set_option(&mut self, argument: Option<&str>) -> RunResult {
-        const USAGE: &str = "usage: :set gridwidth=N | fill=#RRGGBB|none | stroke=#RRGGBB|none \
+        const USAGE: &str = "usage: :set gridwidth=N | fill=[#RRGGBB|none] | stroke=[#RRGGBB|none] \
                              | strokewidth=N | font=NAME | fontsize=N | [no]grid[!] | [no]ruler[!]";
         let argument = argument.ok_or(USAGE)?;
         if let Some((name, value)) = argument.split_once('=') {
@@ -718,15 +720,18 @@ impl Editor {
         self.last_edit = None;
         self.state = ModeState::Normal;
         self.pending = None;
+        self.popup = None;
         self.cursor = self.clamp_to_grid(Point::new(
             self.document.canvas.width / 2.0,
             self.document.canvas.height / 2.0,
         ));
     }
 
-    /// `:fill #RRGGBB` / `:fill none` — 対象の塗り (§4.4)。
+    /// `:fill #RRGGBB` / `:fill none` — 対象の塗り (§4.4)。引数を省くと色選択を開く。
     fn set_fill(&mut self, argument: Option<&str>) -> RunResult {
-        let argument = argument.ok_or("usage: :fill #RRGGBB | :fill none")?;
+        let Some(argument) = argument else {
+            return self.open_style_picker(StyleField::Fill);
+        };
         let fill = parse_paint(argument).ok_or_else(|| bad_color(argument))?;
         self.restyle(StylePatch {
             fill: Some(fill),
@@ -734,9 +739,11 @@ impl Editor {
         })
     }
 
-    /// `:stroke #RRGGBB [width]` / `:stroke none` — 対象の線 (§4.4)。
+    /// `:stroke #RRGGBB [width]` / `:stroke none` — 対象の線 (§4.4)。引数を省くと色選択を開く。
     fn set_stroke(&mut self, argument: Option<&str>) -> RunResult {
-        let argument = argument.ok_or("usage: :stroke #RRGGBB [width] | :stroke none")?;
+        let Some(argument) = argument else {
+            return self.open_style_picker(StyleField::Stroke);
+        };
         let mut parts = argument.split_whitespace();
         let color = parts
             .next()
@@ -753,6 +760,37 @@ impl Editor {
             stroke_width: width,
             ..StylePatch::default()
         })
+    }
+
+    /// `:fill` / `:stroke` の引数を省いたときの色選択 (§4.5)。
+    ///
+    /// 暗黙の対象が無ければ窓を開かずにエラー。コマンドラインから開いたときは、
+    /// 取り消しでビジュアルへ戻れるよう、先に入る前のモードへ抜けておく。
+    fn open_style_picker(&mut self, field: StyleField) -> RunResult {
+        let targets = self.resolve(TargetPolicy::Implicit)?;
+        if self.popup.is_some() {
+            return Err("a popup is already open".into());
+        }
+        let current = current_color(&self.document, &targets, field);
+        self.leave_command_line();
+        self.open_picker(PickerAction::Style(field), default_palette(), current)?;
+        DONE
+    }
+
+    /// `:set fill=` / `:set stroke=` — ペンの色 (§4.4)。値を省くと色選択を開く (§4.5)。
+    fn set_pen_color(&mut self, field: StyleField, value: &str) -> RunResult {
+        if value.trim().is_empty() {
+            if self.popup.is_some() {
+                return Err("a popup is already open".into());
+            }
+            let current = field.get(&self.default_style);
+            self.leave_command_line();
+            self.open_picker(PickerAction::Pen(field), default_palette(), current)?;
+            return DONE;
+        }
+        let paint = parse_paint(value).ok_or_else(|| bad_color(value))?;
+        field.set(&mut self.default_style, paint);
+        DONE
     }
 
     /// スタイルの変更を暗黙の対象 (§3.2) へ適用する。

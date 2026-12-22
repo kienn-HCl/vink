@@ -23,6 +23,7 @@ mod draw;
 mod edit;
 mod ex;
 mod points;
+mod popup;
 mod script;
 mod segment;
 mod selection;
@@ -32,6 +33,7 @@ mod typing;
 use draw::DrawState;
 use edit::{Macros, Register};
 use points::PointEditState;
+pub(crate) use popup::{DrawCommand, Popup};
 use selection::{TargetPolicy, VisualKind, VisualState};
 use transform::PendingTransform;
 use typing::TypingState;
@@ -261,6 +263,9 @@ pub struct Editor {
     quit: bool,
     /// 設定と拡張のスクリプト (M10)。設定ファイルを読むまで作らない。
     script: Option<Script>,
+    /// キャンバスの上に重ねるモーダルの窓 (§4.5)。開いているあいだは入力を一手に受ける。
+    /// モードではないので下のモード (ビジュアルなら選択集合) はそのまま残る。
+    pub(super) popup: Option<Popup>,
     /// スクリプトの呼び出しの入れ子の深さ。ユーザー定義コマンドが自分を呼ぶ無限再帰を止める。
     script_depth: u32,
 }
@@ -296,6 +301,7 @@ impl Default for Editor {
             quit: false,
             script: None,
             script_depth: 0,
+            popup: None,
         };
         // キャンバス中央から始める。仕様に定めがないので暫定 (§9)。
         editor.cursor = editor.clamp_to_grid(cursor);
@@ -392,6 +398,9 @@ impl Editor {
     /// ウィンドウ側はこれを見て IME を開け閉めする。ノーマルモードで IME が開いていると、
     /// `hjkl` が仮名になって打てなくなるため。
     pub fn accepts_text(&self) -> bool {
+        if self.popup.is_some() {
+            return false;
+        }
         matches!(self.state, ModeState::Command { .. } | ModeState::Text(_))
     }
 
@@ -509,6 +518,10 @@ impl Editor {
     }
 
     fn dispatch_key_in_mode(&mut self, key: Key) -> RunResult {
+        // ポップアップはモーダルで、開いているあいだは入力を一手に受ける (§4.5)。
+        if self.popup.is_some() {
+            return self.feed_popup_key(key);
+        }
         // `q` / `@` の直後はレジスタ名、ヒント表示中はラベルの入力。キーマップは引かない。
         if let Some(pending) = self.pending.take() {
             return match pending {
