@@ -240,4 +240,57 @@ mod tests {
         view.follow(before.center(), 16.0, CANVAS);
         assert_eq!(view.visible(), before);
     }
+
+    #[test]
+    fn dpiの倍率が可視範囲と縮尺に効く() {
+        let mut view = view();
+        view.set_area(CANVAS, 2.0, CANVAS);
+        assert_eq!(view.scale(), 2.0);
+        assert_eq!(view.zoom(), 1.0);
+        assert_eq!(view.visible(), Rect::new(200.0, 150.0, 600.0, 450.0));
+        view.set_area(CANVAS, 0.0, CANVAS);
+        assert_eq!(view.scale(), 1.0);
+    }
+
+    #[test]
+    fn アフィン変換と画面座標が同じ点へ写す() {
+        let mut view = view();
+        view.set_area(CANVAS, 2.0, CANVAS);
+        view.zoom_by(1, Point::new(200.0, 150.0), CANVAS);
+        assert_ne!(view.origin(), Point::ZERO);
+        let affine = view.affine();
+        let points = [
+            Point::new(0.0, 0.0),
+            Point::new(800.0, 0.0),
+            Point::new(0.0, 600.0),
+            Point::new(800.0, 600.0),
+            Point::new(123.0, 456.0),
+            Point::new(400.0, 300.0),
+        ];
+        for p in points {
+            let by_affine = affine * p;
+            let by_screen = view.to_screen(p);
+            assert!(
+                (by_affine - by_screen).hypot() <= 0.001,
+                "{p:?}: {by_affine:?} != {by_screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 余白が可視範囲より大きくても追従できる() {
+        let mut view = view();
+        view.zoom_by(4, Point::new(400.0, 300.0), CANVAS);
+        let before = view.visible();
+        let cursor = Point::new(700.0, 300.0);
+        let margin = 500.0;
+        assert!(margin > before.width() && margin > before.height());
+        assert!(
+            !before.contains(cursor),
+            "{cursor:?} がすでに見えている: {before:?}"
+        );
+        view.follow(cursor, margin, CANVAS);
+        let after = view.visible();
+        assert!(after.contains(cursor), "追えていない: {after:?}");
+    }
 }
