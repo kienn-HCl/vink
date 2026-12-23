@@ -24,7 +24,7 @@ vim的なモーダル操作で描くキーボード主体のベクターお絵�
 
 - 言語: **Rust** (edition 2024)
 - ウィンドウ/入力: **winit**
-- 描画: **vello_cpu** (https://github.com/linebender/vello) で CPU 上のピクセルに描き、**softbuffer** でウィンドウへ転送する。GPU は使わない。当初は M1 で egui と比べて vello (wgpu のコンピュート版) を採り (比較結果は CLAUDE.md)、のちに vello_cpu へ移した (§9 の「描画バックエンド」)
+- 描画: **vello_cpu** (https://github.com/linebender/vello) で CPU 上のピクセルに描き、**softbuffer** でウィンドウへ転送する。GPU は使わない。当初は M1 で egui と比べて vello (wgpu のコンピュート版) を採り (比較結果は docs/development-history.md)、のちに vello_cpu へ移した (§9 の「描画バックエンド」)
 - ジオメトリ: **kurbo** (vello_cpu と同じ linebender ファミリー)
 - SVG 入出力: **自前** (roxmltree + kurbo の `to_svg` / `from_svg`、色と塗りの値は svgtypes)。当初 §2 が挙げていた usvg / resvg は M6 で外した (§9)
 - テキスト描画: **skrifa** で字形IDと送り幅を引き、vello_cpu の `glyph_run` へ渡す。ステータスラインのフォント (DejaVu Sans Mono) はバイナリに埋め込む

@@ -311,7 +311,8 @@ Nix を使わない場合は、rustup があれば `rust-toolchain.toml` に書�
 ## ドキュメント
 
 - [vink-spec.md](vink-spec.md)：仕様書。設計判断はすべてここが正となる
-- [CLAUDE.md](CLAUDE.md)：開発ガイド。モジュール構成、技術選定の経緯、環境の注意点
+- [CLAUDE.md](CLAUDE.md)：開発ガイド。モジュール構成、環境の注意点
+- [docs/development-history.md](docs/development-history.md)：技術選定の経緯と実装の記録
 
 ## ライセンス
 
