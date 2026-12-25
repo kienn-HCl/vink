@@ -70,7 +70,7 @@ impl Editor {
     ) -> RunResult {
         // ヒントの目的語はラベルを待ってから実行する (§4.1)。
         if target == Target::Hint {
-            return self.start_operator_hint(operator);
+            return self.start_hint(Some(operator));
         }
         let targets = self.resolve_target(target)?;
         self.apply_operator_to(operator, &targets, count, target)
@@ -176,10 +176,7 @@ impl Editor {
                 "already at the back"
             });
         }
-        self.history.push(
-            EditCommand::new(CommandKind::Reorder(moves)),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Reorder(moves));
         DONE
     }
 
@@ -190,10 +187,7 @@ impl Editor {
         if placements.is_empty() {
             return;
         }
-        self.history.push(
-            EditCommand::new(CommandKind::Delete(placements)),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Delete(placements));
     }
 
     /// `y` — 対象をレジスタへ控える。
@@ -223,13 +217,10 @@ impl Editor {
     pub(super) fn group_objects(&mut self, ids: &[ObjectId]) -> Result<ObjectId, Error> {
         let (removals, placement) = self.document.grouping(ids)?;
         let group = placement.node.id();
-        self.history.push(
-            EditCommand::new(CommandKind::Group(vec![
-                EditCommand::new(CommandKind::Delete(removals)),
-                EditCommand::new(CommandKind::Insert(vec![placement])),
-            ])),
-            &mut self.document,
-        );
+        self.commit(CommandKind::group([
+            CommandKind::Delete(removals),
+            CommandKind::Insert(vec![placement]),
+        ]));
         Ok(group)
     }
 
@@ -269,13 +260,10 @@ impl Editor {
         self.history.begin_group();
         for group in groups {
             if let Some((removal, children)) = self.document.ungrouping(group) {
-                self.history.push(
-                    EditCommand::new(CommandKind::Group(vec![
-                        EditCommand::new(CommandKind::Delete(vec![removal])),
-                        EditCommand::new(CommandKind::Insert(children)),
-                    ])),
-                    &mut self.document,
-                );
+                self.commit(CommandKind::group([
+                    CommandKind::Delete(vec![removal]),
+                    CommandKind::Insert(children),
+                ]));
             }
         }
         self.history.end_group();
@@ -318,10 +306,7 @@ impl Editor {
             node.translate(delta);
         }
         let placements = self.document.append_placements(nodes);
-        self.history.push(
-            EditCommand::new(CommandKind::Insert(placements)),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Insert(placements));
         Ok(())
     }
 

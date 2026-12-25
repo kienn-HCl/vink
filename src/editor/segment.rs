@@ -158,13 +158,7 @@ impl Editor {
         let before = leaf.object.clone();
         let mut after = before.clone();
         after.shape = Shape::Path(BezPath::from_vec(elements));
-        self.history.push(
-            EditCommand::new(CommandKind::Replace {
-                before: vec![Node::Object(before)],
-                after: vec![Node::Object(after)],
-            }),
-            &mut self.document,
-        );
+        self.commit_replace(before, after);
         DONE
     }
 }

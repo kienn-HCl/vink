@@ -1,6 +1,7 @@
 //! 位置を動かすモーション (§4.1): `hjkl`、端、`{N}G` `{N}|`、ジャンプリスト。どのモードでも同じに動くこと。
 
 use super::*;
+use crate::editor::jump::JUMP_LIST_LIMIT;
 
 #[test]
 fn hjklはグリッド単位で動く() {

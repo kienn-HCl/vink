@@ -4,6 +4,7 @@
 //! カーソルに付いて動く。編集中はドキュメントを変えず、`ESC` で形だけを `Replace` で差し替える。
 
 use super::*;
+use crate::hint::HintTarget;
 use kurbo::PathEl;
 
 /// 編集中の状態。
@@ -326,15 +327,9 @@ impl Editor {
             .enumerate()
             .filter_map(|(i, grip)| Some((state.grip_point(grip)?, HintTarget::PathPoint(i))))
             .collect();
-        if candidates.is_empty() {
-            return Err("no points to edit".into());
-        }
-        // ラベルはカーソルの所の図形に付く。画面が離れていたら、出す前に戻す (§6)。
+        self.show_hints(candidates, None, "no points to edit")?;
+        // ラベルはカーソルの所の図形に付く。画面が離れていたら戻す (§6)。
         self.follow_cursor();
-        self.pending = Some(PendingInput::Hint {
-            state: HintState::labeled(candidates),
-            operator: None,
-        });
         DONE
     }
 
@@ -402,13 +397,7 @@ impl Editor {
             return;
         }
         after.shape = Shape::Path(path);
-        self.history.push(
-            EditCommand::new(CommandKind::Replace {
-                before: vec![Node::Object(before)],
-                after: vec![Node::Object(after)],
-            }),
-            &mut self.document,
-        );
+        self.commit_replace(before, after);
     }
 
     /// 編集しているあいだ、描かずにおくパス (編集中の形を [`Editor::point_edit_view`] で描く)。

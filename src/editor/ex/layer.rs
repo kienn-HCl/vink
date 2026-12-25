@@ -2,7 +2,7 @@
 
 use crate::document::{LayerState, Node, ROOT, Reposition};
 use crate::editor::{DONE, Editor, Error, ObjectId, RunResult, TargetPolicy, info};
-use crate::history::{Command as EditCommand, CommandKind};
+use crate::history::CommandKind;
 
 /// `:layerhide` などが切り替えるレイヤーの属性。
 #[derive(Debug, Clone, Copy)]
@@ -172,13 +172,10 @@ impl Editor {
         let removals = self.document.placements_for_delete(&members);
         let inserts = self.document.append_placements_to(layer, nodes);
         let count = members.len();
-        self.history.push(
-            EditCommand::new(CommandKind::Group(vec![
-                EditCommand::new(CommandKind::Delete(removals)),
-                EditCommand::new(CommandKind::Insert(inserts)),
-            ])),
-            &mut self.document,
-        );
+        self.commit(CommandKind::group([
+            CommandKind::Delete(removals),
+            CommandKind::Insert(inserts),
+        ]));
         let noun = if count == 1 { "object" } else { "objects" };
         info(format!("{count} {noun} moved to layer {name}"))
     }
@@ -212,15 +209,12 @@ impl Editor {
         if to == from {
             return info("layer not moved");
         }
-        self.history.push(
-            EditCommand::new(CommandKind::Reorder(vec![Reposition {
-                id: active,
-                parent: ROOT,
-                from,
-                to,
-            }])),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Reorder(vec![Reposition {
+            id: active,
+            parent: ROOT,
+            from,
+            to,
+        }]));
         // 並べ替えで取り出して差し戻すと、そのたびに今のレイヤーが動いたレイヤーになる。
         self.document.set_active_layer(active);
         info(format!("layer moved to {}", to + 1))
@@ -257,14 +251,11 @@ impl Editor {
             name: Some(name.to_owned()),
             ..before.clone()
         };
-        self.history.push(
-            EditCommand::new(CommandKind::Layer {
-                id: active,
-                before,
-                after,
-            }),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Layer {
+            id: active,
+            before,
+            after,
+        });
         info(format!("layer: {name}"))
     }
 
@@ -278,10 +269,7 @@ impl Editor {
         }
         let active = self.document.active_layer();
         let placements = self.document.placements_for_delete(&[id]);
-        self.history.push(
-            EditCommand::new(CommandKind::Delete(placements)),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Delete(placements));
         // 今のレイヤー以外を消したなら、今のレイヤーはそのまま。
         if id != active {
             self.document.set_active_layer(active);
@@ -307,10 +295,7 @@ impl Editor {
         if after == before {
             return info(format!("layer {name} is already {}", flag.word(on)));
         }
-        self.history.push(
-            EditCommand::new(CommandKind::Layer { id, before, after }),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Layer { id, before, after });
         info(format!("layer {name}: {}", flag.word(on)))
     }
 

@@ -192,7 +192,7 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
   - マウスは `pointer.rs` がイベントをパンの量かズームの段数に直し、`Editor` のビューだけを動かす。キー列の途中とヒントのラベル待ちでは
     `follow_cursor` を呼ばないので、動かした先を見ながら `f` で飛べる。
 - **M15 のあと (`df<ラベル>`・保存の置き換え・許容半径の下限)**
-  - オペレータの後ろの `f` は `Target::Hint`。`Editor::start_operator_hint` が対象に取れる葉にだけラベルを出し、待っているオペレータは
+  - オペレータの後ろの `f` は `Target::Hint`。`Editor::start_hint` が対象に取れる葉にだけラベルを出し、待っているオペレータは
     `PendingInput::Hint` が持つ。選ばれたら `apply_operator_to` (対象が決まったあとの共通の処理) へ渡し、`.` には `Target::Implicit` で覚える。
   - `svg::write_file` は `safe_write.rs` を通り、同じフォルダの一時ファイルに書いてから `rename` する。置き換えると困るものは直接書く。
   - `Editor::hit_radius` はグリッド幅と、画面上の 4px (`HIT_MIN_SCREEN`) の大きいほう。

@@ -7,7 +7,7 @@ use kurbo::Size;
 
 use crate::document::{Image, Node, Shape, Style};
 use crate::editor::{DONE, Editor, Error, RunResult, info};
-use crate::history::{Command as EditCommand, CommandKind};
+use crate::history::CommandKind;
 use crate::image::ImageData;
 
 /// 画素で `size` の画像を、縦横比を保ったまま `canvas` に収まる最大の大きさにして中央に置く変換。
@@ -34,10 +34,7 @@ impl Editor {
         let shape = Shape::Image(Image::at(self.cursor, Arc::new(data)));
         let object = self.document.new_object(shape, Style::default());
         let placements = self.document.append_placements(vec![Node::Object(object)]);
-        self.history.push(
-            EditCommand::new(CommandKind::Insert(placements)),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Insert(placements));
         self.consume_selection();
         info(format!(
             "image: {} ({}x{})",
@@ -66,13 +63,10 @@ impl Editor {
             affine: fit_into(size, self.document.canvas),
             data: Arc::new(data),
         };
-        self.history.push(
-            EditCommand::new(CommandKind::Background {
-                before: self.document.background.clone(),
-                after: Some(image),
-            }),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Background {
+            before: self.document.background.clone(),
+            after: Some(image),
+        });
         info(format!(
             "background: {} ({}x{})",
             path.display(),
@@ -84,13 +78,10 @@ impl Editor {
     /// `:nobackground` — 下敷きを外す (M12)。`u` で戻る。
     pub(super) fn remove_background(&mut self) -> RunResult {
         let before = self.document.background.clone().ok_or("no background")?;
-        self.history.push(
-            EditCommand::new(CommandKind::Background {
-                before: Some(before),
-                after: None,
-            }),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Background {
+            before: Some(before),
+            after: None,
+        });
         DONE
     }
 
@@ -105,13 +96,10 @@ impl Editor {
             )
             .filter(|s: &Size| s.width > 0.0 && s.height > 0.0)
             .ok_or("usage: :resize WxH")?;
-        self.history.push(
-            EditCommand::new(CommandKind::Resize {
-                from: self.document.canvas,
-                to: size,
-            }),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Resize {
+            from: self.document.canvas,
+            to: size,
+        });
         self.cursor = self.clamp_to_grid(self.cursor);
         DONE
     }
