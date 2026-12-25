@@ -32,7 +32,7 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 | `src/input/keymap.rs` | モード別キーマップ表 (§5) |
 | `src/input/parser.rs` | `[count][operator][count][motion]` のステートマシン (§5) |
 | `src/input/from_winit.rs` | winit のキーイベントを内部表現に落とす境界 |
-| `src/document.rs` | ドキュメントモデル。木 (`Group` と `Object`)、居場所、z順 (前順に辿って導く)、図形の幾何 (§3.1)。`Leaf` がキャンバス座標で読む窓口 |
+| `src/document/` | ドキュメントモデル (§3.1)。`mod.rs` がドキュメント本体と居場所、`shape.rs` が図形の種類と変換、`object.rs` が葉の代表点・注目点・距離、`tree.rs` がグループと剛体変換、`leaf.rs` がキャンバス座標で読む窓口 `Leaf` と z順の辿り、`grouping.rs` が消す・束ねる・ほどくときの居場所、`style.rs` が線と塗り |
 | `src/history.rs` | 編集コマンドと undoツリー (§3.1)。未保存の判定もここ (保存した時点のノードとの比較) |
 | `src/text.rs` | 本文の整形 (M13)。parley でフォントを選んで字を並べ、結果を覚えておく。同梱フォントと OS のフォントの一覧 |
 | `src/image.rs` | 画像のデータ (§3.1、M12)。PNG / JPEG を読み、元のバイト列と描画用の `Pixmap` を持つ。data URI との変換 |
