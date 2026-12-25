@@ -202,7 +202,8 @@ const MOVEMENT: &[(&str, Bind)] = &[
     ("g0", Bind::Motion(MotionKind::ScreenLeft)),
     ("gm", Bind::Motion(MotionKind::ScreenMiddleColumn)),
     ("g$", Bind::Motion(MotionKind::ScreenRight)),
-    // オブジェクトへのヒントジャンプ (§4.1)。ビジュアルでは選択への個別追加になる。
+    // オブジェクトへのヒントジャンプ (§4.1)。ビジュアルでは選択への個別追加になり、
+    // オペレータ待ちのあいだは選んだ1つを目的語にする。
     ("f", Bind::Simple(SimpleAction::Hint)),
     // カーソル直下のオブジェクトの注目点へのヒントジャンプ (§4.1)。ドローモードで
     // 既存の図形の角や端点へ繋ぐのに使う。
@@ -288,7 +289,8 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
 /// ノーマルモードでオペレータが目的語を待っているあいだの割り当て (vim の operator-pending)。
 ///
 /// モーションは共通の表 ([`MOVEMENT`]) から来る。オペレータを重ねた形 (`dd` `cc`) のために
-/// オペレータも並べる。グループを指す目的語 `ag` とレイヤーを指す `al` はここにだけあり、
+/// オペレータも並べる。共通の表の `f` は、オペレータ待ちのあいだだけ目的語になる (§4.1)。
+/// グループを指す目的語 `ag` とレイヤーを指す `al` はここにだけあり、
 /// ノーマルの `a` (文字に打ち足す) とぶつからない。
 const OPERATOR_PENDING: &[(&str, Bind)] = &[
     ("d", Bind::Operator(Operator::Delete)),

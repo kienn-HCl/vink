@@ -331,7 +331,10 @@ impl Editor {
         }
         // ラベルはカーソルの所の図形に付く。画面が離れていたら、出す前に戻す (§6)。
         self.follow_cursor();
-        self.pending = Some(PendingInput::Hint(HintState::labeled(candidates)));
+        self.pending = Some(PendingInput::Hint {
+            state: HintState::labeled(candidates),
+            operator: None,
+        });
         DONE
     }
 

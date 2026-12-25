@@ -3,6 +3,9 @@
 use super::*;
 use crate::document::Leaf;
 
+/// 許容半径の画面上での下限 (論理px / §3.4)。
+const HIT_MIN_SCREEN: f64 = 4.0;
+
 /// 操作が対象をどう決めるか (§3.2)。対象を取る操作はどれもこのどちらかを宣言する。
 ///
 /// どちらも、対象が無ければエラーにして何も変えない。
@@ -198,8 +201,11 @@ impl Editor {
     /// 既定値の固定ではなく現在の幅に追従させるのは、`w` の着地点が代表点をグリッドへ
     /// 丸めた位置であり、その丸めのずれが最大で交点間隔の半対角になるため。固定にすると
     /// `:set` でグリッドを広げたとたん、着地した先で対象を掴めなくなる。
+    ///
+    /// グリッドを細かくすると画面上で小さくなりすぎるので、画面の [`HIT_MIN_SCREEN`] を
+    /// 下限にする (§9)。論理px で決めるので DPI は掛けない。
     pub fn hit_radius(&self) -> f64 {
-        self.grid
+        self.grid.max(HIT_MIN_SCREEN / self.view.zoom())
     }
 
     /// カーソル直下のオブジェクト (木の葉)。複数あればカーソルに近いほう、
@@ -215,7 +221,7 @@ impl Editor {
     }
 
     /// 葉が操作の対象に取れるか。`:set focus` のあいだは今のレイヤーの葉だけ (§4.4)。
-    fn in_focus(&self, leaf: &Leaf) -> bool {
+    pub(super) fn in_focus(&self, leaf: &Leaf) -> bool {
         !self.focus || leaf.layer() == Some(self.document.active_layer())
     }
 
@@ -387,6 +393,8 @@ impl Editor {
             Target::Implicit => self.resolve(TargetPolicy::Implicit),
             Target::Group(levels) => Ok(vec![self.group_at_cursor(levels)?]),
             Target::Layer => Ok(self.layer_targets_at_cursor()?),
+            // ヒントの目的語はラベルで選ばれた1つに決まるので、ここでは解決しない。
+            Target::Hint => unreachable!("ヒントの目的語はラベルで決まる"),
         }
     }
 

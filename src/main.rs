@@ -21,6 +21,7 @@ mod mode;
 mod panic_log;
 mod pointer;
 mod render;
+mod safe_write;
 mod svg;
 mod text;
 mod view;

@@ -536,6 +536,24 @@ mod basics {
     }
 
     #[test]
+    fn グリッドを細かくしても画面の4pxぶんは掴める() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // (96,96)-(112,96)
+        feed(&mut editor, ":set gridwidth=1<CR>");
+        editor.cursor = Point::new(100.0, 100.0);
+        assert_eq!(z_under_cursor(&editor), Some(0));
+        editor.cursor = Point::new(100.0, 101.0);
+        assert_eq!(z_under_cursor(&editor), None);
+
+        // 拡大すれば同じ 4px が短い長さになり、細かく狙える。格子1つぶんよりは縮まない。
+        editor.cursor = Point::new(100.0, 100.0);
+        feed(&mut editor, "3zi");
+        assert_eq!(z_under_cursor(&editor), None);
+        feed(&mut editor, "20zi");
+        assert_eq!(editor.hit_radius(), 1.0);
+    }
+
+    #[test]
     fn 重なった線はz順で上のものを拾う() {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
@@ -4892,6 +4910,271 @@ mod point_hint_tests {
             3,
             "線のほう (頂点2つと中点)"
         );
+    }
+}
+
+#[cfg(test)]
+mod operator_hint_tests {
+    //! オペレータの後ろの `f` — `df<label>` など (§4.1、§9)。
+    use super::basics::{editor_at, feed};
+    use super::*;
+    use crate::hint::HintTarget;
+
+    /// (x, y) から右へ 2グリッドの線を1本描く。
+    fn draw_line(editor: &mut Editor, x: f64, y: f64) {
+        editor.cursor = Point::new(x, y);
+        feed(editor, "i2l<Space><Esc>");
+    }
+
+    fn label_for_object(editor: &Editor, id: ObjectId) -> String {
+        editor
+            .hints()
+            .expect("ヒントが出ている")
+            .hints
+            .iter()
+            .find(|hint| hint.target == HintTarget::Object(id))
+            .unwrap_or_else(|| panic!("{id:?} にラベルが無い"))
+            .label
+            .clone()
+    }
+
+    /// 葉の y の一覧 (z順)。
+    fn ys(editor: &Editor) -> Vec<f64> {
+        editor
+            .document
+            .leaves()
+            .map(|leaf| leaf.bounding_box().y0)
+            .collect()
+    }
+
+    /// 縦に並べた線3本 (y = 96, 160, 304)。カーソルは (0, 0)。
+    fn three_lines() -> Editor {
+        let mut editor = editor_at(0.0, 0.0);
+        draw_line(&mut editor, 96.0, 96.0);
+        draw_line(&mut editor, 96.0, 160.0);
+        draw_line(&mut editor, 96.0, 304.0);
+        editor.cursor = Point::new(0.0, 0.0);
+        editor
+    }
+
+    #[test]
+    fn dfは選んだ1つだけを消しカーソルとジャンプリストを変えない() {
+        let mut editor = three_lines();
+        let chosen = editor.document.nth_leaf(2).unwrap().id;
+        feed(&mut editor, "df");
+        let label = label_for_object(&editor, chosen);
+        feed(&mut editor, &label);
+
+        assert!(editor.hints().is_none());
+        assert_eq!(ys(&editor), vec![96.0, 160.0], "間の線は残る");
+        assert_eq!(editor.cursor(), Point::new(0.0, 0.0));
+        assert!(editor.jumps.entries.is_empty(), "ジャンプリストに積まない");
+
+        feed(&mut editor, "u");
+        assert_eq!(ys(&editor), vec![96.0, 160.0, 304.0], "u 1回で戻る");
+    }
+
+    #[test]
+    fn yfで選んだ1つをヤンクして貼れる() {
+        let mut editor = three_lines();
+        let chosen = editor.document.nth_leaf(1).unwrap().id;
+        feed(&mut editor, "yf");
+        let label = label_for_object(&editor, chosen);
+        feed(&mut editor, &label);
+        assert_eq!(ys(&editor), vec![96.0, 160.0, 304.0], "ヤンクは消さない");
+
+        editor.cursor = Point::new(400.0, 400.0);
+        feed(&mut editor, "p");
+        assert_eq!(editor.document.leaf_count(), 4);
+        // 貼ったものはヤンク時のカーソル (0, 0) との相対配置を保って (400, 400) へ移る。
+        assert_eq!(ys(&editor).last(), Some(&560.0));
+    }
+
+    #[test]
+    fn オペレータのfは重なり順を1段だけ変える() {
+        let mut editor = three_lines();
+        let chosen = editor.document.nth_leaf(0).unwrap().id;
+        feed(&mut editor, ">f");
+        let label = label_for_object(&editor, chosen);
+        feed(&mut editor, &label);
+        assert_eq!(ys(&editor), vec![160.0, 96.0, 304.0]);
+
+        feed(&mut editor, "u");
+        let chosen = editor.document.nth_leaf(2).unwrap().id;
+        feed(&mut editor, "<lt>f");
+        let label = label_for_object(&editor, chosen);
+        feed(&mut editor, &label);
+        assert_eq!(ys(&editor), vec![96.0, 304.0, 160.0]);
+    }
+
+    #[test]
+    fn cfは文字ならテキストモード図形ならドローモードへ移る() {
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, ":text abc<CR>");
+        let text = editor.document.nth_leaf(0).unwrap().id;
+        editor.cursor = Point::new(0.0, 0.0);
+        feed(&mut editor, "cf");
+        let label = label_for_object(&editor, text);
+        feed(&mut editor, &label);
+        assert_eq!(editor.mode(), Mode::Text);
+
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "iR8l8j<Space><Esc>");
+        let rect = editor.document.nth_leaf(0).unwrap().id;
+        editor.cursor = Point::new(0.0, 0.0);
+        feed(&mut editor, "cf");
+        let label = label_for_object(&editor, rect);
+        feed(&mut editor, &label);
+        assert_eq!(editor.mode(), Mode::Draw);
+        assert_eq!(
+            editor.cursor(),
+            Point::new(96.0, 96.0),
+            "cc と同じく始点へ移る"
+        );
+    }
+
+    #[test]
+    fn dfのescと無いラベルは何も変えずドットも変えない() {
+        let mut editor = three_lines();
+        feed(&mut editor, "df");
+        assert_eq!(editor.pending_display(), "df");
+        feed(&mut editor, "<Esc>");
+        assert!(editor.hints().is_none());
+        assert_eq!(ys(&editor), vec![96.0, 160.0, 304.0]);
+        assert!(editor.last_edit.is_none(), "`.` の記録は変えない");
+
+        feed(&mut editor, "df");
+        // 3候補のラベルは a s d なので、z はどのラベルにも合わない。
+        feed(&mut editor, "z");
+        let message = editor.message().unwrap();
+        assert!(message.is_error);
+        assert_eq!(message.text, "no such hint");
+        assert_eq!(ys(&editor), vec![96.0, 160.0, 304.0]);
+        assert!(editor.last_edit.is_none());
+
+        // そのあと `f` は普通のジャンプに戻る。
+        feed(&mut editor, "f");
+        assert_eq!(editor.hints().unwrap().hints.len(), 3);
+        let label = editor.hints().unwrap().hints[1].label.clone();
+        feed(&mut editor, &label);
+        assert_eq!(editor.cursor(), Point::new(96.0, 160.0));
+    }
+
+    #[test]
+    fn dfのあとのドットはカーソル直下を消す() {
+        let mut editor = three_lines();
+        editor.cursor = Point::new(96.0, 96.0);
+        let chosen = editor.document.nth_leaf(2).unwrap().id;
+        feed(&mut editor, "df");
+        let label = label_for_object(&editor, chosen);
+        feed(&mut editor, &label);
+        assert_eq!(ys(&editor), vec![96.0, 160.0]);
+
+        feed(&mut editor, ".");
+        assert_eq!(ys(&editor), vec![160.0], "カーソル直下を消す");
+
+        // カーソル直下に何も無ければエラー。
+        feed(&mut editor, ".");
+        let message = editor.message().unwrap();
+        assert!(message.is_error);
+        assert_eq!(message.text, "no object under the cursor");
+        assert_eq!(ys(&editor), vec![160.0]);
+    }
+
+    #[test]
+    fn オペレータのfはfocusと隠したレイヤーを対象にしない() {
+        let mut editor = editor_at(0.0, 0.0);
+        draw_line(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 160.0);
+        feed(&mut editor, "o2l<Space><Esc>");
+        editor.cursor = Point::new(0.0, 0.0);
+
+        feed(&mut editor, ":set focus<CR>df");
+        let hints = editor.hints().unwrap();
+        assert_eq!(hints.hints.len(), 1, "今のレイヤーの図形だけ");
+        let HintTarget::Object(id) = hints.hints[0].target else {
+            panic!("オブジェクトを指す");
+        };
+        assert_eq!(
+            editor.document.layer_of(id),
+            Some(editor.document.active_layer())
+        );
+        feed(&mut editor, "<Esc>");
+
+        // オペレータの付かない `f` の候補は変えない。
+        feed(&mut editor, "f");
+        assert_eq!(editor.hints().unwrap().hints.len(), 2);
+        feed(&mut editor, "<Esc>");
+
+        // 隠したレイヤーにはラベルを付けない。
+        feed(&mut editor, ":set nofocus<CR>:layerhide 1<CR>df");
+        assert_eq!(editor.hints().unwrap().hints.len(), 1);
+        feed(&mut editor, "<Esc>");
+        feed(&mut editor, ":layerhide 2<CR>df");
+        assert!(editor.hints().is_none());
+        assert_eq!(editor.message().unwrap().text, "no objects to jump to");
+    }
+
+    #[test]
+    fn cfで画像を選ぶとエラーがステータスラインに出る() {
+        let path =
+            std::env::temp_dir().join(format!("vink-operator-hint-{}.png", std::process::id()));
+        std::fs::write(&path, crate::image::tests::png(16, 16)).unwrap();
+        let mut editor = editor_at(0.0, 0.0);
+        feed(&mut editor, &format!(":image {}<CR>", path.display()));
+        let id = editor.document.nth_leaf(0).unwrap().id;
+        editor.cursor = Point::new(400.0, 400.0);
+        feed(&mut editor, "cf");
+        let label = label_for_object(&editor, id);
+        feed(&mut editor, &label);
+
+        let message = editor.message().unwrap();
+        assert!(message.is_error);
+        assert_eq!(message.text, "c works on a single path, shape or text");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(editor.document.leaf_count(), 1, "画像は消えない");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn マクロにdfを録って再生できる() {
+        let mut editor = three_lines();
+        feed(&mut editor, "qa");
+        feed(&mut editor, "df");
+        // 3本なので先頭のラベルは a。先頭を消す。
+        feed(&mut editor, "a");
+        feed(&mut editor, "q");
+        assert_eq!(ys(&editor), vec![160.0, 304.0]);
+
+        // 再生すると残りの先頭も同じく a なので、もう1本消える。
+        feed(&mut editor, "@a");
+        assert_eq!(ys(&editor), vec![304.0]);
+        feed(&mut editor, "@a");
+        assert!(ys(&editor).is_empty());
+    }
+
+    #[test]
+    fn オペレータのfはshowcmdにdfと出る() {
+        let mut editor = three_lines();
+        for (keys, shown) in [
+            ("df", "df"),
+            ("yf", "yf"),
+            (">f", ">f"),
+            ("<lt>f", "<f"),
+            ("cf", "cf"),
+        ] {
+            feed(&mut editor, keys);
+            assert_eq!(editor.pending_display(), shown, "{keys}");
+            feed(&mut editor, "<Esc>");
+            assert_eq!(editor.pending_display(), "", "{keys}");
+        }
+        // 普通の `f` は今までどおり何も出さない。ビジュアルの `f` も同じ。
+        feed(&mut editor, "f");
+        assert_eq!(editor.pending_display(), "");
+        feed(&mut editor, "<Esc>");
+        feed(&mut editor, "vf");
+        assert_eq!(editor.pending_display(), "");
+        feed(&mut editor, "<Esc><Esc>");
     }
 }
 

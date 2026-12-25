@@ -229,9 +229,21 @@ impl Parser {
                 Outcome::Pending
             }
             Bind::Simple(action) => {
-                if self.operator.is_some() {
-                    // 単発動作はオペレータの目的語にならない。
-                    return self.unbound();
+                if let Some(operator) = self.operator {
+                    // オペレータの目的語になる単発動作は `f` だけ (§4.1)。`F` などは
+                    // 目的語にしない。
+                    if action != SimpleAction::Hint {
+                        return self.unbound();
+                    }
+                    if let Some(outcome) = self.reject_unused_count(action.uses_count()) {
+                        return outcome;
+                    }
+                    self.reset();
+                    return Outcome::Action(Action::Operate {
+                        operator,
+                        target: Target::Hint,
+                        count: 1,
+                    });
                 }
                 if let Some(outcome) = self.reject_unused_count(action.uses_count()) {
                     return outcome;
@@ -661,6 +673,40 @@ mod tests {
                 "{keys}"
             );
         }
+    }
+
+    #[test]
+    fn オペレータの後ろのfはヒントの目的語になる() {
+        for (keys, operator) in [
+            ("df", Operator::Delete),
+            ("yf", Operator::Yank),
+            (">f", Operator::BringForward),
+            ("<lt>f", Operator::SendBackward),
+            ("cf", Operator::Change),
+        ] {
+            assert_eq!(
+                feed(keys),
+                Outcome::Action(Action::Operate {
+                    operator,
+                    target: Target::Hint,
+                    count: 1,
+                }),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn オペレータの後ろのfにカウントを付けるとエラー() {
+        for (keys, name) in [("d3f", "df"), ("3df", "df"), ("3>f", ">f")] {
+            assert_eq!(feed(keys), Outcome::CountNotAllowed(name.into()), "{keys}");
+        }
+    }
+
+    #[test]
+    fn 大文字のfはオペレータの目的語にならない() {
+        // 注目点を指す `F` は目的語にならない (§4.1)。
+        assert_eq!(feed("dF"), Outcome::Unbound("dF".into()));
     }
 
     #[test]
