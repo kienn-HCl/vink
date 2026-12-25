@@ -53,6 +53,7 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 | `src/editor/script.rs` | 設定ファイルと拡張 (§4.5)。Lua の状態 `Script`、`vink.*` の本体、ユーザー定義コマンドの実行、`:source` |
 | `src/editor/tests.rs` | エディタのテスト。打鍵を流して振る舞いを確かめる |
 | `src/render/` | 画面の描画 (§6)。`frame.rs` が vello_cpu の描画先、`text.rs` はステータスラインの文字 (英字は DejaVu、ほかは同梱の Noto Sans JP)、`snapshot.rs` は描画のスナップショットテスト |
+| `src/pointer.rs` | マウスのイベントをパンの量とズームの段数に直す (§6)。winit のウィンドウ無しで試せる |
 | `src/app.rs` | winit イベントループと、描いたピクセルを softbuffer でウィンドウへ出す結線 |
 | `src/ime.rs` | コマンドラインを抜けるときに IME の日本語入力をオフにする (M13)。fcitx5 (`fcitx5-remote -c`) と Windows (IMM) |
 | `src/panic_log.rs` | 落ちたときの内容を `vink-panic.log` に残す (§9 の配布) |
@@ -122,7 +123,7 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 - **ヒントで指すものを増やす** → `hint.rs` の `HintTarget` に variant を足し、
   `Editor::take_hint` に着地の仕方を書く。ラベルの振り方と入力は `HintState::labeled` が共通で持つ。
   図形の注目点 (`F` の候補) を変えるなら `Object::snap_points`。
-- **文法の語を増やす** → `command.rs` に variant を足す。オペレータとモーションは
+- **文法の語を増やす** → `command.rs` に variant を足す。カウントを使うかを `uses_count` に書く (使わない語に付けるとパーサがエラーにする)。オペレータとモーションは
   型で分かれており、パーサ側の変更は不要。オペレータが量を持つなら (`>` `<` の段数)、
   `Action::Operate` の `count` を使う。目的語を省いた形 (`3>>`、ビジュアルの `3>`) の
   カウントがそこに入り、モーションを取ったときは 1 になる。処理は `editor/edit.rs` の

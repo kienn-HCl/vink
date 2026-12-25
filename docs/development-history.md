@@ -183,4 +183,11 @@ M10 の設定と拡張は **mlua (Lua 5.4、`vendored` で Lua 本体を同梱�
 - **M14 のあと (下敷きの見え方)** — `:set backgroundvisible` / `nobackgroundvisible` / `backgroundvisible!` で下敷きを隠し、
   `:set backgroundopacity=N` (0〜1、既定 0.5) で濃さを変える。どちらも見え方の設定 (`Editor` のフィールド) で、履歴にも SVG にも入らない。
   隠しても下敷きそのものは消さない (`:nobackground` とは別)。
-  実装は M15 まで追いついており、§1〜§6 の本文にマイルストーン番号を添えてある。
+- **M15 のあと (保存の安全・SVG の読み込み・カウント・マウス)**
+  - 閉じる操作は `Editor::request_close` が決める。未保存の変更か確定していない作図など (`Editor::has_uncommitted`) があれば1回目を止め、
+    打鍵か文字入力で数え直す (`close_armed`)。`:w` は別の既存ファイルを拒否し、`:w!` `:wq!` `:x!` で上書きする (`is_other_existing_file`)。
+  - `svg.rs` の `canvas_and_transform` が `width` `height` と `viewBox` からキャンバスと写す変換を求め、`Rigid::split` の残りとして葉へ焼き込む。
+    長さは `parse_px` が単位を直す。`<g>` の外の図形は続くものどうしで1枚のレイヤーになる。飛ばした要素の数は `ReadSvg::skipped` で `:e` へ渡る。
+  - 使わないカウントはパーサがエラーにする (`Outcome::CountNotAllowed`)。使うかどうかは語彙の `uses_count` が決める。
+  - マウスは `pointer.rs` がイベントをパンの量かズームの段数に直し、`Editor` のビューだけを動かす。キー列の途中とヒントのラベル待ちでは
+    `follow_cursor` を呼ばないので、動かした先を見ながら `f` で飛べる。
