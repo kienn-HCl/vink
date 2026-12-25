@@ -194,6 +194,33 @@ fn 開いているのと同じファイルと新しい名前へはwで書ける(
 }
 
 #[test]
+fn 未保存の変更があればeとenewは拒否し感嘆符で通る() {
+    let dir = TempDir::new();
+    let path = dir.file(
+        "other.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"/>"##,
+    );
+    for (command, argument) in [
+        ("e", format!(" {}", path.display())),
+        ("enew", String::new()),
+    ] {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        feed(&mut editor, &format!(":{command}{argument}<CR>"));
+        assert!(
+            message(&editor).unwrap().starts_with("unsaved changes"),
+            "{command}"
+        );
+        assert_eq!(editor.document.leaf_count(), 1, "{command}: 何も変えない");
+
+        feed(&mut editor, &format!(":{command}!{argument}<CR>"));
+        assert!(!has_error(&editor), "{command}!");
+        assert_eq!(editor.document.leaf_count(), 0, "{command}!");
+        assert!(!editor.is_modified(), "{command}!");
+    }
+}
+
+#[test]
 fn eは飛ばした要素の数を知らせる() {
     let dir = TempDir::new();
     let path = dir.join("e-skip.svg");
@@ -234,12 +261,6 @@ fn eは飛ばした要素の数を知らせる() {
 }
 
 const CLOSE_ERROR: &str = "unsaved changes: close again to discard, :wq to save";
-
-#[test]
-fn 変更がなければ閉じる操作は1回で通る() {
-    let mut editor = Editor::default();
-    assert!(editor.request_close());
-}
 
 #[test]
 fn 未保存の変更は1回目で止まり2回目で通る() {

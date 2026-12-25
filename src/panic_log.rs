@@ -57,6 +57,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 実行ファイルの隣を第一候補にする() {
+        let path = log_beside_exe().expect("実行ファイルのパスが取れない");
+        assert_eq!(
+            path,
+            std::env::current_exe().unwrap().with_file_name(LOG_NAME)
+        );
+    }
+
+    #[test]
     fn 書ける場所が必ず1つ見つかる() {
         // 実行ファイルの隣が駄目でも一時ディレクトリがある。
         assert!(open_log().is_some());

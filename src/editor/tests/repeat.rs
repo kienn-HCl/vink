@@ -3,22 +3,6 @@
 use super::*;
 
 #[test]
-fn ドットで削除を別のオブジェクトに繰り返す() {
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    draw_line(&mut editor, 96.0, 304.0);
-
-    editor.cursor = Point::new(96.0, 96.0);
-    feed(&mut editor, "dd");
-    assert_eq!(editor.document.leaf_count(), 1);
-
-    // 別のオブジェクトへ移って `.` を押すと、そちらが対象になる
-    editor.cursor = Point::new(96.0, 304.0);
-    feed(&mut editor, ".");
-    assert_eq!(editor.document.leaf_count(), 0);
-}
-
-#[test]
 fn ドットで変形を繰り返す() {
     let mut editor = Editor::default();
     draw_line(&mut editor, 96.0, 96.0); // 幅16

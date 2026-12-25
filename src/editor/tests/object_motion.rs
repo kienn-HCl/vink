@@ -265,29 +265,3 @@ fn wは代表点そのものに着地する() {
         editor.cursor()
     );
 }
-
-#[test]
-fn 次のhjklで格子へ戻る() {
-    let mut editor = editor_with_offgrid_object();
-    feed(&mut editor, "wl");
-    let c = editor.cursor();
-    assert!(
-        (c.x % DEFAULT_GRID).abs() < 1e-9 && (c.y % DEFAULT_GRID).abs() < 1e-9,
-        "hjkl のあとは交点に載る ({c:?})"
-    );
-}
-
-#[test]
-fn 位置モーションは格子の交点に載る() {
-    let mut editor = editor_at(8.0, 8.0);
-    for keys in [
-        "3l", "2j", "gg", "G", "0", "$", "H", "M", "L", "g0", "gm", "g$",
-    ] {
-        feed(&mut editor, keys);
-        let c = editor.cursor();
-        assert!(
-            (c.x % DEFAULT_GRID).abs() < 1e-9 && (c.y % DEFAULT_GRID).abs() < 1e-9,
-            "{keys} のあとが交点でない ({c:?})"
-        );
-    }
-}

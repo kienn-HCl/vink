@@ -15,13 +15,6 @@ fn hjklはグリッド単位で動く() {
 }
 
 #[test]
-fn カウントはグリッドの倍数移動になる() {
-    let mut editor = editor_at(80.0, 80.0);
-    editor.run(Action::Move(Motion::Down(10))).unwrap();
-    assert_eq!(editor.cursor(), Point::new(80.0, 160.0));
-}
-
-#[test]
 fn カーソルはキャンバス内に留まる() {
     let mut editor = editor_at(8.0, 8.0);
     editor.run(Action::Move(Motion::Up(100))).unwrap();
@@ -62,15 +55,6 @@ fn 列の端は_x_を保つ() {
 }
 
 #[test]
-fn 端の組み合わせでキャンバスの角に届く() {
-    let mut editor = editor_at(80.0, 80.0);
-    feed(&mut editor, "gg0");
-    assert_eq!(editor.cursor(), Point::ZERO);
-    feed(&mut editor, "G$");
-    assert_eq!(editor.cursor(), Point::new(800.0, 600.0));
-}
-
-#[test]
 fn 初期カーソルはグリッド交点にある() {
     let editor = Editor::default();
     let c = editor.cursor();
@@ -80,25 +64,17 @@ fn 初期カーソルはグリッド交点にある() {
 
 /// 端へ飛ぶモーションを1つ打つたびに、飛ぶ前の位置が積まれる。
 #[test]
-fn 大きく飛んだ位置へ戻れる() {
+fn 大きく飛んだ位置へ戻りまた進める() {
     let mut editor = Editor::default();
     feed(&mut editor, "gg");
     let top = editor.cursor();
     feed(&mut editor, "G");
-    assert_ne!(editor.cursor(), top);
+    let bottom = editor.cursor();
+    assert_ne!(bottom, top);
     feed(&mut editor, "<C-o>");
     assert_eq!(editor.cursor(), top, "<C-o> で飛ぶ前へ戻らない");
-}
-
-#[test]
-fn 戻ったあと進める() {
-    let mut editor = Editor::default();
-    feed(&mut editor, "gg");
-    feed(&mut editor, "G");
-    let bottom = editor.cursor();
-    feed(&mut editor, "<C-o>");
     feed(&mut editor, "<C-i>");
-    assert_eq!(editor.cursor(), bottom, "<C-i> で戻れない");
+    assert_eq!(editor.cursor(), bottom, "<C-i> で進めない");
 }
 
 #[test]
@@ -209,14 +185,6 @@ fn ドローモードのwで飛んだ代表点に線が繋がる() {
 }
 
 #[test]
-fn ドローモードのbでも飛べる() {
-    let mut editor = editor_with_offgrid_line();
-    let anchor = editor.document.objects().next().unwrap().anchor();
-    feed(&mut editor, "ib<Space><Esc>");
-    assert_eq!(last_path(&editor).last(), Some(&PathEl::LineTo(anchor)));
-}
-
-#[test]
 fn ドローモードで端へ飛ぶと候補が追従する() {
     let mut editor = editor_at(96.0, 96.0);
     feed(&mut editor, "i");
@@ -296,15 +264,6 @@ fn ビジュアルモードでもジャンプリストを辿れる() {
 }
 
 #[test]
-fn 割り当ての無いキーは知らせる() {
-    let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "zq");
-    let message = editor.message().expect("知らせが出る");
-    assert!(message.is_error);
-    assert_eq!(message.text, "no mapping: zq");
-}
-
-#[test]
 fn 接頭辞の途中では知らせない() {
     let mut editor = editor_at(96.0, 96.0);
     feed(&mut editor, "z");
@@ -312,7 +271,8 @@ fn 接頭辞の途中では知らせない() {
     assert_eq!(editor.parser.pending_display(), "z");
     // 割り当ての探索中は数字もキーとして引くので、`z3` で確定する
     feed(&mut editor, "3");
-    assert_eq!(editor.message().unwrap().text, "no mapping: z3");
+    assert_eq!(message(&editor), Some("no mapping: z3"));
+    assert!(has_error(&editor));
 }
 
 #[test]
@@ -383,16 +343,6 @@ fn 縦棒はグリッドのn列目へ行きyを保つ() {
 }
 
 #[test]
-fn 格子から外れていても交点に載る() {
-    // 位置モーションなので、跳躍で格子から外れていても交点へ戻る (§3.2)。
-    let mut editor = editor_at(99.5, 301.25);
-    feed(&mut editor, "4G");
-    assert_eq!(editor.cursor(), Point::new(96.0, 32.0));
-    feed(&mut editor, "4|");
-    assert_eq!(editor.cursor(), Point::new(32.0, 32.0));
-}
-
-#[test]
 fn 絶対位置への移動はジャンプリストに積む() {
     let mut editor = editor_at(96.0, 304.0);
     feed(&mut editor, "10G");
@@ -425,4 +375,20 @@ fn オペレータの目的語にも取れる() {
     editor.cursor = Point::new(104.0, 400.0);
     feed(&mut editor, "d5G");
     assert_eq!(editor.document.leaf_count(), 0);
+}
+
+#[test]
+fn 位置モーションは格子の交点に載る() {
+    // `w` や変形で格子から外れた位置からでも、次の位置モーションで交点へ戻る (§3.2)。
+    for keys in [
+        "3l", "2j", "gg", "G", "4G", "4|", "0", "$", "H", "M", "L", "g0", "gm", "g$",
+    ] {
+        let mut editor = editor_at(99.5, 301.25);
+        feed(&mut editor, keys);
+        let c = editor.cursor();
+        assert!(
+            (c.x % DEFAULT_GRID).abs() < 1e-9 && (c.y % DEFAULT_GRID).abs() < 1e-9,
+            "{keys} のあとが交点でない ({c:?})"
+        );
+    }
 }

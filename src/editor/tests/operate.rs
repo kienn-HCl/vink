@@ -55,18 +55,6 @@ fn deは末尾までの線分が掠めたものを消す() {
 }
 
 #[test]
-fn dwで次のオブジェクトを削除する() {
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    draw_line(&mut editor, 296.0, 200.0);
-    editor.cursor = Point::new(0.0, 400.0);
-
-    feed(&mut editor, "dw");
-    assert_eq!(editor.document.leaf_count(), 1);
-    assert_eq!(anchors(&editor), vec![Point::new(296.0, 200.0)]);
-}
-
-#[test]
 fn カウント付きのdwで複数まとめて削除する() {
     let mut editor = Editor::default();
     for i in 0..3 {

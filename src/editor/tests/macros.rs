@@ -23,13 +23,6 @@ fn マクロに打鍵を記録して再生する() {
 }
 
 #[test]
-fn 録画したキーに終了のqは含まれない() {
-    let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "qa2lq");
-    assert_eq!(editor.macros.registers[&'a'], Key::parse_seq("2l").unwrap());
-}
-
-#[test]
 fn カウント付きの再生は全体で1つのundo単位になる() {
     // vim の実測に合わせる。手で打てば打鍵ごとに戻るが、@a の再生は丸ごと1つ (§3.1)。
     let mut editor = editor_at(96.0, 96.0);

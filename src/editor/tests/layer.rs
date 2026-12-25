@@ -114,13 +114,17 @@ fn 長い一覧は今のレイヤーのまわりだけを出す() {
         feed(&mut editor, "o2l<Space><Esc>");
     }
     feed(&mut editor, ":layer 10<CR>:layer<CR>");
-    let text = message(&editor).unwrap().to_string();
-    assert!(
-        text.starts_with("layers: ...  ") && text.ends_with("  ..."),
-        "{text}"
+    assert_eq!(
+        message(&editor),
+        Some("layers: ...  8 layer7  9 layer8  *10 layer9  11 layer10  12 layer11  ...")
     );
-    assert!(text.contains("*10 layer9"), "{text}");
-    assert!(text.len() <= 80, "{text}");
+    // いちばん下にいれば、下側の端は切らない。
+    feed(&mut editor, ":layer 1<CR>:layer<CR>");
+    assert!(
+        message(&editor)
+            .unwrap()
+            .starts_with("layers: *1 layer0  2 layer1  ")
+    );
 }
 
 /// 今のレイヤーにある葉の y の一覧 (下から)。

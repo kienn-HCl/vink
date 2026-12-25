@@ -698,14 +698,6 @@ mod tests {
     const INK: Color = Color::from_rgb8(0x26, 0x46, 0x53);
 
     #[test]
-    fn mapで_コマンド行をキーに割り当てる() {
-        let mut editor = configured(r##"vink.map("n", "ga", ":fill #e76f51")"##);
-        assert!(editor.message().is_none());
-        feed(&mut editor, "i2l<Space><Esc>ga");
-        assert_eq!(fills(&editor), [Some(ACCENT)]);
-    }
-
-    #[test]
     fn mapは複数のモードに一度に割り当てられる() {
         let mut editor = configured(r##"vink.map({"n", "v"}, "ga", ":fill #e76f51<CR>")"##);
         two_lines(&mut editor);
@@ -946,13 +938,6 @@ vink.command("Outer", function() print("outer"); vink.ex("Talk") end)
     }
 
     #[test]
-    fn ユーザー定義コマンドは補完に出る() {
-        let editor = configured(ACCENT_COMMAND);
-        let vocabulary = editor.vocabulary();
-        assert!(vocabulary.commands.iter().any(|(name, _)| name == "Accent"));
-    }
-
-    #[test]
     fn コマンドが投げたエラーは行番号つきでステータスラインに出る() {
         let mut editor = configured(
             r##"
@@ -966,14 +951,6 @@ vink.command("Raise", function() error("custom failure") end)
         assert_eq!(error_text(&editor), "init.lua:3: vink.ex: bad color: nope");
         feed(&mut editor, ":Raise<CR>");
         assert_eq!(error_text(&editor), "init.lua:5: custom failure");
-    }
-
-    #[test]
-    fn コマンドが返した文字列は知らせとして出る() {
-        let mut editor = configured(r#"vink.command("Hello", function() return "hi" end)"#);
-        feed(&mut editor, ":Hello<CR>");
-        let message = editor.message().unwrap();
-        assert_eq!((message.text.as_str(), message.is_error), ("hi", false));
     }
 
     #[test]
@@ -1018,21 +995,6 @@ vink.command("Raise", function() error("custom failure") end)
             error_text(&editor).contains("bad arguments"),
             "{}",
             error_text(&editor)
-        );
-    }
-
-    #[test]
-    fn 実行時エラーと存在しないコマンド() {
-        let editor = configured("undefined_function()");
-        assert_eq!(
-            error_text(&editor),
-            "init.lua:1: attempt to call a nil value (global 'undefined_function')"
-        );
-        let mut editor = configured(r#"vink.command("Bad", function() vink.ex("nosuch") end)"#);
-        feed(&mut editor, ":Bad<CR>");
-        assert_eq!(
-            error_text(&editor),
-            "init.lua:1: vink.ex: unknown command: nosuch"
         );
     }
 

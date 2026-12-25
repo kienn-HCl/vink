@@ -242,22 +242,27 @@ fn 曲線の区間は端点を結ぶ直線になる() {
 
 #[test]
 fn 曲線の隣の直線を曲げると継ぎ目がなめらかになる() {
-    let mut editor = editor_at(80.0, 80.0);
-    // 曲線2区間のあとに直線。
-    feed(&mut editor, "iB4l4k<Space>4l4j<Space>P4l<Space><Esc>");
-    editor.cursor = Point::new(160.0, 80.0);
-    feed(&mut editor, "~");
-    let path = only_path(&editor);
-    assert_eq!(kinds(&path), "MCCC");
-    let (PathEl::CurveTo(_, c2, joint), PathEl::CurveTo(c1, _, _)) =
-        (path.elements()[2], path.elements()[3])
-    else {
-        unreachable!()
-    };
-    assert!(
-        collinear_opposite(c2 - joint, c1 - joint),
-        "{c2:?} {joint:?} {c1:?}"
-    );
+    // (描くキー、直線の上の点、継ぎ目の前の要素の番号)。直線が曲線の後ろにあるときと、前にあるとき。
+    for (keys, on_line, before) in [
+        ("iB4l4k<Space>4l4j<Space>P4l<Space><Esc>", 160.0, 2),
+        ("i4l<Space>B4l4k<Space>4l4j<Space><Esc>", 96.0, 1),
+    ] {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, keys);
+        editor.cursor = Point::new(on_line, 80.0);
+        feed(&mut editor, "~");
+        let path = only_path(&editor);
+        assert_eq!(kinds(&path), "MCCC", "{keys}");
+        let (PathEl::CurveTo(_, c2, joint), PathEl::CurveTo(c1, _, _)) =
+            (path.elements()[before], path.elements()[before + 1])
+        else {
+            unreachable!()
+        };
+        assert!(
+            collinear_opposite(c2 - joint, c1 - joint),
+            "{keys}: {c2:?} {joint:?} {c1:?}"
+        );
+    }
 }
 
 #[test]

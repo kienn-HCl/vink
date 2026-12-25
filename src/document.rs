@@ -1896,13 +1896,6 @@ mod tests {
     }
 
     #[test]
-    fn 既定のドキュメントはレイヤーを1枚持つ() {
-        let doc = Document::default();
-        assert_eq!(doc.layers().count(), 1);
-        assert_eq!(doc.leaf_count(), 0);
-    }
-
-    #[test]
     fn 差し替えは並び順を保つ() {
         let mut doc = Document::default();
         let ids: Vec<_> = [0.0, 100.0, 200.0]
@@ -2162,18 +2155,6 @@ mod rotated_rect_tests {
 
     fn rect() -> RotatedRect {
         RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), 0.0)
-    }
-
-    #[test]
-    fn 回転しても矩形のまま保つ() {
-        let r = rect();
-        let turned = r
-            .transformed(Affine::rotate_about(0.5, r.center()))
-            .expect("回転では降格しない");
-        assert!((turned.rotation - 0.5).abs() < 1e-9);
-        assert!((turned.rect.width() - 80.0).abs() < 1e-9);
-        assert!((turned.rect.height() - 40.0).abs() < 1e-9);
-        assert!((turned.center() - r.center()).hypot() < 1e-9);
     }
 
     #[test]

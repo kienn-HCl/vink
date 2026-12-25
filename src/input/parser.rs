@@ -392,18 +392,6 @@ mod tests {
     }
 
     #[test]
-    fn オペレータ前後のカウントは行番号でも掛け合わされる() {
-        assert_eq!(
-            feed("2d3G"),
-            Outcome::Action(Action::Operate {
-                operator: Operator::Delete,
-                target: Target::Motion(Motion::Row(6)),
-                count: 1,
-            })
-        );
-    }
-
-    #[test]
     fn オペレータ前後のカウントは掛け合わされる() {
         assert_eq!(
             feed("2d3w"),

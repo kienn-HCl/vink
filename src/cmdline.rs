@@ -415,12 +415,16 @@ mod tests {
 
     #[test]
     fn 遡ってから戻ると打ちかけの行に返る() {
-        let mut line = line_with_history(&["q", "w a.svg"]);
+        let mut line = line_with_history(&["w a.svg", "w b.svg"]);
         line.open();
-        type_text(&mut line, "se");
+        type_text(&mut line, "w");
         line.browse(true);
+        line.browse(true);
+        assert_eq!(line.text(), "w a.svg");
         line.browse(false);
-        assert_eq!(line.text(), "se", "打ちかけの行へ戻る");
+        assert_eq!(line.text(), "w b.svg", "1つ新しい行へ戻る");
+        line.browse(false);
+        assert_eq!(line.text(), "w", "打ちかけの行へ戻る");
     }
 
     #[test]

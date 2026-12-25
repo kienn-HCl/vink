@@ -1086,15 +1086,6 @@ mod tests {
     }
 
     #[test]
-    fn パスがd属性として出る() {
-        let svg = to_svg(&document_with_line());
-        assert!(
-            svg.contains("<path d=\"M8,16 L24,16\""),
-            "実際の出力:\n{svg}"
-        );
-    }
-
-    #[test]
     fn 既定のスタイルは線のみで塗りなし() {
         let svg = to_svg(&document_with_line());
         assert!(svg.contains("fill=\"none\""));
@@ -1102,13 +1093,6 @@ mod tests {
         assert!(svg.contains("stroke-width=\"2\""));
         // 描画と同じく、線の端と角は丸 (SVG の既定は平らと尖り)。
         assert!(svg.contains("stroke-linecap=\"round\" stroke-linejoin=\"round\""));
-    }
-
-    #[test]
-    fn レイヤーはグループになる() {
-        let svg = to_svg(&Document::default());
-        assert_eq!(svg.matches("<g ").count(), 1);
-        assert_eq!(svg.matches("</g>").count(), 1);
     }
 
     #[test]

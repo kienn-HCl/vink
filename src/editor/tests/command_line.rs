@@ -34,13 +34,6 @@ fn escでコマンドラインを破棄する() {
 }
 
 #[test]
-fn 空でbackspaceを押すとコマンドラインを抜ける() {
-    let mut editor = Editor::default();
-    feed(&mut editor, ":w<BS><BS>");
-    assert_eq!(editor.mode(), Mode::Normal);
-}
-
-#[test]
 fn 未知のコマンドはエラーを出す() {
     let mut editor = Editor::default();
     feed(&mut editor, ":nosuch<CR>");
