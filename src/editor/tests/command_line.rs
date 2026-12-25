@@ -86,13 +86,15 @@ fn 知らない設定はエラーにする() {
 }
 
 #[test]
-fn ctrlpとctrlnでも遡れる() {
-    let mut editor = Editor::default();
-    feed(&mut editor, ":set ruler<CR>");
-    feed(&mut editor, ":<C-p>");
-    assert_eq!(editor.command_line(), "set ruler");
-    feed(&mut editor, "<C-n>");
-    assert_eq!(editor.command_line(), "", "打ちかけの行へ戻る");
+fn 矢印とctrlpとctrlnで履歴を遡り戻る() {
+    for (older, newer) in [("<Up>", "<Down>"), ("<C-p>", "<C-n>")] {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":set ruler<CR>");
+        feed(&mut editor, &format!(":{older}"));
+        assert_eq!(editor.command_line(), "set ruler", "{older}");
+        feed(&mut editor, newer);
+        assert_eq!(editor.command_line(), "", "{newer} で打ちかけの行へ戻る");
+    }
 }
 
 #[test]

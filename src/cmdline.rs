@@ -469,6 +469,18 @@ mod tests {
         assert_eq!(candidates, ["grid", "grid!", "gridwidth="]);
         line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "set grid");
+        // 値を取る設定も補う。
+        for (typed, completed) in [
+            ("set strokew", "set strokewidth="),
+            ("set fonts", "set fontsize="),
+            ("set backgroundo", "set backgroundopacity="),
+        ] {
+            let mut line = CommandLine::default();
+            line.open();
+            type_text(&mut line, typed);
+            line.complete(true, &vocabulary(), &fake_dir);
+            assert_eq!(line.text(), completed);
+        }
     }
 
     #[test]

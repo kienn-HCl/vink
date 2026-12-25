@@ -1081,6 +1081,10 @@ mod tests {
         assert!(svg.contains("xmlns=\"http://www.w3.org/2000/svg\""));
         assert!(svg.contains("width=\"800\" height=\"600\""));
         assert!(svg.contains("viewBox=\"0 0 800 600\""));
+        assert!(
+            svg.contains("<g id=\"layer0\">"),
+            "空のレイヤーも残す: {svg}"
+        );
         assert!(svg.trim_end().ends_with("</svg>"));
         assert!(!svg.contains("<path"));
     }

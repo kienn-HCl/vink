@@ -456,7 +456,7 @@ mod tests {
             Lookup::Bound(Bind::Simple(SimpleAction::FinishAndContinue))
         );
         // ノーマルモード専用の編集は引けない
-        for other in ["d", "x", "u", "p", "m", "."] {
+        for other in ["d", "x", "u", "p", "m", ".", "\""] {
             assert_eq!(
                 keymap.mode(Mode::Draw).lookup(&keys(other)),
                 Lookup::None,
