@@ -7,6 +7,7 @@
 //! すべてパスへ均すため、vink が図形として書き出したものを開き直すとパスへ降格して
 //! しまう。図形のまま往復させるには自前で読むしかない (§9)。
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -15,7 +16,9 @@ use std::sync::Arc;
 use kurbo::{Affine, BezPath, Ellipse, Point, Rect, Size, Vec2};
 use peniko::Color;
 
-use crate::document::{Document, Group, Image, Node, Object, Rigid, Shape, Style, Text};
+use crate::document::{
+    DEFAULT_CANVAS, Document, Group, Image, Node, Object, Rigid, Shape, Style, Text,
+};
 use crate::image::ImageData;
 use crate::text::BUNDLED_FAMILY;
 
@@ -226,9 +229,17 @@ pub fn write_file(document: &Document, path: &Path) -> io::Result<()> {
 /// SVG ファイルを読み込む (§4.4 の `:e`)。
 ///
 /// `<image>` がファイルを参照していれば、相対パスは SVG ファイルのあるディレクトリから引く。
-pub fn read_file(path: &Path) -> Result<Document, ReadError> {
+/// 読めなかった要素の数も返し、`:e` の知らせに出す (§3.5)。
+pub fn read_file(path: &Path) -> Result<ReadSvg, ReadError> {
     let text = std::fs::read_to_string(path).map_err(ReadError::Io)?;
     read_svg(&text, path.parent())
+}
+
+/// 読み込んだドキュメントと、読めずに飛ばした要素の数 (§3.5)。
+#[derive(Debug)]
+pub struct ReadSvg {
+    pub document: Document,
+    pub skipped: usize,
 }
 
 /// SVG 文書からドキュメントを組み立てる。
@@ -239,71 +250,186 @@ pub fn read_file(path: &Path) -> Result<Document, ReadError> {
 ///
 /// `<svg>` 直下の `<g>` がレイヤー、その中の `<g>` がグループになる。`transform` は
 /// 剛体の部分をグループに持たせ、残り (拡大縮小・せん断) は子の座標へ焼き込む (§9)。
+/// `viewBox` からキャンバスへの変換も同じ仕組みで焼き込む。`<svg>` 直下の `<g>` の外に
+/// 並ぶ図形は、続くものどうしを1枚のレイヤーにまとめて出てきた順の位置に置く。
 /// 線と塗りの属性は `<g>` から子へ継承する。
 #[cfg(test)]
 pub fn from_svg(text: &str) -> Result<Document, ReadError> {
-    read_svg(text, None)
+    read_svg(text, None).map(|read| read.document)
 }
 
 /// [`from_svg`] の本体。`base` は `<image>` の相対パスを引く起点 (無ければカレント)。
-fn read_svg(text: &str, base: Option<&Path>) -> Result<Document, ReadError> {
+fn read_svg(text: &str, base: Option<&Path>) -> Result<ReadSvg, ReadError> {
     let xml = roxmltree::Document::parse(text).map_err(ReadError::Parse)?;
     let root = xml.root_element();
     if !root.has_tag_name("svg") {
         return Err(ReadError::NotSvg);
     }
 
+    let (canvas, view_box) = canvas_and_transform(root);
     let mut document = Document::default();
-    if let (Some(width), Some(height)) = (
-        root.attribute("width").and_then(parse_length),
-        root.attribute("height").and_then(parse_length),
-    ) {
-        document.canvas = Size::new(width, height);
-    } else if let Some(view_box) = root.attribute("viewBox").and_then(parse_view_box) {
-        document.canvas = view_box;
-    }
+    document.canvas = canvas;
 
     // `<svg>` に書いた線と塗りも子へ継承する。何も書いていなければ SVG の初期値
     // (塗りは黒、線は無し、線の太さは 1) から始める。vink の新しく描くものの既定
     // (ペン) を当てると、他のツールで作ったファイルの見た目が変わってしまう (§9)。
     let base_style = parse_style(root, &SVG_INITIAL_STYLE);
+    // レイヤーに付ける名前は、ファイルにある直下の `<g id>` (後ろに出てくるものも含む) と
+    // ぶつからないようにする。vink が付ける名前は `layerN` なので、それだけを避ければよい。
+    let mut used_names: HashSet<String> = root
+        .children()
+        .filter(roxmltree::Node::is_element)
+        .filter(|node| is_svg_element(*node) && node.has_tag_name("g"))
+        .filter_map(|node| {
+            node.attribute("id")
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut next_layer = 0usize;
+    let mut fresh_layer_name = |used: &mut HashSet<String>| loop {
+        let name = format!("layer{next_layer}");
+        next_layer += 1;
+        if used.insert(name.clone()) {
+            return name;
+        }
+    };
+
+    let mut skipped = 0usize;
     let mut layers: Vec<Group> = Vec::new();
+    // レイヤーの外に続く図形を入れるレイヤーの位置。`<g>` が来たら区切る。
+    let mut run: Option<usize> = None;
     for node in root.children().filter(roxmltree::Node::is_element) {
+        if !is_svg_element(node) {
+            continue;
+        }
         if node.has_tag_name("image") && node.attribute("data-vink") == Some("background") {
             // 下敷きは木に入れない。2つ以上あれば最後のものを使う。
             if let Some(Shape::Image(image)) = parse_image(node, base) {
                 let transform = parse_transform(node.attribute("transform"));
                 document.background = Some(Image {
-                    affine: transform * image.affine,
+                    affine: view_box * transform * image.affine,
                     data: image.data,
                 });
+            } else {
+                skipped += 1;
             }
         } else if node.has_tag_name("g") {
             let name = node
                 .attribute("id")
                 .filter(|id| !id.is_empty())
-                .map_or_else(|| format!("layer{}", layers.len()), str::to_owned);
+                .map_or_else(|| fresh_layer_name(&mut used_names), str::to_owned);
             let mut layer = document.new_layer(name);
-            let (rigid, rest) = Rigid::split(parse_transform(node.attribute("transform")));
+            let (rigid, rest) =
+                Rigid::split(view_box * parse_transform(node.attribute("transform")));
             layer.transform = rigid;
             let style = parse_style(node, &base_style);
-            layer.children = read_children(node, &mut document, &style, rest, base);
+            layer.children = read_children(node, &mut document, &style, rest, base, &mut skipped);
             layer.hidden = is_display_none(node);
             layer.locked = node.attribute((SODIPODI_NS, "insensitive")) == Some("true");
             layers.push(layer);
-        } else if let Some(read) =
-            read_node(node, &mut document, &base_style, Affine::IDENTITY, base)
-        {
-            // グループに入っていない図形は最初のレイヤーへまとめる。
-            if layers.is_empty() {
-                layers.push(document.new_layer("layer0"));
-            }
-            layers[0].push(read);
+            run = None;
+        } else if let Some(read) = read_node(
+            node,
+            &mut document,
+            &base_style,
+            view_box,
+            base,
+            &mut skipped,
+        ) {
+            // レイヤーの外の図形は、続くものどうしを1枚のレイヤーにまとめる。
+            let index = match run {
+                Some(index) => index,
+                None => {
+                    let name = fresh_layer_name(&mut used_names);
+                    layers.push(document.new_layer(name));
+                    let index = layers.len() - 1;
+                    run = Some(index);
+                    index
+                }
+            };
+            layers[index].push(read);
         }
     }
     document.replace_layers(layers);
-    Ok(document)
+    Ok(ReadSvg { document, skipped })
 }
+
+/// キャンバスの大きさと、`viewBox` からキャンバスへの変換を求める (§3.5)。
+///
+/// `width` `height` の片方だけ読めたら、もう片方は `viewBox` の縦横比から補う。両方読めず
+/// `viewBox` があればその大きさを使う。`viewBox` も無ければ、読めた方だけ使い、残りは
+/// 既定のキャンバスの値にする。
+fn canvas_and_transform(root: roxmltree::Node) -> (Size, Affine) {
+    let width = root.attribute("width").and_then(parse_length);
+    let height = root.attribute("height").and_then(parse_length);
+    let view_box = root.attribute("viewBox").and_then(parse_view_box);
+    let canvas = match (width, height, view_box) {
+        (Some(width), Some(height), _) => Size::new(width, height),
+        (Some(width), None, Some(vb)) => Size::new(width, width * vb.height() / vb.width()),
+        (None, Some(height), Some(vb)) => Size::new(height * vb.width() / vb.height(), height),
+        (None, None, Some(vb)) => vb.size(),
+        (Some(width), None, None) => Size::new(width, DEFAULT_CANVAS.height),
+        (None, Some(height), None) => Size::new(DEFAULT_CANVAS.width, height),
+        (None, None, None) => DEFAULT_CANVAS,
+    };
+    let transform = view_box.map_or(Affine::IDENTITY, |vb| view_box_transform(root, vb, canvas));
+    (canvas, transform)
+}
+
+/// `viewBox` の範囲をキャンバスへ写す変換 (§3.5)。
+///
+/// 既定は縦横比を保って収め中央に置く。`preserveAspectRatio="none"` なら引き伸ばす
+/// (画像の読み込みと同じ割り切り)。
+fn view_box_transform(root: roxmltree::Node, view_box: Rect, canvas: Size) -> Affine {
+    let sx = canvas.width / view_box.width();
+    let sy = canvas.height / view_box.height();
+    let stretch = root
+        .attribute("preserveAspectRatio")
+        .is_some_and(|value| value.trim() == "none");
+    let to_origin = Affine::translate((-view_box.x0, -view_box.y0));
+    let affine = if stretch {
+        Affine::scale_non_uniform(sx, sy) * to_origin
+    } else {
+        let scale = sx.min(sy);
+        let offset = Vec2::new(
+            (canvas.width - view_box.width() * scale) / 2.0,
+            (canvas.height - view_box.height() * scale) / 2.0,
+        );
+        Affine::translate(offset) * Affine::scale(scale) * to_origin
+    };
+    // 恒等変換のとき、原点のずれや中央寄せの計算で残った誤差をレイヤーへ持ち込まない。
+    let snapped = Affine::new(affine.as_coeffs().map(|value| {
+        if value.abs() < 1e-12 {
+            0.0
+        } else if (value - 1.0).abs() < 1e-12 {
+            1.0
+        } else {
+            value
+        }
+    }));
+    if snapped.as_coeffs() == Affine::IDENTITY.as_coeffs() {
+        Affine::IDENTITY
+    } else {
+        snapped
+    }
+}
+
+/// SVG の名前空間 (または名前空間なし) の要素か。Inkscape のメタデータなどは絵ではない。
+fn is_svg_element(node: roxmltree::Node) -> bool {
+    matches!(node.tag_name().namespace(), None | Some(SVG_NS))
+}
+
+/// 子要素か空白でない文字を持つか。空の `<defs>` `<style>` `<g>` を見分けるのに使う。
+fn has_content(node: roxmltree::Node) -> bool {
+    node.children().any(|child| {
+        child.is_element()
+            || (child.is_text() && child.text().is_some_and(|text| !text.trim().is_empty()))
+    })
+}
+
+/// SVG の名前空間。
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
 /// Inkscape がロックの印 (`sodipodi:insensitive`) に使う名前空間。
 const SODIPODI_NS: &str = "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd";
@@ -333,15 +459,20 @@ fn read_children(
     inherited: &Style,
     bake: Affine,
     base: Option<&Path>,
+    skipped: &mut usize,
 ) -> Vec<Node> {
     parent
         .children()
         .filter(roxmltree::Node::is_element)
-        .filter_map(|node| read_node(node, document, inherited, bake, base))
+        .filter_map(|node| read_node(node, document, inherited, bake, base, skipped))
         .collect()
 }
 
-/// 要素1つを読む。扱えない要素と、扱えるものを1つも含まないグループは黙って飛ばす。
+/// 要素1つを読む。読めない要素は飛ばして `skipped` に数える (§3.5)。
+///
+/// `<title>` `<desc>` `<metadata>`、空の `<defs>` `<style>` `<g>`、SVG 以外の名前空間の
+/// 要素は数えない。中身のある `<defs>` `<style>` はそれ自体を1と数え、読める子を1つも
+/// 含まない `<g>` は中で飛ばした要素だけを数える。
 ///
 /// 図形の `transform` は形へ焼き込む。拡大縮小が入っていれば線幅も同じ割合で太らせ、
 /// 他のツールでの見た目を保つ (vink のグループは拡大縮小を持てないので、焼き込むと
@@ -352,7 +483,21 @@ fn read_node(
     inherited: &Style,
     bake: Affine,
     base: Option<&Path>,
+    skipped: &mut usize,
 ) -> Option<Node> {
+    if !is_svg_element(node) {
+        return None;
+    }
+    match node.tag_name().name() {
+        "title" | "desc" | "metadata" => return None,
+        "defs" | "style" => {
+            if has_content(node) {
+                *skipped += 1;
+            }
+            return None;
+        }
+        _ => {}
+    }
     let mut style = parse_style(node, inherited);
     let affine = bake * parse_transform(node.attribute("transform"));
     if node.has_tag_name("g") {
@@ -362,15 +507,19 @@ fn read_node(
             .attribute("id")
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
-        group.children = read_children(node, document, &style, rest, base);
+        group.children = read_children(node, document, &style, rest, base, skipped);
         return (!group.children.is_empty()).then_some(Node::Group(group));
     }
-    let mut shape = if node.has_tag_name("image") {
-        parse_image(node, base)?
+    let parsed = if node.has_tag_name("image") {
+        parse_image(node, base)
     } else if node.has_tag_name("text") {
-        parse_text(node)?
+        parse_text(node)
     } else {
-        parse_shape(node)?
+        parse_shape(node)
+    };
+    let Some(mut shape) = parsed else {
+        *skipped += 1;
+        return None;
     };
     if affine != Affine::IDENTITY {
         // 文字は変換を自分で持ち、線も一緒に拡大されるので、線幅は太らせない。
@@ -386,10 +535,7 @@ fn read_node(
 
 /// 要素から図形を読む。
 fn parse_shape(node: roxmltree::Node) -> Option<Shape> {
-    let attr = |name: &str| {
-        node.attribute(name)
-            .and_then(|v| v.trim().parse::<f64>().ok())
-    };
+    let attr = |name: &str| node.attribute(name).and_then(parse_px);
     match node.tag_name().name() {
         "path" => {
             // `d` の解釈は kurbo に任せる。書き出しに使っている to_svg と対になる。
@@ -493,7 +639,7 @@ fn parse_text(node: roxmltree::Node) -> Option<Shape> {
         node.attribute(name)
             .or_else(|| first_tspan.and_then(|t| t.attribute(name)))
             .and_then(|v| v.split([' ', ',']).find(|p| !p.is_empty()))
-            .and_then(|v| v.trim_end_matches("px").parse::<f64>().ok())
+            .and_then(parse_px)
             .unwrap_or(0.0)
     };
     let origin = Point::new(first_number("x"), first_number("y"));
@@ -574,11 +720,7 @@ fn parse_image(node: roxmltree::Node, base: Option<&Path>) -> Option<Shape> {
         ImageData::read_file(&path).ok()?
     };
     // 位置は負でもよいが、大きさは正のものだけ読む (0 以下は描かれない)。
-    let position = |name: &str| {
-        node.attribute(name)
-            .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
-            .unwrap_or(0.0)
-    };
+    let position = |name: &str| node.attribute(name).and_then(parse_px).unwrap_or(0.0);
     let pixels = data.size();
     let (x, y) = (position("x"), position("y"));
     let width = match node.attribute("width") {
@@ -729,21 +871,41 @@ fn parse_paint(text: &str) -> Option<Option<Color>> {
     }
 }
 
-/// `width="800"` のような長さを読む。単位付きは px 相当としてそのまま扱う。
-fn parse_length(text: &str) -> Option<f64> {
-    let trimmed = text.trim().trim_end_matches("px");
-    trimmed.parse().ok().filter(|v: &f64| *v > 0.0)
+/// `width="210mm"` のような長さを px に直して読む (§3.5)。
+///
+/// 単位なしは px として扱い、`pt` `pc` `mm` `cm` `in` は 96dpi で換算する。`%` `em` `ex`
+/// などは基準の長さが無いので読めないものとする。0 や負の値もそのまま返す。
+fn parse_px(text: &str) -> Option<f64> {
+    use svgtypes::{Length, LengthUnit};
+    let length: Length = text.trim().parse().ok()?;
+    let factor = match length.unit {
+        LengthUnit::None | LengthUnit::Px => 1.0,
+        LengthUnit::In => 96.0,
+        LengthUnit::Cm => 96.0 / 2.54,
+        LengthUnit::Mm => 96.0 / 25.4,
+        LengthUnit::Pt => 96.0 / 72.0,
+        LengthUnit::Pc => 96.0 / 6.0,
+        LengthUnit::Em | LengthUnit::Ex | LengthUnit::Percent => return None,
+    };
+    Some(length.number * factor)
 }
 
-/// `viewBox="0 0 800 600"` から大きさを読む。
-fn parse_view_box(text: &str) -> Option<Size> {
+/// `width="800"` や線の太さのような、正の値だけを読む長さ。
+fn parse_length(text: &str) -> Option<f64> {
+    parse_px(text).filter(|v| *v > 0.0)
+}
+
+/// `viewBox="0 0 800 600"` から範囲 (原点と大きさ) を読む。
+fn parse_view_box(text: &str) -> Option<Rect> {
     let values: Vec<f64> = text
         .split([' ', ','])
         .filter(|part| !part.is_empty())
         .filter_map(|part| part.parse().ok())
         .collect();
     match values.as_slice() {
-        [_, _, width, height] if *width > 0.0 && *height > 0.0 => Some(Size::new(*width, *height)),
+        [x, y, width, height] if *width > 0.0 && *height > 0.0 => {
+            Some(Rect::new(*x, *y, *x + *width, *y + *height))
+        }
         _ => None,
     }
 }
@@ -876,6 +1038,29 @@ mod tests {
         assert_eq!(number(-8.25), "-8.25");
     }
 
+    #[test]
+    fn 長さの単位を96dpiでpxに直す() {
+        let close = |got: Option<f64>, want: f64| {
+            assert!(
+                got.is_some_and(|v| (v - want).abs() < 1e-9),
+                "{got:?} != {want}"
+            );
+        };
+        close(parse_px("12"), 12.0);
+        close(parse_px("12px"), 12.0);
+        close(parse_px("1in"), 96.0);
+        close(parse_px("2.54cm"), 96.0);
+        close(parse_px("25.4mm"), 96.0);
+        close(parse_px("72pt"), 96.0);
+        close(parse_px("6pc"), 96.0);
+        close(parse_px("-5mm"), -5.0 * 96.0 / 25.4);
+        for unreadable in ["50%", "2em", "2ex", "1rem"] {
+            assert_eq!(parse_px(unreadable), None, "{unreadable}");
+        }
+        assert_eq!(parse_length("0"), None, "正の値だけ読む");
+        assert_eq!(parse_length("-1"), None, "正の値だけ読む");
+    }
+
     fn document_with_line() -> Document {
         let mut document = Document::default();
         let mut path = BezPath::new();
@@ -984,6 +1169,31 @@ mod tests {
         let document = from_svg(svg).unwrap();
         let bounds = document.nth_leaf(0).unwrap().bounding_box();
         assert_eq!(bounds, Rect::new(38.0, 28.0, 62.0, 52.0));
+    }
+
+    #[test]
+    fn 図形と画像と文字の位置も単位を読む() {
+        let uri = png_data_uri(4, 3);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300">
+                 <rect x="25.4mm" y="1in" width="6pc" height="72pt" stroke="#000000"/>
+                 <image x="25.4mm" y="72pt" width="4" height="3" href="{uri}"/>
+                 <text x="1in" y="72pt">a</text>
+               </svg>"##
+        );
+        let document = from_svg(&svg).unwrap();
+        assert_eq!(
+            document.nth_leaf(0).unwrap().shape.bounding_box(),
+            Rect::new(96.0, 96.0, 192.0, 192.0)
+        );
+        assert_eq!(
+            document.nth_leaf(1).unwrap().shape.bounding_box(),
+            Rect::new(96.0, 96.0, 100.0, 99.0)
+        );
+        let Shape::Text(text) = &document.nth_leaf(2).unwrap().shape else {
+            panic!("文字のはず");
+        };
+        assert_eq!(text.affine, Affine::translate((96.0, 96.0)));
     }
 
     #[test]
@@ -1738,7 +1948,7 @@ mod tests {
         )
         .unwrap();
 
-        let document = read_file(&svg_path).unwrap();
+        let document = read_file(&svg_path).unwrap().document;
         assert_eq!(
             only_image(&document).bounding_box(),
             Rect::new(0.0, 0.0, 4.0, 3.0)
@@ -1757,5 +1967,296 @@ mod tests {
                      </svg>"#;
         let document = from_svg(svg).unwrap();
         assert_eq!(document.leaf_count(), 1, "矩形だけが残る");
+    }
+
+    #[test]
+    fn mmの大きさとviewboxの拡縮を図形と線幅に焼き込む() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm"
+                          viewBox="0 0 210 297">
+             <rect x="10" y="20" width="30" height="40" fill="none" stroke="#000000"
+                   stroke-width="1"/>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        let scale = 96.0 / 25.4;
+        assert!((document.canvas.width - 210.0 * scale).abs() < 1e-9);
+        assert!((document.canvas.height - 297.0 * scale).abs() < 1e-9);
+        assert!(
+            document.layers().next().unwrap().transform.is_identity(),
+            "拡縮はレイヤーではなく図形へ焼き込む"
+        );
+        let leaf = document.leaves().next().unwrap();
+        let bounds = leaf.bounding_box();
+        for (got, want) in [
+            (bounds.x0, 10.0 * scale),
+            (bounds.y0, 20.0 * scale),
+            (bounds.x1, 40.0 * scale),
+            (bounds.y1, 60.0 * scale),
+        ] {
+            assert!((got - want).abs() < 1e-9, "{bounds:?}");
+        }
+        assert!((leaf.object.style.stroke_width - scale).abs() < 1e-9);
+    }
+
+    #[test]
+    fn viewboxの原点のずれと拡縮が図形に効く() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"
+                          viewBox="10 20 100 50">
+             <rect x="10" y="20" width="10" height="5" fill="none" stroke="#000000"/>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        assert_eq!(document.canvas, Size::new(200.0, 100.0));
+        let leaf = document.leaves().next().unwrap();
+        assert_eq!(leaf.bounding_box(), Rect::new(0.0, 0.0, 20.0, 10.0));
+    }
+
+    #[test]
+    fn 恒等のviewboxはレイヤーに余計な変換を付けない() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"
+                          viewBox="0 0 400 300">
+             <g id="layer0"><rect x="8" y="16" width="40" height="20" stroke="#000000"/></g>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        let layer = document.layers().next().unwrap();
+        assert!(layer.transform.is_identity(), "{:?}", layer.transform);
+        assert!(document.leaves().next().unwrap().is_untransformed());
+    }
+
+    #[test]
+    fn 縦横比が違えば中央に収め_noneなら引き伸ばす_viewbox() {
+        let read = |extra: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"
+                          viewBox="0 0 100 50" {extra}>
+                     <rect x="0" y="0" width="10" height="5" fill="none" stroke="#000000"/>
+                   </svg>"##
+            );
+            from_svg(&svg)
+                .unwrap()
+                .leaves()
+                .next()
+                .unwrap()
+                .bounding_box()
+        };
+        assert_eq!(read(""), Rect::new(0.0, 50.0, 20.0, 60.0));
+        assert_eq!(
+            read(r#"preserveAspectRatio="none""#),
+            Rect::new(0.0, 0.0, 20.0, 20.0)
+        );
+    }
+
+    #[test]
+    fn 片方だけの大きさや読めない大きさはviewboxから補う() {
+        let canvas = |svg: &str| from_svg(svg).unwrap().canvas;
+        // width だけなら viewBox の縦横比から高さを補う。
+        assert_eq!(
+            canvas(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="200"
+                           viewBox="0 0 100 50"/>"##
+            ),
+            Size::new(200.0, 100.0)
+        );
+        // `%` は読めないので、両方読めないのと同じく viewBox の大きさになる。
+        assert_eq!(
+            canvas(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%"
+                           viewBox="0 0 100 50"/>"##
+            ),
+            Size::new(100.0, 50.0)
+        );
+        // viewBox だけなら、原点のずれを写してキャンバスは viewBox の大きさ。
+        let document = from_svg(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="10 20 100 50">
+                 <rect x="10" y="20" width="10" height="5" stroke="#000000"/>
+               </svg>"##,
+        )
+        .unwrap();
+        assert_eq!(document.canvas, Size::new(100.0, 50.0));
+        assert_eq!(
+            document.leaves().next().unwrap().bounding_box(),
+            Rect::new(0.0, 0.0, 10.0, 5.0)
+        );
+        // viewBox も無ければ、読めた方だけ使い、残りは既定のキャンバスの値。
+        assert_eq!(
+            canvas(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200"/>"#),
+            Size::new(200.0, 600.0)
+        );
+    }
+
+    #[test]
+    fn viewboxとレイヤーの変換が重なっても葉と下敷きの位置が正しい() {
+        let uri = png_data_uri(4, 2);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"
+                      viewBox="0 0 100 50">
+                 <image data-vink="background" transform="translate(3 4)" width="4" height="2"
+                        href="{uri}"/>
+                 <g id="layer0" transform="translate(10 5)">
+                   <rect x="0" y="0" width="10" height="5" stroke="#000000" stroke-width="1"/>
+                 </g>
+               </svg>"##
+        );
+        let document = from_svg(&svg).unwrap();
+        let layer = document.layers().next().unwrap();
+        assert!((layer.transform.angle).abs() < 1e-12);
+        assert!((layer.transform.offset - Vec2::new(20.0, 10.0)).hypot() < 1e-9);
+        let leaf = document.leaves().next().unwrap();
+        assert_eq!(leaf.bounding_box(), Rect::new(20.0, 10.0, 40.0, 20.0));
+        assert!((leaf.object.style.stroke_width - 2.0).abs() < 1e-9);
+        let background = document.background.unwrap();
+        assert_eq!(background.bounding_box(), Rect::new(6.0, 8.0, 14.0, 12.0));
+    }
+
+    #[test]
+    fn レイヤーの外の図形は続くものどうしで重なり順を保つ() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+             <path d="M0,0 L1,0" stroke="#000000"/>
+             <path d="M2,0 L3,0" stroke="#000000"/>
+             <g id="layer1"><path d="M4,0 L5,0" stroke="#000000"/></g>
+             <path d="M6,0 L7,0" stroke="#000000"/>
+             <title>t</title>
+             <use href="#x"/>
+             <path d="M8,0 L9,0" stroke="#000000"/>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        let layers: Vec<_> = document.layers().collect();
+        let summary: Vec<_> = layers
+            .iter()
+            .map(|layer| (layer.name.as_deref(), layer.children.len()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Some("layer0"), 2),
+                (Some("layer1"), 1),
+                (Some("layer2"), 2)
+            ],
+            "`<g>` のあとは別のレイヤー、読めない要素は続きを区切らない"
+        );
+        let xs: Vec<f64> = document.leaves().map(|leaf| leaf.anchor().x).collect();
+        assert_eq!(xs, vec![0.0, 2.0, 4.0, 6.0, 8.0]);
+    }
+
+    #[test]
+    fn idの無いグループにも直下のgのidと重ならない名前を付ける() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+             <path d="M0,0 L1,0" stroke="#000000"/>
+             <g><path d="M2,0 L3,0" stroke="#000000"/></g>
+             <path d="M4,0 L5,0" stroke="#000000"/>
+             <g id="layer2"><path d="M6,0 L7,0" stroke="#000000"/></g>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        let names: Vec<_> = document
+            .layers()
+            .map(|layer| layer.name.as_deref())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                Some("layer0"),
+                Some("layer1"),
+                Some("layer3"),
+                Some("layer2")
+            ]
+        );
+    }
+
+    #[test]
+    fn 図形だけのファイルはlayer0の1枚になる() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+             <path d="M0,0 L1,0" stroke="#000000"/>
+             <rect x="2" y="2" width="3" height="3" stroke="#000000"/>
+           </svg>"##;
+        let document = from_svg(svg).unwrap();
+        let layers: Vec<_> = document.layers().collect();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].name.as_deref(), Some("layer0"));
+        assert_eq!(layers[0].children.len(), 2);
+    }
+
+    fn skipped_of(svg: &str) -> usize {
+        read_svg(svg, None).unwrap().skipped
+    }
+
+    #[test]
+    fn 数えない要素は飛ばした数に入れない() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"
+                          xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+                          width="100" height="100">
+             <title>t</title><desc>d</desc><metadata>m</metadata>
+             <sodipodi:namedview/>
+             <defs/><style>  </style>
+             <g></g><g>   </g>
+           </svg>"##;
+        assert_eq!(skipped_of(svg), 0);
+    }
+
+    #[test]
+    fn 中身のあるdefsとstyleは1と数える() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+             <defs><linearGradient id="g"><stop offset="0"/><stop offset="1"/></linearGradient></defs>
+             <style>.a { fill: red; }</style>
+           </svg>"##;
+        assert_eq!(skipped_of(svg), 2);
+    }
+
+    #[test]
+    fn 読めない要素は入れ子のgの中でも数える() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+             <use href="#a"/>
+             <path/>
+             <a href="#b"><rect width="10" height="10"/><rect width="10" height="10"/></a>
+             <g><use href="#c"/><defs><linearGradient id="g"/></defs></g>
+             <g><path d="M0,0 L1,1"/><use href="#d"/></g>
+           </svg>"##;
+        let read = read_svg(svg, None).unwrap();
+        // use, 壊れた path, 中身ごと1と数える a, 入れ子の g の use と defs, 図形と同じ g の use。
+        assert_eq!(read.skipped, 6);
+        assert_eq!(read.document.leaf_count(), 1);
+    }
+
+    #[test]
+    fn viewboxつきのファイルは書き直して読み直しても変わらない() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"
+                          viewBox="10 20 100 50">
+             <g id="base" transform="translate(5 6) rotate(30)">
+               <rect x="0" y="0" width="10" height="5" stroke="#112233" stroke-width="2"/>
+               <path d="M1,2 L3,4" stroke="#000000"/>
+             </g>
+             <path d="M10,20 L20,30" stroke="#445566"/>
+           </svg>"##;
+        let first = from_svg(svg).unwrap();
+        let written = to_svg(&first);
+        let second = from_svg(&written).unwrap();
+        assert_eq!(second.canvas, first.canvas);
+
+        let first_layers: Vec<_> = first.layers().collect();
+        let second_layers: Vec<_> = second.layers().collect();
+        assert_eq!(first_layers.len(), second_layers.len());
+        for (a, b) in first_layers.iter().zip(&second_layers) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.children.len(), b.children.len());
+            assert!((a.transform.angle - b.transform.angle).abs() < 1e-5);
+            assert!((a.transform.offset - b.transform.offset).hypot() < 1e-5);
+        }
+        assert_eq!(first.leaf_count(), second.leaf_count());
+        for (a, b) in first.leaves().zip(second.leaves()) {
+            assert!(
+                close(a.anchor(), b.anchor()),
+                "{:?} / {:?}",
+                a.anchor(),
+                b.anchor()
+            );
+            let (ba, bb) = (a.bounding_box(), b.bounding_box());
+            for (x, y) in [
+                (ba.x0, bb.x0),
+                (ba.y0, bb.y0),
+                (ba.x1, bb.x1),
+                (ba.y1, bb.y1),
+            ] {
+                assert!((x - y).abs() < 1e-5, "{ba:?} / {bb:?}");
+            }
+        }
+        assert!(matches!(second.nth_leaf(0).unwrap().shape, Shape::Rect(_)));
+        assert!(matches!(second.nth_leaf(1).unwrap().shape, Shape::Path(_)));
     }
 }

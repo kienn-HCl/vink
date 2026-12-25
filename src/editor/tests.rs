@@ -1451,7 +1451,7 @@ mod basics {
         let reread = crate::svg::read_file(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let before: Vec<Shape> = editor.document.objects().map(|o| o.shape.clone()).collect();
-        let after: Vec<Shape> = reread.objects().map(|o| o.shape.clone()).collect();
+        let after: Vec<Shape> = reread.document.objects().map(|o| o.shape.clone()).collect();
         match (&before[0], &after[0]) {
             (Shape::Rect(a), Shape::Rect(b)) => assert!(same_corners(*a, *b)),
             other => panic!("矩形のまま往復しない: {other:?}"),
@@ -2508,6 +2508,48 @@ mod basics {
         feed(&mut editor, ":wq /nonexistent-dir-for-vink/out.svg<CR>");
         assert!(!editor.should_quit());
         assert!(editor.message().is_some_and(|m| m.is_error));
+    }
+
+    #[test]
+    fn eは飛ばした要素の数を知らせる() {
+        let path = std::env::temp_dir().join(format!("vink-e-skip-{}.svg", std::process::id()));
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                 <use href="#a"/>
+                 <defs><linearGradient id="g"/></defs>
+                 <path d="M0,0 L10,10" stroke="#000000"/>
+               </svg>"##,
+        )
+        .unwrap();
+
+        let mut editor = Editor::default();
+        feed(&mut editor, &format!(":e {}<CR>", path.display()));
+        let message = editor.message().expect("知らせが出る");
+        assert!(!message.is_error, "{}", message.text);
+        assert_eq!(
+            message.text,
+            format!("read {}: 1 object(s), 2 element(s) skipped", path.display())
+        );
+
+        // 飛ばしたものが無ければ今までどおり。
+        let clean = std::env::temp_dir().join(format!("vink-e-clean-{}.svg", std::process::id()));
+        std::fs::write(
+            &clean,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                 <path d="M0,0 L10,10" stroke="#000000"/>
+               </svg>"##,
+        )
+        .unwrap();
+        feed(&mut editor, &format!(":e {}<CR>", clean.display()));
+        let message = editor.message().expect("知らせが出る");
+        assert_eq!(
+            message.text,
+            format!("read {}: 1 object(s)", clean.display())
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&clean);
     }
 }
 

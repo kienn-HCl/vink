@@ -560,13 +560,21 @@ impl Editor {
         if !force && self.is_modified() {
             return Err("unsaved changes: use :e! to discard".into());
         }
-        let document =
+        let read =
             svg::read_file(&path).map_err(|error| Error::from(format!("read failed: {error}")))?;
-        let count = document.leaf_count();
-        self.reset_document(document);
-        let read = format!("read {}: {count} object(s)", path.display());
+        let count = read.document.leaf_count();
+        let skipped = read.skipped;
+        self.reset_document(read.document);
+        let message = if skipped > 0 {
+            format!(
+                "read {}: {count} object(s), {skipped} element(s) skipped",
+                path.display()
+            )
+        } else {
+            format!("read {}: {count} object(s)", path.display())
+        };
         self.document.file = Some(path);
-        info(read)
+        info(message)
     }
 
     /// `:image file` — 画像を読み、左上をカーソルに合わせて今のレイヤーの一番上へ置く (M12)。
