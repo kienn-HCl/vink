@@ -536,6 +536,24 @@ mod basics {
     }
 
     #[test]
+    fn グリッドを細かくしても画面の4pxぶんは掴める() {
+        let mut editor = Editor::default();
+        draw_line_at(&mut editor, 96.0, 96.0); // (96,96)-(112,96)
+        feed(&mut editor, ":set gridwidth=1<CR>");
+        editor.cursor = Point::new(100.0, 100.0);
+        assert_eq!(z_under_cursor(&editor), Some(0));
+        editor.cursor = Point::new(100.0, 101.0);
+        assert_eq!(z_under_cursor(&editor), None);
+
+        // 拡大すれば同じ 4px が短い長さになり、細かく狙える。格子1つぶんよりは縮まない。
+        editor.cursor = Point::new(100.0, 100.0);
+        feed(&mut editor, "3zi");
+        assert_eq!(z_under_cursor(&editor), None);
+        feed(&mut editor, "20zi");
+        assert_eq!(editor.hit_radius(), 1.0);
+    }
+
+    #[test]
     fn 重なった線はz順で上のものを拾う() {
         let mut editor = Editor::default();
         draw_line_at(&mut editor, 96.0, 96.0);
