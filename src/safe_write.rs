@@ -140,15 +140,8 @@ fn write_via_temp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use std::path::PathBuf;
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("vink-safe-write-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn names(dir: &Path) -> Vec<OsString> {
         let mut names: Vec<_> = fs::read_dir(dir)
@@ -161,30 +154,28 @@ mod tests {
 
     #[test]
     fn 新規作成する() {
-        let dir = temp_dir("new");
+        let dir = TempDir::new();
         let path = dir.join("doc.svg");
         write(&path, b"hello").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"hello");
         assert_eq!(names(&dir), [OsString::from("doc.svg")]);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn 上書きして一時ファイルを残さない() {
-        let dir = temp_dir("overwrite");
+        let dir = TempDir::new();
         let path = dir.join("doc.svg");
         fs::write(&path, b"old").unwrap();
         write(&path, b"new").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(names(&dir), [OsString::from("doc.svg")]);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn 元のファイルを書き換えずに置き換える() {
         use std::io::Read;
-        let dir = temp_dir("replace");
+        let dir = TempDir::new();
         let path = dir.join("doc.svg");
         fs::write(&path, b"old").unwrap();
         // 直接上書きする実装なら、先に開いたほうからも新しい中身が見えてしまう。
@@ -194,22 +185,20 @@ mod tests {
         before.read_to_end(&mut contents).unwrap();
         assert_eq!(contents, b"old");
         assert_eq!(fs::read(&path).unwrap(), b"new");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn 無いフォルダへはエラー() {
-        let dir = temp_dir("missing");
+        let dir = TempDir::new();
         let err = write(&dir.join("missing").join("doc.svg"), b"x").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn パーミッションを引き継ぐ() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("mode");
+        let dir = TempDir::new();
         let path = dir.join("doc.svg");
         fs::write(&path, b"old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
@@ -218,14 +207,13 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
         assert_eq!(names(&dir), [OsString::from("doc.svg")]);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn シンボリックリンクは残してリンク先を置き換える() {
         use std::os::unix::fs::symlink;
-        let dir = temp_dir("symlink");
+        let dir = TempDir::new();
         let target = dir.join("real.svg");
         let link = dir.join("link.svg");
         fs::write(&target, b"old").unwrap();
@@ -244,13 +232,12 @@ mod tests {
             names(&dir),
             [OsString::from("link.svg"), OsString::from("real.svg")]
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn ハードリンクは両方の名前から新しい中身が見える() {
-        let dir = temp_dir("hardlink");
+        let dir = TempDir::new();
         let a = dir.join("a.svg");
         let b = dir.join("b.svg");
         fs::write(&a, b"old").unwrap();
@@ -263,14 +250,13 @@ mod tests {
             names(&dir),
             [OsString::from("a.svg"), OsString::from("b.svg")]
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn リンク先の無いシンボリックリンクに書く() {
         use std::os::unix::fs::symlink;
-        let dir = temp_dir("dangling");
+        let dir = TempDir::new();
         let target = dir.join("real.svg");
         let link = dir.join("link.svg");
         symlink("real.svg", &link).unwrap();
@@ -287,21 +273,19 @@ mod tests {
             names(&dir),
             [OsString::from("link.svg"), OsString::from("real.svg")]
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn 書き込み禁止のファイルはエラーで中身が変わらない() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("readonly-file");
+        let dir = TempDir::new();
         let path = dir.join("doc.svg");
         fs::write(&path, b"old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
         // root では書き込み禁止が効かないので、効いているか確かめてから判定する。
         if OpenOptions::new().write(true).open(&path).is_ok() {
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
-            let _ = fs::remove_dir_all(&dir);
             return;
         }
 
@@ -309,14 +293,13 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(names(&dir), [OsString::from("doc.svg")]);
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn 書き込めないフォルダの書けるファイルは保存できる() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("readonly-dir");
+        let dir = TempDir::new();
         let sub = dir.join("sub");
         fs::create_dir(&sub).unwrap();
         let path = sub.join("doc.svg");
@@ -326,7 +309,6 @@ mod tests {
         if fs::write(sub.join("probe"), b"").is_ok() {
             let _ = fs::remove_file(sub.join("probe"));
             let _ = fs::set_permissions(&sub, fs::Permissions::from_mode(0o755));
-            let _ = fs::remove_dir_all(&dir);
             return;
         }
 
@@ -334,20 +316,18 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(names(&sub), [OsString::from("doc.svg")]);
         let _ = fs::set_permissions(&sub, fs::Permissions::from_mode(0o755));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn utf8でないファイル名でも書ける() {
         use std::os::unix::ffi::OsStrExt;
-        let dir = temp_dir("non-utf8");
+        let dir = TempDir::new();
         let name = std::ffi::OsStr::from_bytes(b"a\xff.svg");
         let path = dir.join(name);
         write(&path, b"old").unwrap();
         write(&path, b"new").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(names(&dir), [name]);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

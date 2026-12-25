@@ -1026,6 +1026,7 @@ fn escape(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::document::RotatedRect;
+    use crate::test_support::TempDir;
     use kurbo::{BezPath, Point};
 
     #[test]
@@ -1938,15 +1939,12 @@ mod tests {
 
     #[test]
     fn 相対パスの画像はsvgの置き場所から引く() {
-        let dir = std::env::temp_dir().join(format!("vink-image-ref-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("pic.png"), crate::image::tests::png(4, 3)).unwrap();
-        let svg_path = dir.join("doc.svg");
-        std::fs::write(
-            &svg_path,
+        let dir = TempDir::new();
+        dir.file("pic.png", crate::image::tests::png(4, 3));
+        let svg_path = dir.file(
+            "doc.svg",
             r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="pic.png"/></svg>"#,
-        )
-        .unwrap();
+        );
 
         let document = read_file(&svg_path).unwrap().document;
         assert_eq!(
@@ -1955,7 +1953,6 @@ mod tests {
         );
         // 書き出すときは埋め込みになる。
         assert!(to_svg(&document).contains("href=\"data:image/png;base64,"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

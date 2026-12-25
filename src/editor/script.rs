@@ -667,14 +667,8 @@ pub(super) fn message_of(error: &mlua::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::key::Key;
+    use crate::test_support::{TempDir, feed};
     use peniko::Color;
-
-    fn feed(editor: &mut Editor, keys: &str) {
-        for key in Key::parse_seq(keys).unwrap() {
-            editor.feed_key(key);
-        }
-    }
 
     /// 設定を読ませたエディタ。起動時と同じく、エラーはステータスラインに出す。
     fn configured(source: &str) -> Editor {
@@ -891,13 +885,10 @@ vink.command("Outer", function() print("outer"); vink.ex("Talk") end)
 
     #[test]
     fn 起動時の設定による編集は開いた時点の状態になる() {
-        let dir = std::env::temp_dir().join(format!("vink-startup-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("init.lua");
-        std::fs::write(&path, r#"vink.ex("resize 1600x1200")"#).unwrap();
+        let dir = TempDir::new();
+        let path = dir.file("init.lua", r#"vink.ex("resize 1600x1200")"#);
         let mut editor = Editor::default();
         editor.start_with_config(&path);
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(editor.message().is_none(), "{:?}", editor.message());
         assert_eq!(editor.document.canvas, kurbo::Size::new(1600.0, 1200.0));
         // 未保存扱いにせず、undo でも戻らない。カーソルは新しい中央へ。
@@ -1079,16 +1070,13 @@ vink.command("Raise", function() error("custom failure") end)
 
     #[test]
     fn sourceで設定ファイルを読み直す() {
-        let dir = std::env::temp_dir().join(format!("vink-script-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("extra.lua");
-        std::fs::write(&path, r##"vink.map("n", "ga", ":fill #e76f51")"##).unwrap();
+        let dir = TempDir::new();
+        let path = dir.file("extra.lua", r##"vink.map("n", "ga", ":fill #e76f51")"##);
         let mut editor = Editor::default();
         feed(&mut editor, &format!(":source {}<CR>", path.display()));
         assert!(editor.message().is_none(), "{:?}", editor.message());
         feed(&mut editor, "i2l<Space><Esc>ga");
         assert_eq!(fills(&editor), [Some(ACCENT)]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
