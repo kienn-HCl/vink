@@ -273,6 +273,8 @@ pub struct Editor {
     command_line: CommandLine,
     message: Option<Message>,
     quit: bool,
+    /// 閉じる操作を1回止めたか (§6)。間に打鍵や文字入力があれば数え直す。
+    close_armed: bool,
     /// 設定と拡張のスクリプト (M10)。設定ファイルを読むまで作らない。
     script: Option<Script>,
     /// キャンバスの上に重ねるモーダルの窓 (§4.5)。開いているあいだは入力を一手に受ける。
@@ -313,6 +315,7 @@ impl Default for Editor {
             command_line: CommandLine::default(),
             message: None,
             quit: false,
+            close_armed: false,
             script: None,
             script_depth: 0,
             popup: None,
@@ -422,6 +425,8 @@ impl Editor {
     ///
     /// マクロの録画中なら1文字ずつの打鍵として溜める。再生するとコマンドラインに同じ字が入る。
     pub fn feed_text(&mut self, text: &str) {
+        // 閉じる操作の確認は、打鍵や文字入力のたびに数え直す (§6)。
+        self.close_armed = false;
         if !self.accepts_text() {
             return;
         }
@@ -467,6 +472,36 @@ impl Editor {
         self.quit
     }
 
+    /// ウィンドウを閉じる操作 (§6)。終了してよければ true。
+    ///
+    /// 未保存の変更か、確定していない作図・文字・変形・点の編集があれば、1回目は
+    /// 止めてエラーを出す。続けてもう一度呼ばれたら破棄して通す。間に打鍵や文字入力が
+    /// あれば数え直す。モードや入力待ちは変えない。
+    pub fn request_close(&mut self) -> bool {
+        if !self.is_modified() && !self.has_uncommitted() {
+            return true;
+        }
+        if self.close_armed {
+            return true;
+        }
+        self.close_armed = true;
+        self.message = Some(Message {
+            text: "unsaved changes: close again to discard, :wq to save".to_owned(),
+            is_error: true,
+        });
+        false
+    }
+
+    /// 履歴に積む前の、確定していない作図・文字・変形・点の編集があるか (§6)。
+    fn has_uncommitted(&self) -> bool {
+        match &self.state {
+            ModeState::Draw(draw) => draw.has_uncommitted(),
+            ModeState::Text(typing) => typing.has_uncommitted(),
+            ModeState::Transform(_) | ModeState::Points(_) => true,
+            ModeState::Normal | ModeState::Visual(_) | ModeState::Command { .. } => false,
+        }
+    }
+
     /// 入力待ちのキー列。ステータスラインの showcmd (§6) に出す。
     ///
     /// パーサが溜めている未確定の入力に、`"` の枠名待ちを足す。`q` / `@` のレジスタ名待ちは
@@ -491,6 +526,9 @@ impl Editor {
     /// コマンドラインモードだけはキーマップを引かず、文字入力としてそのまま受ける。
     pub fn feed_key(&mut self, key: Key) {
         self.message = None;
+        // 閉じる操作の確認は、打鍵のたびに数え直す (§6)。マクロの再生は
+        // dispatch_key を直接通るので、ここには来ない。
+        self.close_armed = false;
 
         // 録画中は打鍵をそのまま溜める。終わりの `q` は溜めない。
         if self.macros.recording.is_some() {

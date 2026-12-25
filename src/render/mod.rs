@@ -821,6 +821,22 @@ impl Painter {
                 size,
                 self.theme.status_foreground,
             );
+            x += self.font.width("_", size);
+            // コマンドラインのあいだも、閉じる操作を止めたエラーなどは入力行のあとに出す (§6)。
+            if let Some(message) = editor.message() {
+                let color = if message.is_error {
+                    self.theme.status_error
+                } else {
+                    self.theme.status_info
+                };
+                self.font.draw(
+                    frame,
+                    &format!("  {}", message.text),
+                    Point::new(x, baseline),
+                    size,
+                    color,
+                );
+            }
             self.draw_completion(frame, editor, top, scale);
             return;
         }
@@ -956,6 +972,50 @@ mod tests {
         let editor = Editor::default();
         // 既定のキャンバス (800x600) はウィンドウの大半を占める。グリッド線のぶん白は減る。
         assert!(paper_ratio(&painter, &editor, Size::new(900.0, 700.0)) > 0.4);
+    }
+
+    #[test]
+    fn コマンドラインでもメッセージを入力行のあとに出す() {
+        let painter = Painter::new().expect("フォント読み込み");
+        let mut editor = Editor::default();
+        for key in crate::input::key::Key::parse_seq("i2l<Space><Esc>:w").unwrap() {
+            editor.feed_key(key);
+        }
+        assert_eq!(editor.mode(), crate::mode::Mode::Command);
+        assert!(editor.message().is_none());
+
+        let window = Size::new(900.0, 700.0);
+        let height = status_height(1.0);
+        let (width, tall) = (window.width as u16, window.height as u16);
+        let render = |editor: &Editor| {
+            let mut frame = Frame::with_level(width, tall, vello_cpu::Level::baseline());
+            frame.begin(width, tall);
+            painter.draw_status_line(&mut frame, editor, window, height, 1.0);
+            frame.render().clone()
+        };
+        let before = render(&editor);
+        assert!(!editor.request_close());
+        let after = render(&editor);
+
+        let input = format!(":{}_", editor.command_line());
+        let after_input = STATUS_PADDING + painter.font.width(&input, STATUS_FONT_SIZE) - 1.0;
+        let top = (window.height - height) as usize;
+        let mut changed = 0;
+        for y in 0..usize::from(tall) {
+            for x in 0..usize::from(width) {
+                let index = y * usize::from(width) + x;
+                let (a, b) = (before.data()[index], after.data()[index]);
+                if (a.r, a.g, a.b, a.a) == (b.r, b.g, b.b, b.a) {
+                    continue;
+                }
+                changed += 1;
+                assert!(
+                    y >= top && x as f64 >= after_input,
+                    "入力行のあと以外に差分: ({x}, {y})"
+                );
+            }
+        }
+        assert!(changed > 0, "メッセージが描かれていない");
     }
 
     #[test]

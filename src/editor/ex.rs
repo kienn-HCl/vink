@@ -4,7 +4,7 @@
 //! 実行も補完もこの表を引くので、表に無いコマンドは補完にも出ない。`:set` の設定も
 //! 同じく [`VALUE_SETTINGS`] と [`Display::ALL`] から引く。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kurbo::{Point, Size};
@@ -49,20 +49,38 @@ pub const EX_COMMANDS: &[ExCommand] = &[
         name: "w",
         arg: ArgKind::Path,
         repeatable: false,
-        run: |editor, arg| editor.write(arg),
+        run: |editor, arg| editor.write(arg, false),
+    },
+    ExCommand {
+        name: "w!",
+        arg: ArgKind::Path,
+        repeatable: false,
+        run: |editor, arg| editor.write(arg, true),
     },
     ExCommand {
         name: "wq",
         arg: ArgKind::Path,
         repeatable: false,
-        run: |editor, arg| editor.write_and_quit(arg),
+        run: |editor, arg| editor.write_and_quit(arg, false),
+    },
+    ExCommand {
+        name: "wq!",
+        arg: ArgKind::Path,
+        repeatable: false,
+        run: |editor, arg| editor.write_and_quit(arg, true),
     },
     // `:x` は `:wq` の別名 (§4.4)。
     ExCommand {
         name: "x",
         arg: ArgKind::Path,
         repeatable: false,
-        run: |editor, arg| editor.write_and_quit(arg),
+        run: |editor, arg| editor.write_and_quit(arg, false),
+    },
+    ExCommand {
+        name: "x!",
+        arg: ArgKind::Path,
+        repeatable: false,
+        run: |editor, arg| editor.write_and_quit(arg, true),
     },
     ExCommand {
         name: "q",
@@ -475,8 +493,8 @@ impl Editor {
         Ok(result)
     }
 
-    /// `:w [file]` — 書き出す。
-    fn write(&mut self, argument: Option<&str>) -> RunResult {
+    /// `:w [file]` — 書き出す。`force` なら、別の既存ファイルも上書きする (§4.4)。
+    fn write(&mut self, argument: Option<&str>, force: bool) -> RunResult {
         let path = match argument {
             Some(argument) => PathBuf::from(argument),
             None => self
@@ -485,6 +503,9 @@ impl Editor {
                 .clone()
                 .ok_or("no file name: use :w <file.svg>")?,
         };
+        if !force && self.is_other_existing_file(&path) {
+            return Err("file exists: use :w! to overwrite".into());
+        }
         svg::write_file(&self.document, &path)
             .map_err(|error| Error::from(format!("write failed: {error}")))?;
         let written = format!("written: {}", path.display());
@@ -493,9 +514,26 @@ impl Editor {
         info(written)
     }
 
+    /// `path` が、いま開いているファイルとは別の、既にあるファイルか。
+    ///
+    /// 同じファイルかは文字列ではなく実体で比べる (`a.svg` と `./a.svg` は同じ)。
+    /// 実体を比べられないときは別とみなす。
+    fn is_other_existing_file(&self, path: &Path) -> bool {
+        if !path.exists() {
+            return false;
+        }
+        let Some(current) = &self.document.file else {
+            return true;
+        };
+        match (std::fs::canonicalize(current), std::fs::canonicalize(path)) {
+            (Ok(current), Ok(target)) => current != target,
+            _ => true,
+        }
+    }
+
     /// `:wq [file]` / `:x` — 書き出せたら終了する。
-    fn write_and_quit(&mut self, argument: Option<&str>) -> RunResult {
-        let result = self.write(argument)?;
+    fn write_and_quit(&mut self, argument: Option<&str>, force: bool) -> RunResult {
+        let result = self.write(argument, force)?;
         self.quit = true;
         Ok(result)
     }
