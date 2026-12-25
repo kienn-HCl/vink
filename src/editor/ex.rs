@@ -514,7 +514,7 @@ impl Editor {
     fn set_option(&mut self, argument: Option<&str>) -> RunResult {
         const USAGE: &str = "usage: :set gridwidth=N | fill=[#RRGGBB|none] | stroke=[#RRGGBB|none] \
                              | strokewidth=N | font=NAME | fontsize=N | backgroundopacity=N \
-                             | [no]grid[!] | [no]ruler[!] | [no]backgroundvisible[!]";
+                             | [no]grid[!] | [no]ruler[!] | [no]focus[!] | [no]backgroundvisible[!]";
         let argument = argument.ok_or(USAGE)?;
         if let Some((name, value)) = argument.split_once('=') {
             let name = name.trim();

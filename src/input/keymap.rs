@@ -121,8 +121,8 @@ pub struct Keymap {
 impl Keymap {
     /// 仕様書 §4.1 のノーマルモード割り当てを組み込んだ既定のキーマップ。
     ///
-    /// ビジュアルモード (M4) は実装時にここへ表を足す。コマンドラインモードは
-    /// 文字入力そのものを受け取るので、キーマップ表を持たない。
+    /// コマンドラインモードとテキストモードは文字入力そのものを受け取るので、
+    /// キーマップ表を持たない。
     pub fn build_default() -> Result<Self, KeymapError> {
         let mut modes = HashMap::new();
         // 移動とビュー操作はどのモードでも同じ意味なので、共通の表を各モードに足す (§4.1)。
@@ -226,8 +226,7 @@ const MOVEMENT: &[(&str, Bind)] = &[
 
 /// ノーマルモードの割り当て (§4.1)。
 ///
-/// 未収録: `a` `c` (ドローモードの他の入り方)。
-/// 意味が確定していない段階で仮の束縛を置くと誤った意味を固定するため、あえて空けている。
+/// 目的語 (`ag` `al`) はここではなく [`OPERATOR_PENDING`] に置く。
 const NORMAL_MODE: &[(&str, Bind)] = &[
     // オペレータ
     ("d", Bind::Operator(Operator::Delete)),
@@ -235,7 +234,7 @@ const NORMAL_MODE: &[(&str, Bind)] = &[
     // 重なり順。vim のインデント (`>>` `<<`) からの類推で、カウントは段数 (§4.1)。
     (">", Bind::Operator(Operator::BringForward)),
     ("<lt>", Bind::Operator(Operator::SendBackward)),
-    // 対象を消して描き直す。今は文字だけで、打ち直すテキストモードに入る (§4.1)。
+    // 対象を消して描き直す。文字ならテキストモード、図形ならドローモードに入る (§4.1)。
     ("c", Bind::Operator(Operator::Change)),
     // 変形動詞。目的語を取らず、押した瞬間に暗黙の対象を掴む (§4.1)。
     (
@@ -297,7 +296,7 @@ const OPERATOR_PENDING: &[(&str, Bind)] = &[
     (">", Bind::Operator(Operator::BringForward)),
     ("<lt>", Bind::Operator(Operator::SendBackward)),
     ("c", Bind::Operator(Operator::Change)),
-    // グループ全体を指す目的語 (§4.1)。`dag` `yag` `>ag` `cag`。
+    // グループ全体を指す目的語 (§4.1)。`dag` `yag` `>ag`。
     ("ag", Bind::GroupObject),
     // レイヤーの葉すべてを指す目的語 (§4.1)。`dal` `yal` `>al` `cal`。
     ("al", Bind::LayerObject),
