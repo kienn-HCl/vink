@@ -4,7 +4,7 @@
 //! docs/testing.md。
 
 use super::ex::parse_color;
-use super::popup::{default_palette, hex_color};
+use super::popup::default_palette;
 use super::*;
 use crate::document::{DEFAULT_CANVAS, Group, Object, ROOT, RotatedRect, Text};
 use crate::image::tests::png;

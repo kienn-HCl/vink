@@ -34,24 +34,11 @@ impl RotatedRect {
 
     /// 4つの角。回転を適用した実際の位置で返す。
     pub fn corners(self) -> [Point; 4] {
-        let affine = self.affine();
-        let r = self.rect;
-        [
-            affine * Point::new(r.x0, r.y0),
-            affine * Point::new(r.x1, r.y0),
-            affine * Point::new(r.x1, r.y1),
-            affine * Point::new(r.x0, r.y1),
-        ]
+        corners_of(self.rect, self.affine())
     }
 
     pub fn bounding_box(self) -> Rect {
-        let corners = self.corners();
-        corners
-            .iter()
-            .skip(1)
-            .fold(Rect::from_points(corners[0], corners[0]), |acc, p| {
-                acc.union_pt(*p)
-            })
+        bounds_of(self.corners())
     }
 
     pub fn to_path(self) -> BezPath {
@@ -93,6 +80,44 @@ impl RotatedRect {
             rotation: normalize_half_turn(col0.y.atan2(col0.x)),
         })
     }
+}
+
+/// `rect` の4つの角を `affine` で運んだ位置。左上・右上・右下・左下 (運ぶ前の向き) の順。
+fn corners_of(rect: Rect, affine: Affine) -> [Point; 4] {
+    [
+        affine * Point::new(rect.x0, rect.y0),
+        affine * Point::new(rect.x1, rect.y0),
+        affine * Point::new(rect.x1, rect.y1),
+        affine * Point::new(rect.x0, rect.y1),
+    ]
+}
+
+/// 4つの角の外接矩形。
+fn bounds_of([first, rest @ ..]: [Point; 4]) -> Rect {
+    rest.into_iter()
+        .fold(Rect::from_points(first, first), |acc, p| acc.union_pt(p))
+}
+
+/// 4つの角を結んだ閉じたパス。
+fn outline_of([first, rest @ ..]: [Point; 4]) -> BezPath {
+    let mut path = BezPath::new();
+    path.move_to(first);
+    for corner in rest {
+        path.line_to(corner);
+    }
+    path.close_path();
+    path
+}
+
+/// `size` のものを、縦横比を保ったまま `frame` に収まる最大の大きさにして中央に置く変換。
+/// 運ぶ前も運んだ先も左上が原点。
+pub fn fit_centered(size: Size, frame: Size) -> Affine {
+    let scale = (frame.width / size.width).min(frame.height / size.height);
+    let offset = Vec2::new(
+        (frame.width - size.width * scale) / 2.0,
+        (frame.height - size.height * scale) / 2.0,
+    );
+    Affine::translate(offset) * Affine::scale(scale)
 }
 
 /// 回転角 (ラジアン、`atan2` の値域) を (-90°, 90°] に収める。
@@ -167,13 +192,7 @@ impl Text {
 
     /// 4つの角。左上・右上・右下・左下 (文字の座標で見た向き) の順で、変換後の位置で返す。
     pub fn corners(&self) -> [Point; 4] {
-        let r = self.local_bounds();
-        [
-            self.affine * Point::new(r.x0, r.y0),
-            self.affine * Point::new(r.x1, r.y0),
-            self.affine * Point::new(r.x1, r.y1),
-            self.affine * Point::new(r.x0, r.y1),
-        ]
+        corners_of(self.local_bounds(), self.affine)
     }
 
     /// ベースラインの両端。左端は置いた位置 (代表点)、右端は送り幅の終わり (末尾)。
@@ -187,24 +206,11 @@ impl Text {
 
     /// 字の並ぶ帯の縁。
     pub fn to_path(&self) -> BezPath {
-        let corners = self.corners();
-        let mut path = BezPath::new();
-        path.move_to(corners[0]);
-        for corner in &corners[1..] {
-            path.line_to(*corner);
-        }
-        path.close_path();
-        path
+        outline_of(self.corners())
     }
 
     pub fn bounding_box(&self) -> Rect {
-        let corners = self.corners();
-        corners
-            .iter()
-            .skip(1)
-            .fold(Rect::from_points(corners[0], corners[0]), |acc, p| {
-                acc.union_pt(*p)
-            })
+        bounds_of(self.corners())
     }
 
     /// 点が字の並ぶ帯の内側にあるか。文字は帯の中ならどこでも当たる (§9)。
@@ -245,35 +251,16 @@ impl Image {
 
     /// 4つの角。左上・右上・右下・左下 (画素の座標で見た向き) の順で、変換後の位置で返す。
     pub fn corners(&self) -> [Point; 4] {
-        let r = self.pixel_rect();
-        [
-            self.affine * Point::new(r.x0, r.y0),
-            self.affine * Point::new(r.x1, r.y0),
-            self.affine * Point::new(r.x1, r.y1),
-            self.affine * Point::new(r.x0, r.y1),
-        ]
+        corners_of(self.pixel_rect(), self.affine)
     }
 
     /// 縁 (4つの角を結んだ閉じたパス)。当たり判定はこの縁で取る (§9)。
     pub fn to_path(&self) -> BezPath {
-        let corners = self.corners();
-        let mut path = BezPath::new();
-        path.move_to(corners[0]);
-        for corner in &corners[1..] {
-            path.line_to(*corner);
-        }
-        path.close_path();
-        path
+        outline_of(self.corners())
     }
 
     pub fn bounding_box(&self) -> Rect {
-        let corners = self.corners();
-        corners
-            .iter()
-            .skip(1)
-            .fold(Rect::from_points(corners[0], corners[0]), |acc, p| {
-                acc.union_pt(*p)
-            })
+        bounds_of(self.corners())
     }
 }
 

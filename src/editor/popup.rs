@@ -16,7 +16,7 @@ use peniko::Color;
 use super::ex::parse_color;
 use super::script::message_of;
 use super::{DONE, Editor, Error, ObjectId, RunResult};
-use crate::document::Document;
+use crate::document::{Document, hex};
 use crate::input::key::{Key, KeyCode, KeyParseError};
 
 /// 描画コマンド。座標は論理px、原点は内容の左上 (§4.5)。
@@ -215,7 +215,7 @@ impl Picker {
             h: PICKER_SWATCH + 2.0,
             color: PICKER_SELECTED,
         });
-        (hex_color(self.selected_color()), width, height, commands)
+        (hex(self.selected_color()), width, height, commands)
     }
 
     fn popup(self) -> Popup {
@@ -285,12 +285,6 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
     };
     let byte = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
     (byte(r), byte(g), byte(b))
-}
-
-/// `#rrggbb` の小文字。題とコールバックに渡す。
-pub(super) fn hex_color(color: Color) -> String {
-    let c = color.to_rgba8();
-    format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
 }
 
 /// 既定の色表 (8列×4行)。組み込みの色選択と `vink.pick_color` が使う。
@@ -469,7 +463,7 @@ impl Editor {
     }
 
     fn confirm_picker(&mut self, picker: Picker) -> RunResult {
-        let hex = hex_color(picker.selected_color());
+        let hex = hex(picker.selected_color());
         match picker.action {
             PickerAction::Lua { on_confirm, .. } => {
                 let (_, printed) = self.call_script_callback(&on_confirm, hex)?;

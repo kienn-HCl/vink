@@ -1,6 +1,7 @@
 //! 色選択のポップアップ (§4.5)。
 
 use super::*;
+use crate::document::hex;
 
 fn two_lines(editor: &mut Editor) {
     feed(editor, "i2l<Space><Esc>4j2h");
@@ -82,17 +83,17 @@ fn 色選択はhjklと矢印で端で止まり題が変わる() {
     feed(&mut editor, "i2l<Space><Esc>");
     feed(&mut editor, ":fill<CR>");
     let palette = default_palette();
-    assert_eq!(title(&editor), hex_color(palette[0]));
+    assert_eq!(title(&editor), hex(palette[0]));
     for keys in ["h", "k"] {
         feed(&mut editor, keys);
         assert_eq!(selected_index(&editor), 0, "{keys}");
     }
     feed(&mut editor, "l");
     assert_eq!(selected_index(&editor), 1);
-    assert_eq!(title(&editor), hex_color(palette[1]));
+    assert_eq!(title(&editor), hex(palette[1]));
     feed(&mut editor, "j");
     assert_eq!(selected_index(&editor), 9);
-    assert_eq!(title(&editor), hex_color(palette[9]));
+    assert_eq!(title(&editor), hex(palette[9]));
     feed(&mut editor, "l<Right><Down><Left><Up>");
     assert_eq!(selected_index(&editor), 10);
     // 右端で止まる。
@@ -105,7 +106,7 @@ fn 色選択はhjklと矢印で端で止まり題が変わる() {
     assert_eq!(selected_index(&editor), 31);
     feed(&mut editor, "j");
     assert_eq!(selected_index(&editor), 31);
-    assert_eq!(title(&editor), hex_color(palette[31]));
+    assert_eq!(title(&editor), hex(palette[31]));
     // 上端で止まる。
     feed(&mut editor, "kkkkk");
     assert_eq!(selected_index(&editor), 7);
@@ -248,7 +249,7 @@ fn setの空の値はペンの色選択を開き履歴に積まない() {
 
     // 今のペンの色が色表にあれば、それを最初に選ぶ。
     feed(&mut editor, ":set fill=<CR>");
-    assert_eq!(title(&editor), hex_color(palette[3]));
+    assert_eq!(title(&editor), hex(palette[3]));
     feed(&mut editor, "h<Esc>");
     assert!(editor.popup().is_none());
     assert_eq!(

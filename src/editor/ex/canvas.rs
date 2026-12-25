@@ -5,20 +5,10 @@ use std::sync::Arc;
 
 use kurbo::Size;
 
-use crate::document::{Image, Node, Shape, Style};
+use crate::document::{Image, Node, Shape, Style, fit_centered};
 use crate::editor::{DONE, Editor, Error, RunResult, info};
 use crate::history::CommandKind;
 use crate::image::ImageData;
-
-/// 画素で `size` の画像を、縦横比を保ったまま `canvas` に収まる最大の大きさにして中央に置く変換。
-fn fit_into(size: Size, canvas: Size) -> kurbo::Affine {
-    let scale = (canvas.width / size.width).min(canvas.height / size.height);
-    let offset = kurbo::Vec2::new(
-        (canvas.width - size.width * scale) / 2.0,
-        (canvas.height - size.height * scale) / 2.0,
-    );
-    kurbo::Affine::translate(offset) * kurbo::Affine::scale(scale)
-}
 
 impl Editor {
     /// `:image file` — 画像を読み、左上をカーソルに合わせて今のレイヤーの一番上へ置く (M12)。
@@ -60,7 +50,7 @@ impl Editor {
             .map_err(|error| Error::from(format!("can't read {}: {error}", path.display())))?;
         let size = data.size();
         let image = Image {
-            affine: fit_into(size, self.document.canvas),
+            affine: fit_centered(size, self.document.canvas),
             data: Arc::new(data),
         };
         self.commit(CommandKind::Background {
