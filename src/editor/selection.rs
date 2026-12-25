@@ -221,7 +221,7 @@ impl Editor {
     }
 
     /// 葉が操作の対象に取れるか。`:set focus` のあいだは今のレイヤーの葉だけ (§4.4)。
-    fn in_focus(&self, leaf: &Leaf) -> bool {
+    pub(super) fn in_focus(&self, leaf: &Leaf) -> bool {
         !self.focus || leaf.layer() == Some(self.document.active_layer())
     }
 
@@ -393,6 +393,8 @@ impl Editor {
             Target::Implicit => self.resolve(TargetPolicy::Implicit),
             Target::Group(levels) => Ok(vec![self.group_at_cursor(levels)?]),
             Target::Layer => Ok(self.layer_targets_at_cursor()?),
+            // ヒントの目的語はラベルで選ばれた1つに決まるので、ここでは解決しない。
+            Target::Hint => unreachable!("ヒントの目的語はラベルで決まる"),
         }
     }
 
