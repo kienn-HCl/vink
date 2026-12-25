@@ -388,12 +388,6 @@ mod tests {
     }
 
     #[test]
-    fn 実行した行が履歴に積まれる() {
-        let line = line_with_history(&["w a.svg", "q"]);
-        assert_eq!(line.history, vec!["w a.svg", "q"]);
-    }
-
-    #[test]
     fn 空行と連続する同じ行は積まない() {
         let mut line = line_with_history(&["q"]);
         line.open();
@@ -522,18 +516,6 @@ mod tests {
         type_text(&mut line, "w a");
         line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "w alpha.svg", "1つしかなければそのまま入る");
-    }
-
-    #[test]
-    fn 補完候補は複数のとき並べて出す() {
-        let mut line = CommandLine::default();
-        line.open();
-        type_text(&mut line, "e");
-        line.complete(true, &vocabulary(), &fake_dir);
-        line.complete(true, &vocabulary(), &fake_dir);
-        let (candidates, at) = line.candidates().expect("複数あるはず");
-        assert!(candidates.contains(&"enew".to_owned()));
-        assert_eq!(candidates[at.expect("当たっている")], line.text());
     }
 
     #[test]

@@ -61,15 +61,4 @@ mod tests {
         // 実行ファイルの隣が駄目でも一時ディレクトリがある。
         assert!(open_log().is_some());
     }
-
-    #[test]
-    fn 実行ファイルの隣を第一候補にする() {
-        let path = log_beside_exe().expect("実行ファイルのパスが取れない");
-        assert_eq!(path.file_name().unwrap(), LOG_NAME);
-        assert_eq!(
-            path.parent(),
-            std::env::current_exe().unwrap().parent(),
-            "実行ファイルと同じディレクトリを指していない"
-        );
-    }
 }

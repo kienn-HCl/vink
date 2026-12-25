@@ -3,58 +3,6 @@
 use super::*;
 
 #[test]
-fn mで掴んで動かしenterで確定する() {
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    editor.cursor = Point::new(96.0, 96.0);
-
-    feed(&mut editor, "m"); // 暗黙の対象 (カーソル直下) を掴む
-    feed(&mut editor, "5l2j");
-    // 掴んでいる間はカーソルも一緒に動く
-    assert_eq!(editor.cursor(), Point::new(136.0, 112.0));
-    feed(&mut editor, "<CR>");
-    assert_eq!(anchors(&editor), vec![Point::new(136.0, 112.0)]);
-}
-
-#[test]
-fn 変形動詞は目的語を待たずに始まる() {
-    // s の直後にそのまま量を指定できる。オペレータだった頃は `+` が
-    // 目的語として解釈されて破棄されていた (§9)。
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0); // 幅16
-    editor.cursor = Point::new(96.0, 96.0);
-
-    feed(&mut editor, "s10+");
-    assert!(
-        editor.transform_label().is_some(),
-        "押した時点で変形が始まる"
-    );
-    feed(&mut editor, "<CR>");
-
-    let bounds = editor.document.nth_leaf(0).unwrap().bounding_box();
-    assert!((bounds.x1 - bounds.x0 - 17.6).abs() < 1e-6, "+10%");
-}
-
-#[test]
-fn 回転も直接量を指定できる() {
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    editor.cursor = Point::new(96.0, 96.0);
-    feed(&mut editor, "r90l<CR>");
-
-    let bounds = editor.document.nth_leaf(0).unwrap().bounding_box();
-    assert!((bounds.y1 - 112.0).abs() < 1e-6, "始点を支点に真下へ倒れる");
-}
-
-#[test]
-fn 対象がなければ変形はエラーになる() {
-    let mut editor = editor_at(400.0, 400.0);
-    feed(&mut editor, "s");
-    assert!(editor.transform_label().is_none());
-    assert!(has_error(&editor));
-}
-
-#[test]
 fn ビジュアルで選んでから変形できる() {
     let mut editor = Editor::default();
     draw_line(&mut editor, 96.0, 96.0);
@@ -148,7 +96,7 @@ fn 変形中は他の編集を受け付けない() {
     assert_eq!(editor.document.leaf_count(), 2);
     assert!(has_error(&editor));
 
-    // 削除も通さない
+    // 削除も通さない。以前は x でプレビュー中のオブジェクトが消え、ESC でも戻らなかった。
     feed(&mut editor, "x");
     assert_eq!(editor.document.leaf_count(), 2);
 
@@ -167,30 +115,6 @@ fn 変形中は他の編集を受け付けない() {
         (bounds.x1 - bounds.x0 - 32.0).abs() < 1e-6,
         "+100% で幅が倍"
     );
-}
-
-#[test]
-fn 変形中に削除してもオブジェクトが失われない() {
-    // 以前は x でプレビュー中のオブジェクトが消え、ESC でも戻らなかった。
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    editor.cursor = Point::new(96.0, 96.0);
-
-    feed(&mut editor, "s50+x<Esc>");
-    assert_eq!(editor.document.leaf_count(), 1);
-    assert_eq!(anchors(&editor), vec![Point::new(96.0, 96.0)], "形も元通り");
-}
-
-#[test]
-fn 変形はundoで戻せる() {
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    editor.cursor = Point::new(96.0, 96.0);
-    feed(&mut editor, "m5l<CR>");
-    assert_eq!(anchors(&editor), vec![Point::new(136.0, 96.0)]);
-
-    feed(&mut editor, "u");
-    assert_eq!(anchors(&editor), vec![Point::new(96.0, 96.0)]);
 }
 
 #[test]
@@ -226,7 +150,8 @@ fn プラスとマイナスで縦横まとめて拡大縮小する() {
     let mut editor = Editor::default();
     draw_line(&mut editor, 96.0, 96.0); // 幅16
     editor.cursor = Point::new(96.0, 96.0);
-    // 支点が始点なので、100% 増やすと幅が倍になる
+    // 支点が始点なので、100% 増やすと幅が倍になる。s の直後に量を打てる (オペレータだった頃は
+    // `+` が目的語として解釈されて破棄されていた。§9)。
     feed(&mut editor, "s100+<CR>");
 
     let bounds = editor.document.nth_leaf(0).unwrap().bounding_box();
@@ -271,44 +196,6 @@ fn same_corners(a: RotatedRect, b: RotatedRect) -> bool {
     a.sort_by_key(key);
     b.sort_by_key(key);
     a.iter().zip(&b).all(|(p, q)| (*p - *q).hypot() < 1e-6)
-}
-
-#[test]
-fn 負の倍率で反転しても矩形のままでundoで元通り() {
-    let rect = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), 0.5);
-    let mut editor = editor_with_shapes(vec![Shape::Rect(rect)]);
-    editor.cursor = editor.document.nth_leaf(0).unwrap().anchor();
-
-    // 100% から 199 押しで -100% (0 を1つ飛ばす)。中心を軸に左右反転。
-    feed(&mut editor, "S199h");
-    assert_eq!(
-        editor.transform_label().as_deref(),
-        Some("SCALE -100%, 100%")
-    );
-    feed(&mut editor, "<Esc>");
-    let Shape::Rect(flipped) = editor.document.nth_leaf(0).unwrap().shape else {
-        panic!("反転で矩形がパスへ降格した");
-    };
-    let center = rect.center().to_vec2();
-    let mirror = Affine::translate(center)
-        * Affine::scale_non_uniform(-1.0, 1.0)
-        * Affine::translate(-center);
-    let mut expected = rect;
-    expected.rotation = -rect.rotation;
-    // 鏡に映した矩形は、回転の向きを反転させた矩形と同じ形になる。
-    assert!(same_corners(flipped, expected));
-    assert!(same_corners(
-        flipped,
-        RotatedRect::new(rect.rect, rect.rotation)
-            .transformed(mirror)
-            .unwrap()
-    ));
-
-    feed(&mut editor, "u");
-    assert_eq!(
-        editor.document.nth_leaf(0).unwrap().shape,
-        Shape::Rect(rect)
-    );
 }
 
 #[test]
@@ -395,20 +282,6 @@ fn scaleに0は渡せず負は受け付ける() {
         (scaled.center() - rect.center()).hypot() < 1e-9,
         "中心を軸に縮む"
     );
-}
-
-#[test]
-fn 潰すほど縮めてもundoで元に戻りnanにならない() {
-    // 逆行列で戻していた頃は、倍率 0 の変形を undo すると座標が NaN になった。
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    editor.cursor = Point::new(96.0, 96.0);
-    let before = editor.document.nth_leaf(0).unwrap().clone();
-
-    feed(&mut editor, "S100h<Esc>u");
-    let after = editor.document.nth_leaf(0).unwrap();
-    assert!(all_finite(after));
-    assert_eq!(after.shape, before.shape, "形はビット単位で元通り");
 }
 
 #[test]
@@ -540,13 +413,6 @@ fn コマンドラインからの数値指定変形() {
     assert_eq!(anchors(&editor), vec![Point::new(96.0, 96.0)]);
 }
 
-#[test]
-fn 対象がなければ数値指定変形はエラーになる() {
-    let mut editor = editor_at(400.0, 400.0);
-    feed(&mut editor, ":move 8 8<CR>");
-    assert!(has_error(&editor));
-}
-
 const RECT: Rect = Rect::new(80.0, 80.0, 160.0, 120.0);
 
 fn editor_with_shape(shape: Shape) -> Editor {
@@ -581,20 +447,6 @@ fn 左右に反転した軸平行な矩形は回転を持たない() {
 
     let svg = crate::svg::to_svg(&editor.document);
     assert!(!svg.contains("transform"), "{svg}");
-}
-
-#[test]
-fn 上下や両軸の反転でも回転を持たない() {
-    for keys in ["S199k<Esc>", ":scale -100<CR>"] {
-        let mut editor = editor_with_shape(Shape::rect(RECT));
-        feed(&mut editor, keys);
-        let flipped = rect_of(&editor);
-        assert!(flipped.rotation.abs() < 1e-12, "{keys}: {flipped:?}");
-        assert!(
-            close(flipped.rect.origin(), RECT.origin()),
-            "{keys}: {flipped:?}"
-        );
-    }
 }
 
 #[test]

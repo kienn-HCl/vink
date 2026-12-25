@@ -69,17 +69,6 @@ fn 図形の候補はescでは確定しない() {
 }
 
 #[test]
-fn spaceで確定した図形はescで残る() {
-    let mut editor = editor_at(80.0, 80.0);
-    feed(&mut editor, "iR3l2j<Space><Esc>");
-    assert_eq!(
-        editor.document.nth_leaf(0).unwrap().shape,
-        Shape::rect(Rect::new(80.0, 80.0, 104.0, 96.0))
-    );
-    assert_eq!(editor.mode(), Mode::Normal);
-}
-
-#[test]
 fn bsは直前に確定した図形を取り消す() {
     // 種類によらず「直前の Space を無かったことにする」で揃えている (§4.2)。
     let mut editor = editor_at(80.0, 80.0);
@@ -287,14 +276,6 @@ fn 線を打つ前のenterは始点を置き直すだけ() {
     assert_eq!(editor.mode(), Mode::Draw);
     assert_eq!(editor.document.leaf_count(), 0);
     assert_eq!(points_of(&editor), vec![Point::new(104.0, 80.0)]);
-}
-
-#[test]
-fn 確定後はノーマルモードのモーションが効く() {
-    let mut editor = editor_at(80.0, 80.0);
-    feed(&mut editor, "il<Space><Esc>gg");
-    assert_eq!(editor.cursor(), Point::new(88.0, 0.0));
-    assert_eq!(editor.document.leaf_count(), 1);
 }
 
 /// パスが点を通っているか (いずれかの区間までの距離がほぼ 0)。

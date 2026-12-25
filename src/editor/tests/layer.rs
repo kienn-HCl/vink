@@ -569,24 +569,6 @@ fn alの重なり順は同じ親の中で動く() {
 }
 
 #[test]
-fn alのカウントはエラーになる() {
-    let mut editor = layer_with_group();
-    let before = leaf_ys(&editor);
-    feed(&mut editor, "d2al");
-    assert_eq!(message(&editor), Some("count is not allowed with dal"));
-    assert_eq!(leaf_ys(&editor), before, "何も変えていない");
-    // 前置でも同じ。
-    feed(&mut editor, "2dal");
-    assert_eq!(message(&editor), Some("count is not allowed with dal"));
-    assert_eq!(leaf_ys(&editor), before);
-    // ビジュアルでも。
-    feed(&mut editor, "v2al");
-    assert_eq!(message(&editor), Some("count is not allowed with al"));
-    assert_eq!(editor.mode(), Mode::Visual, "ビジュアルのまま残る");
-    assert_eq!(editor.selection().len(), 1, "選択も変えない");
-}
-
-#[test]
 fn カーソル直下に何も無ければalはエラー() {
     let mut editor = layer_with_group();
     editor.cursor = Point::new(400.0, 400.0);

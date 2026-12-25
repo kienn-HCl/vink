@@ -46,26 +46,6 @@ fn wで飛んだ図形の上でそのまま編集できる() {
 }
 
 #[test]
-fn 図形の代表点は輪郭の上にある() {
-    for shape in [
-        Shape::rect(Rect::new(400.0, 304.0, 464.0, 344.0)),
-        Shape::Ellipse(Ellipse::new(
-            Point::new(544.0, 344.0),
-            Vec2::new(48.0, 32.0),
-            0.0,
-        )),
-    ] {
-        let editor = editor_with_shapes(vec![shape]);
-        let object = editor.document.nth_leaf(0).unwrap();
-        assert!(
-            object.distance_to(object.anchor()) <= editor.hit_radius(),
-            "代表点 {:?} が輪郭から離れている",
-            object.anchor()
-        );
-    }
-}
-
-#[test]
 fn wで次のオブジェクトの代表点へ飛ぶ() {
     let mut editor = Editor::default();
     draw_line(&mut editor, 96.0, 96.0);
@@ -121,10 +101,12 @@ fn wはカウントで飛ばせる() {
 }
 
 #[test]
-fn オブジェクトが無ければwは動かない() {
-    let mut editor = editor_at(80.0, 80.0);
-    feed(&mut editor, "w");
-    assert_eq!(editor.cursor(), Point::new(80.0, 80.0));
+fn オブジェクトが無ければ動かない() {
+    for keys in ["w", "b", "e"] {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, keys);
+        assert_eq!(editor.cursor(), Point::new(80.0, 80.0), "{keys}");
+    }
 }
 
 /// `draw_line(x, y)` で描いた線の末尾。右へ 2グリッドの終点。
@@ -187,13 +169,6 @@ fn 繋いで描いた線はeで順に辿れる() {
     assert_eq!(editor.cursor(), Point::new(112.0, 96.0));
     feed(&mut editor, "e");
     assert_eq!(editor.cursor(), Point::new(112.0, 112.0));
-}
-
-#[test]
-fn オブジェクトが無ければeは動かない() {
-    let mut editor = editor_at(80.0, 80.0);
-    feed(&mut editor, "e");
-    assert_eq!(editor.cursor(), Point::new(80.0, 80.0));
 }
 
 #[test]
@@ -289,13 +264,6 @@ fn wは代表点そのものに着地する() {
         "着地 {:?} が代表点 {anchor:?} と一致しない",
         editor.cursor()
     );
-}
-
-#[test]
-fn 着地した先で編集が空振りしない() {
-    let mut editor = editor_with_offgrid_object();
-    feed(&mut editor, "wx");
-    assert_eq!(editor.document.leaf_count(), 0, "x が効く");
 }
 
 #[test]

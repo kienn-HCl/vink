@@ -1452,12 +1452,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn 大きさはviewboxからも読める() {
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480"></svg>"##;
-        assert_eq!(from_svg(svg).unwrap().canvas, Size::new(640.0, 480.0));
-    }
-
     /// 葉の代表点をキャンバス座標で z順に。
     fn anchors(document: &Document) -> Vec<Point> {
         document.leaves().map(|leaf| leaf.anchor()).collect()

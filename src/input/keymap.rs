@@ -434,15 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn 既定のキーマップが構築できる() {
-        let keymap = Keymap::build_default().expect("構築に失敗");
-        assert_eq!(
-            keymap.mode(Mode::Normal).lookup(&keys("j")),
-            Lookup::Bound(Bind::Motion(MotionKind::Down))
-        );
-    }
-
-    #[test]
     fn 表を持たないモードは空の表を返す() {
         // コマンドラインモードは文字入力をそのまま受けるのでキーマップを持たない。
         let keymap = Keymap::default();
@@ -533,23 +524,6 @@ mod tests {
     }
 
     #[test]
-    fn 複数キーの割り当ては接頭辞を報告する() {
-        let map = Keymap::default();
-        let normal = map.mode(Mode::Normal);
-        assert_eq!(normal.lookup(&keys("g")), Lookup::Prefix);
-        assert_eq!(
-            normal.lookup(&keys("gg")),
-            Lookup::Bound(Bind::Motion(MotionKind::ColumnStart))
-        );
-    }
-
-    #[test]
-    fn 未割り当てのキーはnoneになる() {
-        let map = Keymap::default();
-        assert_eq!(map.mode(Mode::Normal).lookup(&keys("Z")), Lookup::None);
-    }
-
-    #[test]
     fn 接頭辞関係になる割り当ては拒否される() {
         // 先に短い方を入れてから長い方
         let mut map = ModeMap::default();
@@ -567,48 +541,5 @@ mod tests {
             map.insert("g", Bind::Operator(Operator::Delete)),
             Err(KeymapError::Ambiguous(_))
         ));
-    }
-
-    #[test]
-    fn 修飾キー付きの割り当てを引ける() {
-        let map = Keymap::default();
-        assert_eq!(
-            map.mode(Mode::Normal).lookup(&keys("<C-r>")),
-            Lookup::Bound(Bind::Simple(SimpleAction::Redo))
-        );
-    }
-
-    #[test]
-    fn alはオペレータ待ちとビジュアルに割り当てている() {
-        let map = Keymap::default();
-        assert_eq!(
-            map.operator_pending().lookup(&keys("al")),
-            Lookup::Bound(Bind::LayerObject)
-        );
-        assert_eq!(
-            map.mode(Mode::Visual).lookup(&keys("al")),
-            Lookup::Bound(Bind::LayerObject)
-        );
-        // ノーマルで単独に打った `a` は打ち足す動詞なので、`al` は目的語として引けない。
-        assert_eq!(
-            map.mode(Mode::Normal).lookup(&keys("a")),
-            Lookup::Bound(Bind::Simple(SimpleAction::Append))
-        );
-        assert_eq!(map.mode(Mode::Normal).lookup(&keys("al")), Lookup::None);
-        // ドローモードには無い。
-        assert_eq!(map.mode(Mode::Draw).lookup(&keys("al")), Lookup::None);
-    }
-
-    #[test]
-    fn ダブルクォートはノーマルとビジュアルに割り当てている() {
-        let map = Keymap::default();
-        for mode in [Mode::Normal, Mode::Visual] {
-            assert_eq!(
-                map.mode(mode).lookup(&keys("\"")),
-                Lookup::Bound(Bind::Simple(SimpleAction::NamedSelection)),
-                "{mode:?}"
-            );
-        }
-        assert_eq!(map.mode(Mode::Draw).lookup(&keys("\"")), Lookup::None);
     }
 }

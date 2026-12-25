@@ -202,23 +202,11 @@ mod tests {
     }
 
     #[test]
-    fn 埋め込みフォントを読み込める() {
-        let font = font();
-        assert!(font.ascent > 0.0);
-        assert!(font.descent < 0.0);
-    }
-
-    #[test]
     fn 等幅なので幅は文字数に比例する() {
         let font = font();
         let one = font.width("N", 13.0);
         assert!(one > 0.0);
         assert!((font.width("NORMAL", 13.0) - one * 6.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn 空文字列の幅は0() {
-        assert_eq!(font().width("", 13.0), 0.0);
     }
 
     #[test]

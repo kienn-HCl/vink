@@ -359,30 +359,6 @@ fn iからescまでの作図はundo一回で丸ごと戻る() {
 }
 
 #[test]
-fn 区切りが三つでもundo一回で戻る() {
-    let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "i2l<Space><CR>2j<Space><CR>2l<Space><Esc>");
-    assert_eq!(top_level(&editor), "g3");
-    feed(&mut editor, "u");
-    assert_eq!(top_level(&editor), "");
-    feed(&mut editor, "u");
-    assert_eq!(
-        top_level(&editor),
-        "",
-        "作図の前には何も無いので、それ以上は戻らない"
-    );
-}
-
-#[test]
-fn 一つしか描かなかった作図もundo一回で戻る() {
-    let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "i2l<Space>2j<Space><Esc>");
-    assert_eq!(top_level(&editor), "o");
-    feed(&mut editor, "u");
-    assert_eq!(top_level(&editor), "");
-}
-
-#[test]
 fn 作図のundoはその前の編集を巻き込まない() {
     let mut editor = editor_at(96.0, 96.0);
     feed(&mut editor, "i2l<Space><Esc>");

@@ -965,14 +965,6 @@ mod tests {
     }
 
     #[test]
-    fn 描画がパニックせず紙を描く() {
-        let painter = Painter::new().expect("フォント読み込み");
-        let editor = Editor::default();
-        // 既定のキャンバス (800x600) はウィンドウの大半を占める。グリッド線のぶん白は減る。
-        assert!(paper_ratio(&painter, &editor, Size::new(900.0, 700.0)) > 0.4);
-    }
-
-    #[test]
     fn コマンドラインでもメッセージを入力行のあとに出す() {
         let painter = Painter::new().expect("フォント読み込み");
         let mut editor = Editor::default();

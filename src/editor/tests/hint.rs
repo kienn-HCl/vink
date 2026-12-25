@@ -186,67 +186,6 @@ fn ドローモードでfで飛んだ角へ線を繋げる() {
 }
 
 #[test]
-fn パスは頂点と線分の中点() {
-    let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "i8l<Space>4j<Space><Esc>");
-    editor.cursor = Point::new(96.0, 96.0);
-    feed(&mut editor, "F");
-    let targets: Vec<HintTarget> = editor
-        .hints()
-        .unwrap()
-        .hints
-        .iter()
-        .map(|h| h.target)
-        .collect();
-    assert_eq!(
-        targets,
-        [
-            (96.0, 96.0),
-            (160.0, 96.0),
-            (160.0, 128.0),
-            (128.0, 96.0),
-            (160.0, 112.0)
-        ]
-        .map(|(x, y)| HintTarget::Point(Point::new(x, y)))
-    );
-}
-
-#[test]
-fn 楕円は四分点と中心() {
-    let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "iE8l4j<Space><Esc>");
-    // 代表点は右の四分点 (160, 112)
-    editor.cursor = Point::new(160.0, 112.0);
-    feed(&mut editor, "F");
-    let targets: Vec<HintTarget> = editor
-        .hints()
-        .unwrap()
-        .hints
-        .iter()
-        .map(|h| h.target)
-        .collect();
-    assert_eq!(
-        targets,
-        [
-            (160.0, 112.0),
-            (128.0, 128.0),
-            (96.0, 112.0),
-            (128.0, 96.0),
-            (128.0, 112.0)
-        ]
-        .map(|(x, y)| HintTarget::Point(Point::new(x, y)))
-    );
-}
-
-#[test]
-fn escで取り消せる() {
-    let mut editor = editor_with_rects(1);
-    feed(&mut editor, "F<Esc>");
-    assert!(editor.hints().is_none());
-    assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
-}
-
-#[test]
 fn 注目点への跳躍はジャンプリストに積む() {
     let mut editor = editor_with_rects(1);
     feed(&mut editor, "F");

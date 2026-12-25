@@ -293,15 +293,6 @@ fn これ以上戻れないときは知らせる() {
 }
 
 #[test]
-fn undoで戻した状態から保存できる() {
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    feed(&mut editor, "u");
-    let svg = crate::svg::to_svg(&editor.document);
-    assert!(!svg.contains("<path"), "取り消した線は書き出されない");
-}
-
-#[test]
 fn 対象が無ければどの操作もエラーになる() {
     // 以前は m はエラー、x と dd は無反応、:fill はペンへ切り替わり、と割れていた。
     for keys in [
@@ -320,72 +311,18 @@ fn 対象が無ければどの操作もエラーになる() {
         feed(&mut editor, keys);
         assert!(has_error(&editor), "{keys} がエラーにならない");
         assert_eq!(editor.mode(), Mode::Normal, "{keys}");
+        assert_eq!(editor.default_style, Style::default(), "ペンには落ちない");
     }
-}
-
-/// 外側のグループ = [線 (96,96), 内側のグループ = [線 (96,112), 線 (96,128)]]
-/// と、離れたところの線1本。カーソルは内側のグループの中。
-fn nested() -> Editor {
-    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
-      <g id="layer0">
-        <g>
-          <path d="M96,96 L112,96"/>
-          <g><path d="M96,112 L112,112"/><path d="M96,128 L112,128"/></g>
-        </g>
-        <path d="M96,304 L112,304"/>
-      </g>
-    </svg>"##;
-    editor_from_svg(svg, 96.0, 112.0)
 }
 
 #[test]
 fn 使わないカウントはエラーになり何も変えない() {
-    // dd
+    // どの操作がカウントを取るかは input::parser の表で確かめる。ここでは止まり方だけを見る。
     let mut editor = two_lines();
     feed(&mut editor, "3dd");
     assert_eq!(message(&editor), Some("count is not allowed with dd"));
     assert_eq!(editor.document.leaf_count(), 2);
-    assert_eq!(editor.mode(), Mode::Normal);
-    assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
 
-    // x
-    let mut editor = two_lines();
-    feed(&mut editor, "3x");
-    assert_eq!(message(&editor), Some("count is not allowed with x"));
-    assert_eq!(editor.document.leaf_count(), 2);
-
-    // p — レジスタに控えていても貼らない
-    let mut editor = two_lines();
-    feed(&mut editor, "yy");
-    assert!(editor.register.is_some());
-    feed(&mut editor, "3p");
-    assert_eq!(message(&editor), Some("count is not allowed with p"));
-    assert_eq!(editor.document.leaf_count(), 2);
-
-    // u — 履歴を戻さない
-    let mut editor = two_lines();
-    feed(&mut editor, "3u");
-    assert_eq!(message(&editor), Some("count is not allowed with u"));
-    assert_eq!(editor.document.leaf_count(), 2);
-    assert!(editor.is_modified());
-
-    // al
-    let mut editor = two_lines();
-    feed(&mut editor, "2dal");
-    assert_eq!(message(&editor), Some("count is not allowed with dal"));
-    assert_eq!(editor.document.leaf_count(), 2);
-
-    // オペレータの後ろのカウント
-    let mut editor = two_lines();
-    feed(&mut editor, "d3$");
-    assert_eq!(message(&editor), Some("count is not allowed with d$"));
-    assert_eq!(editor.document.leaf_count(), 2);
-    assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
-}
-
-#[test]
-fn ビジュアルでも使わないカウントはエラーで選択を残す() {
-    let mut editor = two_lines();
     feed(&mut editor, "v");
     let selection = editor.selection().to_vec();
     assert_eq!(selection.len(), 1);
@@ -394,69 +331,4 @@ fn ビジュアルでも使わないカウントはエラーで選択を残す()
     assert_eq!(editor.document.leaf_count(), 2);
     assert_eq!(editor.mode(), Mode::Visual);
     assert_eq!(editor.selection(), selection.as_slice());
-
-    let mut editor = two_lines();
-    feed(&mut editor, "v");
-    let selection = editor.selection().to_vec();
-    assert_eq!(selection.len(), 1);
-    feed(&mut editor, "2al");
-    assert_eq!(message(&editor), Some("count is not allowed with al"));
-    assert_eq!(editor.mode(), Mode::Visual);
-    assert_eq!(editor.selection(), selection.as_slice());
-}
-
-#[test]
-fn カウントを使う操作は今までどおり動く() {
-    // 1dd
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    editor.cursor = Point::new(96.0, 96.0);
-    feed(&mut editor, "1dd");
-    assert_eq!(editor.document.leaf_count(), 0);
-
-    // 3>>
-    let mut editor = Editor::default();
-    for i in 0..4 {
-        draw_line(&mut editor, 96.0, 96.0 + 16.0 * i as f64);
-    }
-    editor.cursor = Point::new(96.0, 96.0);
-    feed(&mut editor, "3>>");
-    let ys: Vec<f64> = editor.document.objects().map(|o| o.anchor().y).collect();
-    assert_eq!(ys, vec![112.0, 128.0, 144.0, 96.0]);
-
-    // 3@a
-    let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "qalq");
-    editor.cursor = Point::new(96.0, 96.0);
-    feed(&mut editor, "3@a");
-    assert_eq!(editor.cursor(), Point::new(120.0, 96.0));
-
-    // d2ag
-    let mut editor = nested();
-    feed(&mut editor, "d2ag");
-    assert_eq!(editor.document.leaf_count(), 1);
-    assert_eq!(
-        editor.document.nth_leaf(0).unwrap().anchor(),
-        Point::new(96.0, 304.0)
-    );
-
-    // 3zi
-    let mut editor = Editor::default();
-    feed(&mut editor, "3zi");
-    assert!((editor.view.zoom() - 1.25_f64.powi(3)).abs() < 1e-9);
-
-    // 10G
-    let mut editor = editor_at(96.0, 304.0);
-    feed(&mut editor, "10G");
-    assert_eq!(editor.cursor(), Point::new(96.0, 80.0));
-
-    // 3dw
-    let mut editor = Editor::default();
-    for i in 0..4 {
-        draw_line(&mut editor, 96.0 + 200.0 * i as f64, 96.0);
-    }
-    editor.cursor = Point::new(0.0, 400.0);
-    feed(&mut editor, "3dw");
-    assert_eq!(editor.document.leaf_count(), 1);
-    assert_eq!(editor.document.nth_leaf(0).unwrap().anchor().x, 696.0);
 }

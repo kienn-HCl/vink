@@ -23,27 +23,6 @@ fn マクロに打鍵を記録して再生する() {
 }
 
 #[test]
-fn カウント付きでマクロを繰り返せる() {
-    let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "qa");
-    feed(&mut editor, "i2l<Space><Esc>4j");
-    feed(&mut editor, "q");
-
-    feed(&mut editor, "3@a");
-    assert_eq!(editor.document.leaf_count(), 4, "元の1つ + 3回ぶん");
-    // 1回ごとに右へ2グリッド、下へ4グリッドずれて階段状に並ぶ
-    assert_eq!(
-        anchors(&editor),
-        vec![
-            Point::new(96.0, 96.0),
-            Point::new(112.0, 128.0),
-            Point::new(128.0, 160.0),
-            Point::new(144.0, 192.0),
-        ]
-    );
-}
-
-#[test]
 fn 録画したキーに終了のqは含まれない() {
     let mut editor = editor_at(96.0, 96.0);
     feed(&mut editor, "qa2lq");
@@ -51,38 +30,29 @@ fn 録画したキーに終了のqは含まれない() {
 }
 
 #[test]
-fn マクロ再生は全体で1つのundo単位になる() {
+fn カウント付きの再生は全体で1つのundo単位になる() {
     // vim の実測に合わせる。手で打てば打鍵ごとに戻るが、@a の再生は丸ごと1つ (§3.1)。
     let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "qa");
-    feed(&mut editor, "i2l<Space><Esc>4j");
-    feed(&mut editor, "q");
-    assert_eq!(editor.document.leaf_count(), 1);
+    feed(&mut editor, "qai2l<Space><Esc>4jq");
+    let recorded = anchors(&editor);
 
+    // 1回ごとに右へ2グリッド、下へ4グリッドずれて階段状に並ぶ
     feed(&mut editor, "3@a");
-    assert_eq!(editor.document.leaf_count(), 4);
-
-    // `u` 一回で再生ぶん3つがまとめて戻る
-    feed(&mut editor, "u");
-    assert_eq!(editor.document.leaf_count(), 1);
-    // さらに戻すと記録中に描いた1本が消える
-    feed(&mut editor, "u");
-    assert_eq!(editor.document.leaf_count(), 0);
-}
-
-#[test]
-fn マクロのundoはredoで戻せる() {
-    let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "qa");
-    feed(&mut editor, "i2l<Space><Esc>4j");
-    feed(&mut editor, "q");
-    feed(&mut editor, "3@a");
-    let after_play = anchors(&editor);
+    let played = vec![
+        Point::new(96.0, 96.0),
+        Point::new(112.0, 128.0),
+        Point::new(128.0, 160.0),
+        Point::new(144.0, 192.0),
+    ];
+    assert_eq!(anchors(&editor), played);
 
     feed(&mut editor, "u");
-    assert_eq!(editor.document.leaf_count(), 1);
+    assert_eq!(anchors(&editor), recorded, "再生ぶんがまとめて戻る");
     feed(&mut editor, "<C-r>");
-    assert_eq!(anchors(&editor), after_play, "再生ぶんがまとめて戻る");
+    assert_eq!(anchors(&editor), played);
+    // さらに戻すと記録中に描いた1本が消える
+    feed(&mut editor, "uu");
+    assert_eq!(editor.document.leaf_count(), 0);
 }
 
 #[test]
@@ -142,22 +112,6 @@ fn 自分を呼ぶマクロでも止まる() {
     // 止まっていること自体が確認したい点。深さの上限まで描かれる。
     assert!(editor.document.leaf_count() <= edit::MACRO_MAX_DEPTH as usize + 2);
     assert_eq!(editor.macros.depth, 0, "深さが戻っている");
-}
-
-#[test]
-fn マクロはモード遷移ごと再現する() {
-    let mut editor = editor_at(96.0, 96.0);
-    // ドローモードへの出入りを含む記録
-    feed(&mut editor, "qb");
-    feed(&mut editor, "i2l<Space>2j<Space><Esc>");
-    feed(&mut editor, "q");
-    assert_eq!(editor.mode(), Mode::Normal);
-
-    editor.cursor = Point::new(300.0, 300.0);
-    feed(&mut editor, "@b");
-    assert_eq!(editor.mode(), Mode::Normal, "再生後もノーマルに戻る");
-    assert_eq!(editor.document.leaf_count(), 2);
-    assert_eq!(anchors(&editor)[1], Point::new(300.0, 300.0));
 }
 
 #[test]

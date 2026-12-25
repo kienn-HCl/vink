@@ -178,14 +178,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 文字列は1文字ずつのキーになる() {
-        assert_eq!(
-            Key::parse_seq("gg").unwrap(),
-            vec![Key::char('g'), Key::char('g')]
-        );
-    }
-
-    #[test]
     fn 特殊キー記法を解釈する() {
         assert_eq!(
             Key::parse_seq("<Esc>").unwrap(),

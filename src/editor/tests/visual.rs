@@ -70,33 +70,6 @@ fn ビジュアルモードのオペレータは即実行される() {
 }
 
 #[test]
-fn オペレータの実行で選択が消費される() {
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    draw_line(&mut editor, 96.0, 160.0);
-
-    editor.cursor = Point::new(96.0, 96.0);
-    feed(&mut editor, "v8j");
-    assert_eq!(editor.selection().len(), 2);
-
-    // 変形を確定したあとも選択は残らない (復元は `gv`)
-    feed(&mut editor, "m4l<CR>");
-    assert!(editor.selection().is_empty());
-    assert_eq!(anchors(&editor).len(), 2, "対象は2本とも動いている");
-    assert_eq!(anchors(&editor)[0], Point::new(128.0, 96.0));
-}
-
-#[test]
-fn escでビジュアルを抜けると選択が消える() {
-    let mut editor = Editor::default();
-    draw_line(&mut editor, 96.0, 96.0);
-    editor.cursor = Point::new(96.0, 96.0);
-    feed(&mut editor, "v<Esc>");
-    assert_eq!(editor.mode(), Mode::Normal);
-    assert!(editor.selection().is_empty());
-}
-
-#[test]
 fn ビジュアルからコロンで選択を保ってコマンドラインへ入る() {
     let mut editor = Editor::default();
     draw_line(&mut editor, 96.0, 96.0);

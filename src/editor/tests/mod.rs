@@ -8,7 +8,6 @@ use super::popup::{default_palette, hex_color};
 use super::*;
 use crate::document::{DEFAULT_CANVAS, Group, Object, ROOT, RotatedRect, Text};
 use crate::image::tests::png;
-use crate::input::keymap::{Bind, Keymap};
 use crate::test_support::{TempDir, feed};
 use crate::text::BUNDLED_FAMILY;
 use kurbo::{ParamCurve, ParamCurveNearest, PathEl, PathSeg};

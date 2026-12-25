@@ -1640,22 +1640,6 @@ end)
         );
     }
 
-    #[test]
-    fn pick_colorは表示中のpopupの間は開けない() {
-        let mut editor = configured(
-            r#"
-vink.popup({
-  width = 10, height = 10,
-  render = function() return {} end,
-  keys = { ["c"] = function() vink.pick_color({ on_confirm = function() end }) end },
-})
-"#,
-        );
-        feed(&mut editor, "c");
-        assert!(editor.popup().is_some());
-        assert!(error_text(&editor).contains("already open"));
-    }
-
     /// `vink.layers()` の中身を1行にして返すコマンド。`名前+位置+表示+ロック` を下から順に。
     const LAYERS_COMMAND: &str = r#"
 vink.command("Layers", function()

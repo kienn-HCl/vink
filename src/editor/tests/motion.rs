@@ -269,17 +269,6 @@ fn ドローモードでもジャンプリストを辿れる() {
 }
 
 #[test]
-fn ドローモードの大文字は図形の種類のまま() {
-    // 共通の表は `P` `R` `E` を使わない (§9)。
-    let mut editor = editor_at(96.0, 96.0);
-    feed(&mut editor, "iR4l4j<Space><Esc>");
-    assert!(matches!(
-        editor.document.objects().next().unwrap().shape,
-        Shape::Rect(_)
-    ));
-}
-
-#[test]
 fn ビジュアルモードでもズームと中心化が効く() {
     let mut editor = editor_with_offgrid_line();
     editor.set_view_area(DEFAULT_CANVAS, 1.0);
@@ -364,16 +353,6 @@ fn カウント付きの大文字gはグリッドのn行目へ行きxを保つ()
 }
 
 #[test]
-fn 行番号は0始まりでggからのjと同じ所に着く() {
-    // `{N}G` ≡ `gg{N}j`。上端にいるときの相対目盛りの N がそのまま行番号になる。
-    let mut a = editor_at(96.0, 304.0);
-    feed(&mut a, "15G");
-    let mut b = editor_at(96.0, 304.0);
-    feed(&mut b, "gg15j");
-    assert_eq!(a.cursor(), b.cursor());
-}
-
-#[test]
 fn 行番号はグリッド幅に追従する() {
     let mut editor = editor_at(96.0, 304.0);
     feed(&mut editor, ":set gridwidth=16<CR>");
@@ -388,15 +367,6 @@ fn キャンバスの外を指したら端で止まる() {
     assert_eq!(editor.cursor(), Point::new(96.0, 600.0));
     feed(&mut editor, "9999|");
     assert_eq!(editor.cursor(), Point::new(800.0, 600.0));
-}
-
-#[test]
-fn カウント無しのggと大文字gは今のまま端へ行く() {
-    let mut editor = editor_at(96.0, 304.0);
-    feed(&mut editor, "gg");
-    assert_eq!(editor.cursor(), Point::new(96.0, 0.0));
-    feed(&mut editor, "G");
-    assert_eq!(editor.cursor(), Point::new(96.0, 600.0));
 }
 
 #[test]

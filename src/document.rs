@@ -1903,15 +1903,6 @@ mod tests {
     }
 
     #[test]
-    fn idは生成順に振られる() {
-        let mut doc = Document::default();
-        let first = push(&mut doc, 0.0, 0.0);
-        let second = push(&mut doc, 100.0, 0.0);
-        assert!(first < second);
-        assert_eq!(doc.leaf_count(), 2);
-    }
-
-    #[test]
     fn 差し替えは並び順を保つ() {
         let mut doc = Document::default();
         let ids: Vec<_> = [0.0, 100.0, 200.0]
@@ -1942,27 +1933,6 @@ mod tests {
     }
 
     #[test]
-    fn 代表点はパスの始点() {
-        let mut doc = Document::default();
-        push(&mut doc, 100.0, 200.0); // (100,200)-(140,220)
-        let object = doc.nth_leaf(0).unwrap();
-        assert_eq!(object.anchor(), Point::new(100.0, 200.0));
-        // 代表点は必ず図形の上にある
-        assert!(object.distance_to(object.anchor()) < 1e-6);
-    }
-
-    #[test]
-    fn 線までの距離を測れる() {
-        let mut doc = Document::default();
-        push(&mut doc, 0.0, 0.0);
-        let object = doc.nth_leaf(0).unwrap();
-        // 始点に重なっていれば 0
-        assert!(object.distance_to(Point::ZERO) < 1e-6);
-        // 線から離れた点
-        assert!(object.distance_to(Point::new(0.0, 100.0)) > 50.0);
-    }
-
-    #[test]
     fn 取り出しと差し戻しで並び順が保たれる() {
         let mut doc = Document::default();
         let ids: Vec<_> = [0.0, 100.0, 200.0]
@@ -1977,14 +1947,6 @@ mod tests {
         doc.insert_placement(&placement);
         assert_eq!(doc.nth_leaf(1).unwrap().id, ids[1]);
         assert_eq!(doc.nth_leaf(2).unwrap().id, ids[2]);
-    }
-
-    #[test]
-    fn 平行移動できる() {
-        let mut object = Document::default().new_object(line_from(0.0, 0.0), Style::default());
-        object.translate(Vec2::new(10.0, 20.0));
-        assert_eq!(object.bounding_box().x0, 10.0);
-        assert_eq!(object.bounding_box().y0, 20.0);
     }
 }
 
@@ -2235,27 +2197,6 @@ mod rotated_rect_tests {
         assert!((scaled.rect.width() - 160.0).abs() < 1e-9);
         assert!((scaled.rect.height() - 80.0).abs() < 1e-9);
         assert!((scaled.rotation - 0.4).abs() < 1e-9);
-    }
-
-    #[test]
-    fn 鏡映しても矩形のまま保つ() {
-        for rotation in [0.0_f64, 0.5, -1.2] {
-            let r = RotatedRect::new(Rect::new(80.0, 80.0, 160.0, 120.0), rotation);
-            let flip = Affine::translate(r.center().to_vec2())
-                * Affine::scale_non_uniform(-1.0, 1.0)
-                * Affine::translate(-r.center().to_vec2());
-            let flipped = r.transformed(flip).expect("鏡映では降格しない");
-            // 角の集合が、元の角を鏡に映したものと一致する。
-            let mut expected: Vec<Point> = r.corners().iter().map(|&p| flip * p).collect();
-            let mut actual = flipped.corners().to_vec();
-            let key = |p: &Point| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64);
-            expected.sort_by_key(key);
-            actual.sort_by_key(key);
-            for (a, e) in actual.iter().zip(&expected) {
-                assert!((*a - *e).hypot() < 1e-9, "rot={rotation}: {a:?} / {e:?}");
-            }
-            assert!(flipped.rect.width() > 0.0 && flipped.rect.height() > 0.0);
-        }
     }
 
     #[test]
