@@ -50,7 +50,7 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 | `src/editor/segment.rs` | `~` (§4.1、M14)。区間の直線と曲線の切り替え |
 | `src/editor/typing.rs` | テキストモード (§4.6、M13) の打っている途中の文字と確定、既にある文字の書き換え (`a` `c`)、文字のペン |
 | `src/editor/popup.rs` | ポップアップと色選択 (§4.5、§6、M15)。Lua の描画コマンドの列、組み込みの色選択の窓、`vink.popup` `vink.pick_color` の本体 |
-| `src/editor/ex.rs` | `:` コマンドの登録表 `EX_COMMANDS` と `:set` の設定の登録表、その処理 (§4.4) |
+| `src/editor/ex/` | `:` コマンド (§4.4)。`mod.rs` が登録表 `EX_COMMANDS` と行の入力・実行、`set.rs` が `:set` の設定の登録表、ほかは処理 (`file.rs` `canvas.rs` `object.rs` `layer.rs`)、`value.rs` が引数の読み方 |
 | `src/editor/script.rs` | 設定ファイルと拡張 (§4.5)。Lua の状態 `Script`、`vink.*` の本体、ユーザー定義コマンドの実行、`:source` |
 | `src/editor/tests/` | エディタのテスト。打鍵を流して振る舞いを確かめる。機能ごとにファイルを分け、共通の部品は `mod.rs` |
 | `src/test_support.rs` | モジュールをまたぐテストの部品 (`feed`、一時フォルダの `TempDir`) |
@@ -103,10 +103,10 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 - **ポップアップで一覧や選択の UI を作る** → `vink.popup` (§4.5) に `render` (描画コマンドの列を返す) と
   `keys` を渡す。コールバックはユーザーコマンドと同じく undo 1回にまとまる。読み取りは `vink.layers` /
   `vink.history` の表で、見本は `docs/init.lua` の `:Layers` `:History` (テストもこのファイルを読む)。
-- **`:` コマンドを増やす** → `editor/ex.rs` の `EX_COMMANDS` に名前・引数の種類 (`ArgKind`)・
+- **`:` コマンドを増やす** → `editor/ex/mod.rs` の `EX_COMMANDS` に名前・引数の種類 (`ArgKind`)・
   処理を1行足す。実行も補完もこの表を引くので、ほかに書き足す所は無い。暗黙の対象を変える
   編集なら `repeatable: true` にすると、成功したときに行ごと `.` の対象として覚える。`:set` の設定は
-  値を取るものが `VALUE_SETTINGS`、真偽のものが `Display::ALL` (`zr` `zg` と同じ処理を通る)。
+  値を取るものが `editor/ex/set.rs` の `VALUE_SETTINGS`、真偽のものが `Display::ALL` (`zr` `zg` と同じ処理を通る)。
 - **オブジェクトの指し方を増やす** → `Editor::motion_path` に経路を足せば、`w`/`b` と
   同じように通過ルールが効く。選択もオペレータの目的語も同じ経路から決まる。
 - **ドキュメントを変える操作を足す** → 既存のオブジェクトの中身 (形・スタイル) を変えるだけなら、
