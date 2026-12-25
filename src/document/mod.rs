@@ -42,8 +42,8 @@ pub use leaf::{Leaf, Leaves};
 pub use object::{Object, ObjectId};
 #[cfg(test)]
 pub use shape::RotatedRect;
-pub use shape::{Image, Shape, Text};
-pub use style::{Style, StylePatch};
+pub use shape::{Image, Shape, Text, fit_centered};
+pub use style::{Style, StylePatch, hex};
 pub use tree::{Group, Node, Rigid};
 
 use leaf::{LayerSkip, World};

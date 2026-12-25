@@ -43,3 +43,9 @@ impl StylePatch {
         }
     }
 }
+
+/// 色を `#rrggbb` で書く。
+pub fn hex(color: Color) -> String {
+    let c = color.to_rgba8();
+    format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+}
