@@ -24,6 +24,7 @@ mod edit;
 mod ex;
 mod hint;
 mod jump;
+mod lua_value;
 mod points;
 mod popup;
 mod script;

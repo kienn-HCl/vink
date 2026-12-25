@@ -172,10 +172,9 @@ impl Editor {
         if !matches!(self.state, ModeState::Normal | ModeState::Visual(_)) {
             return DONE;
         }
-        if self.is_text(id) {
-            self.edit_text(id, false)
-        } else {
-            self.start_extending(id)
+        match self.typing_at(id, false) {
+            Some(typing) => self.resume_typing(typing),
+            None => self.start_extending(id),
         }
     }
 
@@ -189,37 +188,34 @@ impl Editor {
         if !matches!(self.state, ModeState::Normal | ModeState::Visual(_)) {
             return DONE;
         }
-        if self.is_text(id) {
-            self.edit_text(id, true)
-        } else {
-            self.start_redrawing(id)
+        match self.typing_at(id, true) {
+            Some(typing) => self.resume_typing(typing),
+            None => self.start_redrawing(id),
         }
     }
 
-    fn is_text(&self, id: ObjectId) -> bool {
-        self.document
-            .leaf(id)
-            .is_some_and(|leaf| matches!(leaf.object.shape, Shape::Text(_)))
-    }
-
-    /// 既にある文字に打ち始める。`clear` なら中身を空にしてから。文字でなければエラー。
-    fn edit_text(&mut self, id: ObjectId, clear: bool) -> RunResult {
-        if !matches!(self.state, ModeState::Normal | ModeState::Visual(_)) {
-            return DONE;
-        }
-        let Some(leaf) = self.document.leaf(id) else {
-            return Err("no object under the cursor".into());
-        };
+    /// 既にある文字を打ち直す状態。`clear` なら中身を空にしてから。文字でなければ `None`。
+    fn typing_at(&self, id: ObjectId, clear: bool) -> Option<TypingState> {
+        let leaf = self.document.leaf(id)?;
         let Shape::Text(text) = &leaf.object.shape else {
-            return Err("only text can be typed into for now".into());
+            return None;
         };
         let content = if clear {
             String::new()
         } else {
             text.content.clone()
         };
-        let typing =
-            TypingState::existing(id, text.clone(), leaf.object.style, leaf.world(), content);
+        Some(TypingState::existing(
+            id,
+            text.clone(),
+            leaf.object.style,
+            leaf.world(),
+            content,
+        ))
+    }
+
+    /// 既にある文字に打ち始める。
+    fn resume_typing(&mut self, typing: TypingState) -> RunResult {
         self.consume_selection();
         self.state = ModeState::Text(typing);
         DONE

@@ -38,6 +38,7 @@ use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, V
 
 use kurbo::Point;
 
+use super::lua_value::{field, optional_function, parse_color_text, required_function};
 use super::popup::{PickerAction, default_palette};
 use super::{Action, Editor, Error, RunResult};
 use crate::cmdline::{ArgKind, Vocabulary};
@@ -301,17 +302,18 @@ impl Editor {
     /// 内側 (`vink.ex` から呼ばれたユーザーコマンド) の戻り値は、外側の `vink.ex` の戻り値に
     /// なるだけで表示しない。エラーのときは `print` の分を捨てる (出せるのは1行なので)。
     fn finish_script(&mut self, result: mlua::Result<Option<String>>) -> RunResult {
-        if self.script_depth > 0 {
-            return result.map_err(script_error);
+        let mut lines = self.take_printed();
+        lines.extend(result.map_err(script_error)?);
+        Ok(joined(lines))
+    }
+
+    /// `print` で溜めたものを取り出す。入れ子の内側では空を返し、溜めたものは最も外側の
+    /// 呼び出しが終わるまで残す。
+    fn take_printed(&mut self) -> Vec<String> {
+        match &mut self.script {
+            Some(script) if self.script_depth == 0 => std::mem::take(&mut script.printed),
+            _ => Vec::new(),
         }
-        let printed = self
-            .script
-            .as_mut()
-            .map(|script| std::mem::take(&mut script.printed))
-            .unwrap_or_default();
-        let returned = result.map_err(script_error)?;
-        let lines: Vec<String> = printed.into_iter().chain(returned).collect();
-        Ok((!lines.is_empty()).then(|| lines.join(" | ")))
     }
 
     /// スクリプトを動かす。そのあいだだけ `vink.*` の呼び先 (ホスト関数) を差す。
@@ -418,7 +420,7 @@ impl Editor {
 
     /// `vink.pick_color(opts)` — 色選択の窓を開く (§4.5)。
     fn open_lua_pick_color(&mut self, opts: Table) -> Result<(), String> {
-        let colors = match opts.get::<Value>("colors").map_err(|e| message_of(&e))? {
+        let colors = match field(&opts, "colors")? {
             Value::Nil => default_palette(),
             Value::Table(list) => {
                 let mut colors = Vec::new();
@@ -427,10 +429,7 @@ impl Editor {
                     let Value::String(text) = item else {
                         return Err("colors must be a list of color strings".into());
                     };
-                    let text = text.to_string_lossy();
-                    let color = super::ex::parse_color(&text)
-                        .ok_or_else(|| format!("bad color: {}", text.trim()))?;
-                    colors.push(color);
+                    colors.push(parse_color_text(&text)?);
                 }
                 if colors.is_empty() {
                     return Err("colors must not be empty".into());
@@ -439,29 +438,13 @@ impl Editor {
             }
             _ => return Err("colors must be a list of color strings".into()),
         };
-        let current = match opts.get::<Value>("current").map_err(|e| message_of(&e))? {
+        let current = match field(&opts, "current")? {
             Value::Nil => None,
-            Value::String(text) => {
-                let text = text.to_string_lossy();
-                Some(
-                    super::ex::parse_color(&text)
-                        .ok_or_else(|| format!("bad color: {}", text.trim()))?,
-                )
-            }
+            Value::String(text) => Some(parse_color_text(&text)?),
             _ => return Err("current must be a color string".into()),
         };
-        let on_confirm = match opts
-            .get::<Value>("on_confirm")
-            .map_err(|e| message_of(&e))?
-        {
-            Value::Function(function) => function,
-            _ => return Err("on_confirm must be a function".into()),
-        };
-        let on_cancel = match opts.get::<Value>("on_cancel").map_err(|e| message_of(&e))? {
-            Value::Nil => None,
-            Value::Function(function) => Some(function),
-            _ => return Err("on_cancel must be a function".into()),
-        };
+        let on_confirm = required_function(&opts, "on_confirm")?;
+        let on_cancel = optional_function(&opts, "on_cancel")?;
         self.open_picker(
             PickerAction::Lua {
                 on_confirm,
@@ -487,28 +470,9 @@ impl Editor {
         let result = self.with_host(|_| function.call::<Value>(args));
         self.history.end_group();
         self.last_edit = previous_edit;
-        match result {
-            Ok(value) => {
-                let printed = if self.script_depth > 0 {
-                    None
-                } else {
-                    self.script
-                        .as_mut()
-                        .map(|script| std::mem::take(&mut script.printed))
-                        .filter(|lines| !lines.is_empty())
-                        .map(|lines| lines.join(" | "))
-                };
-                Ok((value, printed))
-            }
-            Err(error) => {
-                if self.script_depth == 0
-                    && let Some(script) = self.script.as_mut()
-                {
-                    script.printed.clear();
-                }
-                Err(script_error(error))
-            }
-        }
+        let printed = self.take_printed();
+        let value = result.map_err(script_error)?;
+        Ok((value, joined(printed)))
     }
 
     /// `vink.map(mode, lhs, rhs)`。モードと右辺を全部確かめてから割り当てる。
@@ -644,6 +608,11 @@ fn describe_keymap_error(error: KeymapError) -> String {
         }
         KeymapError::Duplicate(keys) => format!("duplicate mapping: {keys}"),
     }
+}
+
+/// 知らせをステータスラインに出せる1行に繋ぐ。無ければ `None`。
+fn joined(lines: Vec<String>) -> Option<String> {
+    (!lines.is_empty()).then(|| lines.join(" | "))
 }
 
 /// Lua のエラーをステータスラインに出せる1行にする。

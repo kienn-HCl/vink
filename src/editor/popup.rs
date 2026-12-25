@@ -14,10 +14,13 @@ use mlua::{Function, Table, Value};
 use peniko::Color;
 
 use super::ex::parse_color;
+use super::lua_value::{
+    field, optional_function, parse_draw_commands, parse_keys, required_function, required_number,
+};
 use super::script::message_of;
 use super::{DONE, Editor, Error, ObjectId, RunResult};
 use crate::document::{Document, hex};
-use crate::input::key::{Key, KeyCode, KeyParseError};
+use crate::input::key::{Key, KeyCode};
 
 /// 描画コマンド。座標は論理px、原点は内容の左上 (§4.5)。
 #[derive(Debug, Clone)]
@@ -501,12 +504,12 @@ impl Editor {
         }
         let width = required_number(&opts, "width")?;
         let height = required_number(&opts, "height")?;
-        let title = match opts.get::<Value>("title").map_err(|e| message_of(&e))? {
+        let title = match field(&opts, "title")? {
             Value::Nil => None,
             Value::String(text) => Some(text.to_string_lossy()),
             _ => return Err("title must be a string".into()),
         };
-        let state = match opts.get::<Value>("state").map_err(|e| message_of(&e))? {
+        let state = match field(&opts, "state")? {
             Value::Nil => self
                 .script
                 .as_ref()
@@ -517,10 +520,7 @@ impl Editor {
             Value::Table(table) => table,
             _ => return Err("state must be a table".into()),
         };
-        let render = match opts.get::<Value>("render").map_err(|e| message_of(&e))? {
-            Value::Function(function) => function,
-            _ => return Err("render must be a function".into()),
-        };
+        let render = required_function(&opts, "render")?;
         let keys = parse_keys(&opts)?;
         let on_confirm = optional_function(&opts, "on_confirm")?;
         let on_cancel = optional_function(&opts, "on_cancel")?;
@@ -547,185 +547,5 @@ impl Editor {
                 Err(error.to_string())
             }
         }
-    }
-}
-
-/// `opts` の必須の数値 (幅と高さ)。負でない有限の数だけを受ける。
-fn required_number(opts: &Table, field: &str) -> Result<f64, String> {
-    let value = opts.get::<Value>(field).map_err(|e| message_of(&e))?;
-    let number = match value {
-        Value::Number(n) => n,
-        Value::Integer(i) => i as f64,
-        Value::Nil => return Err(format!("{field} is required")),
-        _ => return Err(format!("{field} must be a number")),
-    };
-    if !number.is_finite() {
-        return Err(format!("{field} must be a finite number"));
-    }
-    if number < 0.0 {
-        return Err(format!("{field} must not be negative"));
-    }
-    Ok(number)
-}
-
-fn optional_function(opts: &Table, field: &str) -> Result<Option<Function>, String> {
-    match opts.get::<Value>(field).map_err(|e| message_of(&e))? {
-        Value::Nil => Ok(None),
-        Value::Function(function) => Ok(Some(function)),
-        _ => Err(format!("{field} must be a function")),
-    }
-}
-
-/// `keys` の表を、1打鍵と関数の組に直す。
-///
-/// キーは vim 記法の1打鍵だけ (`"h"` `"<Tab>"` など)。Esc と Enter は別に扱うので受け付けない。
-fn parse_keys(opts: &Table) -> Result<HashMap<Key, Function>, String> {
-    let table = match opts.get::<Value>("keys").map_err(|e| message_of(&e))? {
-        Value::Nil => return Ok(HashMap::new()),
-        Value::Table(table) => table,
-        _ => return Err("keys must be a table".into()),
-    };
-    let mut keys = HashMap::new();
-    for pair in table.pairs::<Value, Value>() {
-        let (key, value) = pair.map_err(|e| message_of(&e))?;
-        let Value::String(text) = key else {
-            return Err("keys must be keyed by key notation strings".into());
-        };
-        let notation = text.to_string_lossy();
-        let parsed = Key::parse_seq(&notation).map_err(|error| match error {
-            KeyParseError::UnterminatedAngle(_) => format!("bad key: {notation}"),
-            KeyParseError::UnknownKey(_) => format!("unknown key: {notation}"),
-        })?;
-        let [key] = parsed.as_slice() else {
-            return Err(format!("keys must be single keys: {notation}"));
-        };
-        if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-            return Err(format!(
-                "Esc and Enter are handled by the popup: {notation}"
-            ));
-        }
-        let Value::Function(function) = value else {
-            return Err(format!("key handler must be a function: {notation}"));
-        };
-        keys.insert(*key, function);
-    }
-    Ok(keys)
-}
-
-/// `render` が返した値を描画コマンドの列に直す。
-fn parse_draw_commands(value: Value) -> Result<Vec<DrawCommand>, Error> {
-    let Value::Table(table) = value else {
-        return Err("render must return a list of draw commands".into());
-    };
-    let mut commands = Vec::new();
-    for (index, item) in table.sequence_values::<Value>().enumerate() {
-        let item = item.map_err(|e| Error::from(message_of(&e)))?;
-        let command = parse_draw_command(item)
-            .map_err(|reason| Error::from(format!("draw command {}: {reason}", index + 1)))?;
-        commands.push(command);
-    }
-    Ok(commands)
-}
-
-fn parse_draw_command(value: Value) -> Result<DrawCommand, String> {
-    let Value::Table(table) = value else {
-        return Err("command must be a table".into());
-    };
-    let kind = match table.get::<Value>("kind").map_err(|e| message_of(&e))? {
-        Value::String(text) => text.to_string_lossy(),
-        Value::Nil => return Err("missing 'kind'".into()),
-        _ => return Err("'kind' must be a string".into()),
-    };
-    match kind.as_str() {
-        "fill" => Ok(DrawCommand::Fill {
-            x: number(&table, "x")?,
-            y: number(&table, "y")?,
-            w: size(&table, "w")?,
-            h: size(&table, "h")?,
-            color: color(&table)?,
-        }),
-        "frame" => Ok(DrawCommand::Frame {
-            x: number(&table, "x")?,
-            y: number(&table, "y")?,
-            w: size(&table, "w")?,
-            h: size(&table, "h")?,
-            color: color(&table)?,
-        }),
-        "line" => {
-            let width = match table.get::<Value>("width").map_err(|e| message_of(&e))? {
-                Value::Nil => 1.0,
-                Value::Number(n) => n,
-                Value::Integer(i) => i as f64,
-                _ => return Err("'width' must be a number".into()),
-            };
-            if !width.is_finite() || width <= 0.0 {
-                return Err("'width' must be a positive number".into());
-            }
-            Ok(DrawCommand::Line {
-                x1: number(&table, "x1")?,
-                y1: number(&table, "y1")?,
-                x2: number(&table, "x2")?,
-                y2: number(&table, "y2")?,
-                color: color(&table)?,
-                width,
-            })
-        }
-        "text" => {
-            let text = match table.get::<Value>("text").map_err(|e| message_of(&e))? {
-                Value::String(text) => text.to_string_lossy(),
-                Value::Nil => return Err("missing 'text'".into()),
-                _ => return Err("'text' must be a string".into()),
-            };
-            Ok(DrawCommand::Text {
-                x: number(&table, "x")?,
-                y: number(&table, "y")?,
-                text,
-                color: color(&table)?,
-            })
-        }
-        "swatch" => Ok(DrawCommand::Swatch {
-            x: number(&table, "x")?,
-            y: number(&table, "y")?,
-            w: size(&table, "w")?,
-            h: size(&table, "h")?,
-            color: color(&table)?,
-        }),
-        other => Err(format!("unknown kind: {other}")),
-    }
-}
-
-fn number(table: &Table, field: &str) -> Result<f64, String> {
-    match table.get::<Value>(field).map_err(|e| message_of(&e))? {
-        Value::Number(n) => finite(n, field),
-        Value::Integer(i) => finite(i as f64, field),
-        Value::Nil => Err(format!("missing '{field}'")),
-        _ => Err(format!("'{field}' must be a number")),
-    }
-}
-
-fn finite(value: f64, field: &str) -> Result<f64, String> {
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(format!("'{field}' must be a finite number"))
-    }
-}
-
-fn size(table: &Table, field: &str) -> Result<f64, String> {
-    let value = number(table, field)?;
-    if value < 0.0 {
-        return Err(format!("'{field}' must not be negative"));
-    }
-    Ok(value)
-}
-
-fn color(table: &Table) -> Result<Color, String> {
-    match table.get::<Value>("color").map_err(|e| message_of(&e))? {
-        Value::String(text) => {
-            let text = text.to_string_lossy();
-            parse_color(&text).ok_or_else(|| format!("bad color: {}", text.trim()))
-        }
-        Value::Nil => Err("missing 'color'".into()),
-        _ => Err("'color' must be a color string".into()),
     }
 }

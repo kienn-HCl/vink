@@ -25,6 +25,24 @@ pub enum Outcome {
     CountNotAllowed(String),
 }
 
+/// 割り当てが決まっても、操作にならなかった理由。
+enum Incomplete {
+    /// オペレータなので、目的語を待つ。
+    AwaitTarget(Operator),
+    /// 今の入力の続きとしては意味を持たない。
+    Unbound,
+    /// カウントを使わない操作に 2 以上のカウントが付いた (§4.1)。
+    CountNotAllowed,
+}
+
+/// オペレータ無しの `ag` `al`。ビジュアルでは選択になる。ノーマルでは目的語だけで動詞が無い。
+fn select_object(action: SimpleAction, count: u32, mode: Mode) -> Result<Action, Incomplete> {
+    if mode != Mode::Visual {
+        return Err(Incomplete::Unbound);
+    }
+    Ok(Action::Simple { action, count })
+}
+
 /// 入力の状態機械。
 #[derive(Debug, Clone)]
 pub struct Parser {
@@ -133,143 +151,98 @@ impl Parser {
         }
     }
 
+    /// 割り当てが決まったので、溜めた入力と合わせて操作にする。
     fn apply(&mut self, bind: Bind, mode: Mode) -> Outcome {
-        match bind {
-            Bind::Motion(kind) => {
-                if let Some(outcome) = self.reject_unused_count(kind.uses_count()) {
-                    return outcome;
-                }
-                let motion = kind.with_count(self.typed_count());
-                let action = match self.operator {
-                    Some(operator) => Action::Operate {
-                        operator,
-                        target: Target::Motion(motion),
-                        count: 1,
-                    },
-                    None => Action::Move(motion),
-                };
+        match self.interpret(bind, mode) {
+            Ok(action) => {
                 self.reset();
                 Outcome::Action(action)
             }
-            Bind::GroupObject => {
-                let count = self.effective_count();
-                let action = match self.operator {
-                    Some(operator) => Action::Operate {
-                        operator,
-                        target: Target::Group(count),
-                        count: 1,
-                    },
-                    None if mode == Mode::Visual => Action::Simple {
-                        action: SimpleAction::SelectGroup,
-                        count,
-                    },
-                    // ノーマルで単独の `ag` は目的語だけで、動詞が無い。
-                    None => return self.unbound(),
-                };
-                self.reset();
-                Outcome::Action(action)
-            }
-            Bind::LayerObject => {
-                if let Some(outcome) = self.reject_unused_count(false) {
-                    return outcome;
-                }
-                let action = match self.operator {
-                    Some(operator) => Action::Operate {
-                        operator,
-                        target: Target::Layer,
-                        count: 1,
-                    },
-                    None if mode == Mode::Visual => Action::Simple {
-                        action: SimpleAction::SelectLayer,
-                        count: 1,
-                    },
-                    // ノーマルで単独の `al` は目的語だけで、動詞が無い。
-                    None => return self.unbound(),
-                };
-                self.reset();
-                Outcome::Action(action)
-            }
-            Bind::Operator(operator) => {
-                // ビジュアルモードでは選択が既にできているので、オペレータは
-                // 目的語を待たずにその場で実行される (§4.3)。
-                if mode == Mode::Visual {
-                    if let Some(outcome) = self.reject_unused_count(operator.uses_count()) {
-                        return outcome;
-                    }
-                    let count = self.effective_count();
-                    self.reset();
-                    return Outcome::Action(Action::Operate {
-                        operator,
-                        target: Target::Implicit,
-                        count,
-                    });
-                }
-                match self.operator {
-                    // 同じオペレータを重ねると目的語を省略した形になり、暗黙の対象
-                    // (ノーマルモードではカーソル直下) を採る。vim の `dd` と同型 (§3.2)。
-                    // カウントは目的語が使わないので、`>` `<` ではそのまま操作に渡す (`3>>`)。
-                    Some(pending) if pending == operator => {
-                        if let Some(outcome) = self.reject_unused_count(operator.uses_count()) {
-                            return outcome;
-                        }
-                        let count = self.effective_count();
-                        self.reset();
-                        return Outcome::Action(Action::Operate {
-                            operator,
-                            target: Target::Implicit,
-                            count,
-                        });
-                    }
-                    // 種類の違うオペレータの重ね掛けは意味を持たない。
-                    Some(_) => return self.unbound(),
-                    None => {}
-                }
+            Err(Incomplete::AwaitTarget(operator)) => {
                 self.operator = Some(operator);
                 self.keys.clear();
                 Outcome::Pending
             }
-            Bind::Simple(action) => {
-                if let Some(operator) = self.operator {
-                    // オペレータの目的語になる単発動作は `f` だけ (§4.1)。`F` などは
-                    // 目的語にしない。
-                    if action != SimpleAction::Hint {
-                        return self.unbound();
-                    }
-                    if let Some(outcome) = self.reject_unused_count(action.uses_count()) {
-                        return outcome;
-                    }
-                    self.reset();
-                    return Outcome::Action(Action::Operate {
-                        operator,
-                        target: Target::Hint,
-                        count: 1,
-                    });
-                }
-                if let Some(outcome) = self.reject_unused_count(action.uses_count()) {
-                    return outcome;
-                }
-                let count = self.effective_count();
-                self.reset();
-                Outcome::Action(Action::Simple { action, count })
+            Err(Incomplete::Unbound) => self.unbound(),
+            Err(Incomplete::CountNotAllowed) => self.count_not_allowed(),
+        }
+    }
+
+    /// 割り当てを、待っているオペレータとカウントに合わせて操作に読み替える。状態は変えない。
+    fn interpret(&self, bind: Bind, mode: Mode) -> Result<Action, Incomplete> {
+        let operate = |operator, target| Action::Operate {
+            operator,
+            target,
+            count: 1,
+        };
+        match bind {
+            Bind::Motion(kind) => {
+                self.check_count(kind.uses_count())?;
+                let motion = kind.with_count(self.typed_count());
+                Ok(match self.operator {
+                    Some(operator) => operate(operator, Target::Motion(motion)),
+                    None => Action::Move(motion),
+                })
             }
-            // 引数まで決まった操作。カウントは取らない。
+            Bind::GroupObject => {
+                let count = self.effective_count();
+                match self.operator {
+                    Some(operator) => Ok(operate(operator, Target::Group(count))),
+                    None => select_object(SimpleAction::SelectGroup, count, mode),
+                }
+            }
+            Bind::LayerObject => {
+                self.check_count(false)?;
+                match self.operator {
+                    Some(operator) => Ok(operate(operator, Target::Layer)),
+                    None => select_object(SimpleAction::SelectLayer, 1, mode),
+                }
+            }
+            // ビジュアルモードでは選択が既にできているので、オペレータは目的語を待たずに
+            // その場で実行される (§4.3)。同じオペレータを重ねたときも目的語を省略した形で、
+            // 暗黙の対象 (ノーマルモードではカーソル直下) を採る。vim の `dd` と同型 (§3.2)。
+            // カウントは目的語が使わないので、`>` `<` ではそのまま操作に渡す (`3>>`)。
+            Bind::Operator(operator) if mode == Mode::Visual || self.operator == Some(operator) => {
+                self.check_count(operator.uses_count())?;
+                Ok(Action::Operate {
+                    operator,
+                    target: Target::Implicit,
+                    count: self.effective_count(),
+                })
+            }
+            // 種類の違うオペレータの重ね掛けは意味を持たない。
+            Bind::Operator(_) if self.operator.is_some() => Err(Incomplete::Unbound),
+            Bind::Operator(operator) => Err(Incomplete::AwaitTarget(operator)),
+            // オペレータの目的語になる単発動作は `f` だけ (§4.1)。`F` などは目的語にしない。
+            Bind::Simple(action) if self.operator.is_some() && action != SimpleAction::Hint => {
+                Err(Incomplete::Unbound)
+            }
+            Bind::Simple(action) => {
+                self.check_count(action.uses_count())?;
+                Ok(match self.operator {
+                    Some(operator) => operate(operator, Target::Hint),
+                    None => Action::Simple {
+                        action,
+                        count: self.effective_count(),
+                    },
+                })
+            }
+            // 引数まで決まった操作。目的語にはならず、カウントも取らない。
+            Bind::Action(_) if self.operator.is_some() => Err(Incomplete::Unbound),
             Bind::Action(action) => {
-                if self.operator.is_some() {
-                    return self.unbound();
-                }
-                if let Some(outcome) = self.reject_unused_count(false) {
-                    return outcome;
-                }
-                self.reset();
-                Outcome::Action(action)
+                self.check_count(false)?;
+                Ok(action)
             }
         }
     }
 
-    /// カウントを使わない操作に 2 以上が付いていれば、実行せずにエラーを返す (§4.1)。
+    /// カウントを使わない操作に 2 以上が付いていればエラーにする (§4.1)。
     /// 使うかどうかは語彙の側 ([`MotionKind::uses_count`] など) が決める。
-    fn reject_unused_count(&mut self, uses_count: bool) -> Option<Outcome> {
-        (!uses_count && self.effective_count() > 1).then(|| self.count_not_allowed())
+    fn check_count(&self, uses_count: bool) -> Result<(), Incomplete> {
+        if !uses_count && self.effective_count() > 1 {
+            return Err(Incomplete::CountNotAllowed);
+        }
+        Ok(())
     }
 
     /// カウントを使わない操作に 2 以上のカウントが付いた。溜めていた入力を捨て、
