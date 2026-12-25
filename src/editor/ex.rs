@@ -603,14 +603,12 @@ impl Editor {
         let count = read.document.leaf_count();
         let skipped = read.skipped;
         self.reset_document(read.document);
-        let message = if skipped > 0 {
-            format!(
-                "read {}: {count} object(s), {skipped} element(s) skipped",
-                path.display()
-            )
-        } else {
-            format!("read {}: {count} object(s)", path.display())
+        // パスは長いと画面の端で切れる。飛ばした数が隠れないよう、数を先に出す。
+        let lost = match skipped {
+            0 => String::new(),
+            n => format!(", {n} element(s) skipped"),
         };
+        let message = format!("read {count} object(s){lost}: {}", path.display());
         self.document.file = Some(path);
         info(message)
     }

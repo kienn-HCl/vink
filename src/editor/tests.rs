@@ -2650,7 +2650,7 @@ mod basics {
         assert!(!message.is_error, "{}", message.text);
         assert_eq!(
             message.text,
-            format!("read {}: 1 object(s), 2 element(s) skipped", path.display())
+            format!("read 1 object(s), 2 element(s) skipped: {}", path.display())
         );
 
         // 飛ばしたものが無ければ今までどおり。
@@ -2666,7 +2666,7 @@ mod basics {
         let message = editor.message().expect("知らせが出る");
         assert_eq!(
             message.text,
-            format!("read {}: 1 object(s)", clean.display())
+            format!("read 1 object(s): {}", clean.display())
         );
 
         let _ = std::fs::remove_file(&path);
