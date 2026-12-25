@@ -174,6 +174,18 @@ impl Operator {
             Self::Delete | Self::Yank | Self::Change => false,
         }
     }
+
+    /// 打鍵の記法 (showcmd の表示に使う)。`<` はキー記法では `<lt>` だが、
+    /// ステータスラインには記号そのままを出す。
+    pub fn notation(self) -> &'static str {
+        match self {
+            Self::Delete => "d",
+            Self::Yank => "y",
+            Self::BringForward => ">",
+            Self::SendBackward => "<",
+            Self::Change => "c",
+        }
+    }
 }
 
 /// 押した瞬間に暗黙の対象を掴んで変形を始める動詞 (§4.1)。
@@ -446,6 +458,9 @@ pub enum Target {
     /// `al` — カーソル直下の葉が属するレイヤーの葉すべて (§4.1)。レイヤーの箱は指さない。
     /// カウントは付けられない。
     Layer,
+    /// `f` + ラベル — ヒントで選んだオブジェクト1つ (§4.1)。途中にある図形は巻き込まない。
+    /// ラベルはエディタが入力待ちのあいだに出し、選ばれたらその1つだけを対象にする。
+    Hint,
 }
 
 /// 変形の量 (§4.1)。動詞ごとに使うものだけが意味を持つ。

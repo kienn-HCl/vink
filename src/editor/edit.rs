@@ -68,11 +68,29 @@ impl Editor {
         target: Target,
         count: u32,
     ) -> RunResult {
+        // ヒントの目的語はラベルを待ってから実行する (§4.1)。
+        if target == Target::Hint {
+            return self.start_operator_hint(operator);
+        }
         let targets = self.resolve_target(target)?;
+        self.apply_operator_to(operator, &targets, count, target)
+    }
+
+    /// 対象が決まったあとのオペレータの実行。ヒントで選んだ1つも同じ処理を通す (§4.1)。
+    ///
+    /// `remembered` は `.` の対象として覚える目的語。ヒントで選んだときは、再生時に
+    /// ラベルを出し直さずカーソル直下を採るので [`Target::Implicit`] になる (§9)。
+    pub(super) fn apply_operator_to(
+        &mut self,
+        operator: Operator,
+        targets: &[ObjectId],
+        count: u32,
+        remembered: Target,
+    ) -> RunResult {
         // `c` は打ち直すテキストモードに入るので、選択の消費もそちらで行う。打った文字は
         // `.` で繰り返さない (§4.6)。
         if operator == Operator::Change {
-            return self.change(&targets);
+            return self.change(targets);
         }
         // 対象が決まった時点で選択は役目を終える。vim と同じく、オペレータの実行で
         // 選択は消費され、ノーマルへ戻る。選び直しは `gv` で復元する (§4.3)。
@@ -81,18 +99,18 @@ impl Editor {
         if operator != Operator::Yank {
             self.remember_edit(Action::Operate {
                 operator,
-                target,
+                target: remembered,
                 count,
             });
         }
         match operator {
             Operator::Delete => {
-                self.delete_at(&targets);
+                self.delete_at(targets);
                 DONE
             }
-            Operator::Yank => self.yank_at(&targets),
-            Operator::BringForward => self.restack(&targets, true, count),
-            Operator::SendBackward => self.restack(&targets, false, count),
+            Operator::Yank => self.yank_at(targets),
+            Operator::BringForward => self.restack(targets, true, count),
+            Operator::SendBackward => self.restack(targets, false, count),
             Operator::Change => unreachable!("c は上で扱った"),
         }
     }

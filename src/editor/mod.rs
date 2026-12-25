@@ -135,7 +135,12 @@ enum PendingInput {
     /// `q` / `@` の直後。次の打鍵がレジスタ名になる。
     Register(AwaitingRegister),
     /// `f` / `F` のヒント表示中。打鍵はラベルの入力になる。
-    Hint(HintState),
+    /// オペレータの目的語としての `f` (`df<label>`) は待っているオペレータを持ち、
+    /// ラベルが決まったら選んだ1つに実行する (§4.1)。
+    Hint {
+        state: HintState,
+        operator: Option<Operator>,
+    },
 }
 
 /// モードと、そのモードのあいだだけ存在する状態 (§4)。
@@ -504,19 +509,30 @@ impl Editor {
 
     /// 入力待ちのキー列。ステータスラインの showcmd (§6) に出す。
     ///
-    /// パーサが溜めている未確定の入力に、`"` の枠名待ちを足す。`q` / `@` のレジスタ名待ちは
-    /// 出さない (録画中の表示 `rec @a` がすでにあり、重ねると読みにくいため)。
+    /// パーサが溜めている未確定の入力に、`"` の枠名待ちと、オペレータの後ろの `f`
+    /// (`df<label>`) のラベル待ちを足す。`q` / `@` のレジスタ名待ちは出さない
+    /// (録画中の表示 `rec @a` がすでにあり、重ねると読みにくいため)。
     pub fn pending_display(&self) -> String {
         let mut display = self.parser.pending_display().to_owned();
-        if let Some(PendingInput::Register(awaiting)) = &self.pending {
-            match awaiting {
+        match &self.pending {
+            Some(PendingInput::Register(awaiting)) => match awaiting {
                 AwaitingRegister::Selection => display.push('"'),
                 AwaitingRegister::SelectionRestore { register } => {
                     display.push('"');
                     display.push(*register);
                 }
                 AwaitingRegister::Record | AwaitingRegister::Play { .. } => {}
+            },
+            // オペレータの後ろの `f` は、ラベルを待っているあいだ `df` のように出す。
+            // 普通の `f` は今までどおり何も出さない。
+            Some(PendingInput::Hint {
+                operator: Some(operator),
+                ..
+            }) => {
+                display.push_str(operator.notation());
+                display.push('f');
             }
+            Some(PendingInput::Hint { operator: None, .. }) | None => {}
         }
         display
     }
@@ -588,7 +604,7 @@ impl Editor {
         if let Some(pending) = self.pending.take() {
             return match pending {
                 PendingInput::Register(awaiting) => self.take_register_name(awaiting, key),
-                PendingInput::Hint(state) => self.feed_hint(state, key),
+                PendingInput::Hint { state, operator } => self.feed_hint(state, operator, key),
             };
         }
         if let ModeState::Command { .. } = self.state {
@@ -750,7 +766,7 @@ impl Editor {
     /// 表示中のヒント。描画に使う。
     pub fn hints(&self) -> Option<&HintState> {
         match &self.pending {
-            Some(PendingInput::Hint(state)) => Some(state),
+            Some(PendingInput::Hint { state, .. }) => Some(state),
             _ => None,
         }
     }
@@ -768,7 +784,31 @@ impl Editor {
         if objects.is_empty() {
             return Err("no objects to jump to".into());
         }
-        self.pending = Some(PendingInput::Hint(HintState::labeled(objects)));
+        self.pending = Some(PendingInput::Hint {
+            state: HintState::labeled(objects),
+            operator: None,
+        });
+        DONE
+    }
+
+    /// オペレータの目的語としての `f` — ラベルで選んだ1つにオペレータを実行する (§4.1)。
+    ///
+    /// ラベルを振るのは操作の対象に取れる葉だけ。`:set focus` のあいだは今のレイヤーの
+    /// 図形だけになる。途中の図形は巻き込まない (§9)。
+    pub(super) fn start_operator_hint(&mut self, operator: Operator) -> RunResult {
+        let objects: Vec<(Point, HintTarget)> = self
+            .document
+            .leaves()
+            .filter(|leaf| self.in_focus(leaf))
+            .map(|leaf| (leaf.anchor(), HintTarget::Object(leaf.id())))
+            .collect();
+        if objects.is_empty() {
+            return Err("no objects to jump to".into());
+        }
+        self.pending = Some(PendingInput::Hint {
+            state: HintState::labeled(objects),
+            operator: Some(operator),
+        });
         DONE
     }
 
@@ -792,14 +832,22 @@ impl Editor {
         }
         // ラベルはカーソルの所の図形に付く。画面が離れていたら、出す前に戻す (§6)。
         self.follow_cursor();
-        self.pending = Some(PendingInput::Hint(HintState::labeled(points)));
+        self.pending = Some(PendingInput::Hint {
+            state: HintState::labeled(points),
+            operator: None,
+        });
         DONE
     }
 
     /// ヒント表示中の打鍵。ラベルの入力として扱う。
     ///
     /// 呼ばれた時点でヒントは入力待ちから外してある。続きを待つときだけ戻す。
-    fn feed_hint(&mut self, mut state: HintState, key: Key) -> RunResult {
+    fn feed_hint(
+        &mut self,
+        mut state: HintState,
+        operator: Option<Operator>,
+        key: Key,
+    ) -> RunResult {
         // ESC でヒントを取り消す。ラベルにならない打鍵も同じ。
         if key.code == KeyCode::Esc && !key.ctrl {
             return DONE;
@@ -808,9 +856,21 @@ impl Editor {
             return DONE;
         };
         match state.feed(c) {
-            HintOutcome::Pending => self.pending = Some(PendingInput::Hint(state)),
+            HintOutcome::Pending => {
+                self.pending = Some(PendingInput::Hint { state, operator });
+            }
             HintOutcome::NoMatch => return Err("no such hint".into()),
-            HintOutcome::Chosen(target) => self.take_hint(target),
+            HintOutcome::Chosen(target) => match operator {
+                // オペレータの目的語は選んだ1つだけ。カーソルは動かさず、`.` には
+                // カーソル直下への操作として覚える (§4.1、§9)。
+                Some(operator) => {
+                    let HintTarget::Object(id) = target else {
+                        unreachable!("オペレータのヒントはオブジェクトだけを指す");
+                    };
+                    return self.apply_operator_to(operator, &[id], 1, Target::Implicit);
+                }
+                None => self.take_hint(target),
+            },
         }
         DONE
     }
