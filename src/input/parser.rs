@@ -20,6 +20,9 @@ pub enum Outcome {
     /// どの割り当てにも一致しなかった。溜めていた入力は破棄済み。
     /// 一致しなかったキー列 (カウントも含めて打ったとおり) を添える。
     Unbound(String),
+    /// カウントを使わない操作に 2 以上のカウントが付いた。溜めていた入力は破棄済み。
+    /// カウントを除いて打ったキー列を添える (§4.1)。
+    CountNotAllowed(String),
 }
 
 /// 入力の状態機械。
@@ -34,6 +37,8 @@ pub struct Parser {
     count2: Option<u32>,
     /// 割り当てを探索中のキー列。
     keys: Vec<Key>,
+    /// 溜めているキーのうち、カウントを除いた列。エラー文に使う (§4.1)。
+    typed: Vec<Key>,
     /// showcmd 表示 (§6) 用に、溜めているキーをそのまま並べた文字列。
     display: String,
 }
@@ -52,6 +57,7 @@ impl Parser {
             operator: None,
             count2: None,
             keys: Vec::new(),
+            typed: Vec::new(),
             display: String::new(),
         }
     }
@@ -80,6 +86,7 @@ impl Parser {
         self.operator = None;
         self.count2 = None;
         self.keys.clear();
+        self.typed.clear();
         self.display.clear();
     }
 
@@ -110,6 +117,7 @@ impl Parser {
         }
 
         self.keys.push(key);
+        self.typed.push(key);
         self.display.push_str(&key.to_string());
 
         // ノーマルでオペレータが目的語を待っているあいだは、目的語の表を引く (§9)。
@@ -128,6 +136,9 @@ impl Parser {
     fn apply(&mut self, bind: Bind, mode: Mode) -> Outcome {
         match bind {
             Bind::Motion(kind) => {
+                if let Some(outcome) = self.reject_unused_count(kind.uses_count()) {
+                    return outcome;
+                }
                 let motion = kind.with_count(self.typed_count());
                 let action = match self.operator {
                     Some(operator) => Action::Operate {
@@ -159,19 +170,18 @@ impl Parser {
                 Outcome::Action(action)
             }
             Bind::LayerObject => {
-                // `al` はカウントを取らない。取ったぶんは操作の `count` に渡して、
-                // エディタ側で「付けられない」と返す (黙って無視すると `2ag` の癖で
-                // 押し間違えに気づけない / §4.1)。
-                let count = self.effective_count();
+                if let Some(outcome) = self.reject_unused_count(false) {
+                    return outcome;
+                }
                 let action = match self.operator {
                     Some(operator) => Action::Operate {
                         operator,
                         target: Target::Layer,
-                        count,
+                        count: 1,
                     },
                     None if mode == Mode::Visual => Action::Simple {
                         action: SimpleAction::SelectLayer,
-                        count,
+                        count: 1,
                     },
                     // ノーマルで単独の `al` は目的語だけで、動詞が無い。
                     None => return self.unbound(),
@@ -183,6 +193,9 @@ impl Parser {
                 // ビジュアルモードでは選択が既にできているので、オペレータは
                 // 目的語を待たずにその場で実行される (§4.3)。
                 if mode == Mode::Visual {
+                    if let Some(outcome) = self.reject_unused_count(operator.uses_count()) {
+                        return outcome;
+                    }
                     let count = self.effective_count();
                     self.reset();
                     return Outcome::Action(Action::Operate {
@@ -194,8 +207,11 @@ impl Parser {
                 match self.operator {
                     // 同じオペレータを重ねると目的語を省略した形になり、暗黙の対象
                     // (ノーマルモードではカーソル直下) を採る。vim の `dd` と同型 (§3.2)。
-                    // カウントは目的語が使わないので、そのまま操作に渡す (`3>>`)。
+                    // カウントは目的語が使わないので、`>` `<` ではそのまま操作に渡す (`3>>`)。
                     Some(pending) if pending == operator => {
+                        if let Some(outcome) = self.reject_unused_count(operator.uses_count()) {
+                            return outcome;
+                        }
                         let count = self.effective_count();
                         self.reset();
                         return Outcome::Action(Action::Operate {
@@ -217,6 +233,9 @@ impl Parser {
                     // 単発動作はオペレータの目的語にならない。
                     return self.unbound();
                 }
+                if let Some(outcome) = self.reject_unused_count(action.uses_count()) {
+                    return outcome;
+                }
                 let count = self.effective_count();
                 self.reset();
                 Outcome::Action(Action::Simple { action, count })
@@ -226,10 +245,27 @@ impl Parser {
                 if self.operator.is_some() {
                     return self.unbound();
                 }
+                if let Some(outcome) = self.reject_unused_count(false) {
+                    return outcome;
+                }
                 self.reset();
                 Outcome::Action(action)
             }
         }
+    }
+
+    /// カウントを使わない操作に 2 以上が付いていれば、実行せずにエラーを返す (§4.1)。
+    /// 使うかどうかは語彙の側 ([`MotionKind::uses_count`] など) が決める。
+    fn reject_unused_count(&mut self, uses_count: bool) -> Option<Outcome> {
+        (!uses_count && self.effective_count() > 1).then(|| self.count_not_allowed())
+    }
+
+    /// カウントを使わない操作に 2 以上のカウントが付いた。溜めていた入力を捨て、
+    /// カウントを除いたキー列を添えて返す。
+    fn count_not_allowed(&mut self) -> Outcome {
+        let keys: String = self.typed.iter().map(Key::to_string).collect();
+        self.reset();
+        Outcome::CountNotAllowed(keys)
     }
 
     /// 溜めていた入力を捨て、一致しなかったキー列を添えて返す。
@@ -270,6 +306,16 @@ mod tests {
         let mut last = Outcome::Pending;
         for key in Key::parse_seq(s).unwrap() {
             last = parser.feed(key, Mode::Normal);
+        }
+        last
+    }
+
+    /// 指定したモードで順に食わせ、最後の結果を返す。
+    fn feed_in_mode(s: &str, mode: Mode) -> Outcome {
+        let mut parser = Parser::default();
+        let mut last = Outcome::Pending;
+        for key in Key::parse_seq(s).unwrap() {
+            last = parser.feed(key, mode);
         }
         last
     }
@@ -330,10 +376,20 @@ mod tests {
     }
 
     #[test]
-    fn カウントを取らないモーションはカウントを無視する() {
-        assert_eq!(motion("5$"), Motion::LineEnd);
-        assert_eq!(motion("3H"), Motion::ScreenTop);
-        assert_eq!(motion("2g0"), Motion::ScreenLeft);
+    fn カウントを取らないモーションに2以上を付けるとエラー() {
+        for (keys, name) in [
+            ("5$", "$"),
+            ("3H", "H"),
+            ("2g0", "g0"),
+            ("3M", "M"),
+            ("3L", "L"),
+            ("2gm", "gm"),
+            ("2g$", "g$"),
+        ] {
+            assert_eq!(feed(keys), Outcome::CountNotAllowed(name.into()), "{keys}");
+        }
+        // 1 は通す (§4.1)。
+        assert_eq!(motion("1$"), Motion::LineEnd);
     }
 
     #[test]
@@ -608,36 +664,171 @@ mod tests {
     }
 
     #[test]
-    fn alのカウントは捨てずに操作へ渡す() {
-        // `al` はカウントを取らない (§4.1)。パーサが黙って捨てると押し間違いに気づけない
-        // ので、打たれた数は `count` に残してエディタがエラーを返す。
+    fn alにカウントを付けるとエラー() {
+        // `al` はカウントを取らない (§4.1)。カウントを除いたキー列で知らせる。
         for keys in ["d2al", "2dal", "2d3al"] {
-            let expected = match keys {
-                "d2al" => 2,
-                "2dal" => 2,
-                _ => 6,
-            };
-            assert_eq!(
-                feed(keys),
-                Outcome::Action(Action::Operate {
-                    operator: Operator::Delete,
-                    target: Target::Layer,
-                    count: expected,
-                }),
-                "{keys}"
-            );
+            assert_eq!(feed(keys), Outcome::CountNotAllowed("dal".into()), "{keys}");
         }
-        // ビジュアルの `2al` も同じ (選択を作る単発の動作になる)。
+        // 1 は通す。
+        assert_eq!(
+            feed("1dal"),
+            Outcome::Action(Action::Operate {
+                operator: Operator::Delete,
+                target: Target::Layer,
+                count: 1,
+            })
+        );
+        // ビジュアルの `2al` も同じ。
         let mut parser = Parser::default();
         parser.feed(Key::char('2'), Mode::Visual);
         assert_eq!(parser.feed(Key::char('a'), Mode::Visual), Outcome::Pending);
         assert_eq!(
             parser.feed(Key::char('l'), Mode::Visual),
-            Outcome::Action(Action::Simple {
-                action: SimpleAction::SelectLayer,
-                count: 2,
-            })
+            Outcome::CountNotAllowed("al".into())
         );
+    }
+
+    #[test]
+    fn カウントを使う操作には2を前置できる() {
+        for keys in [
+            "2h",
+            "2j",
+            "2k",
+            "2l",
+            "2w",
+            "2b",
+            "2e",
+            "2gg",
+            "2G",
+            "2|",
+            "2dw",
+            "d2w",
+            "2d2gg",
+            "2>>",
+            "2<lt><lt>",
+            "2<C-o>",
+            "2<C-i>",
+            "2zi",
+            "2zo",
+            "2@",
+        ] {
+            assert!(
+                matches!(feed(keys), Outcome::Action(_)),
+                "{keys}: {:?}",
+                feed(keys)
+            );
+        }
+        // `ag` はオペレータの目的語でもビジュアルでも段数を取る。
+        assert!(matches!(feed("d2ag"), Outcome::Action(_)));
+        assert!(matches!(feed("2dag"), Outcome::Action(_)));
+        assert!(matches!(
+            feed_in_mode("2ag", Mode::Visual),
+            Outcome::Action(_)
+        ));
+        // ビジュアルの `>` `<` は段数。
+        assert!(matches!(
+            feed_in_mode("2>", Mode::Visual),
+            Outcome::Action(_)
+        ));
+        // 変形中の hjkl と `+` `-` は量の倍数。
+        for keys in ["2h", "2j", "2k", "2l", "2+", "2-"] {
+            assert!(
+                matches!(feed_in_mode(keys, Mode::Transform), Outcome::Action(_)),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn カウントを使わない操作に2を前置するとエラー() {
+        for (keys, name) in [
+            ("2dd", "dd"),
+            ("2yy", "yy"),
+            ("2cc", "cc"),
+            ("2x", "x"),
+            ("2p", "p"),
+            ("2P", "P"),
+            ("2u", "u"),
+            ("2<C-r>", "<C-r>"),
+            ("2.", "."),
+            ("2i", "i"),
+            ("2a", "a"),
+            ("2t", "t"),
+            ("2o", "o"),
+            ("2B", "B"),
+            ("2~", "~"),
+            ("2f", "f"),
+            ("2F", "F"),
+            ("2v", "v"),
+            ("2<C-v>", "<C-v>"),
+            ("2gv", "gv"),
+            ("2\"", "\""),
+            ("2q", "q"),
+            ("2:", ":"),
+            ("2m", "m"),
+            ("2s", "s"),
+            ("2r", "r"),
+            ("2S", "S"),
+            ("2R", "R"),
+            ("2zz", "zz"),
+            ("2zr", "zr"),
+            ("2zg", "zg"),
+            ("2>al", ">al"),
+            ("2d$", "d$"),
+            ("d2$", "d$"),
+            ("2d0", "d0"),
+            ("2dH", "dH"),
+            ("2dM", "dM"),
+            ("2dL", "dL"),
+            ("2dg0", "dg0"),
+            ("2dgm", "dgm"),
+            ("2dg$", "dg$"),
+        ] {
+            assert_eq!(feed(keys), Outcome::CountNotAllowed(name.into()), "{keys}");
+        }
+        // ビジュアルのオペレータと `al`。
+        for (keys, name) in [("2d", "d"), ("2y", "y"), ("2c", "c"), ("2al", "al")] {
+            assert_eq!(
+                feed_in_mode(keys, Mode::Visual),
+                Outcome::CountNotAllowed(name.into()),
+                "{keys}"
+            );
+        }
+        // ドローと点の編集と変形中の確定。
+        for (keys, mode, name) in [
+            ("2<Space>", Mode::Draw, "<Space>"),
+            ("2<CR>", Mode::Draw, "<CR>"),
+            ("2<BS>", Mode::Draw, "<BS>"),
+            ("2P", Mode::Draw, "P"),
+            ("2c", Mode::Points, "c"),
+            ("2<CR>", Mode::Transform, "<CR>"),
+        ] {
+            assert_eq!(
+                feed_in_mode(keys, mode),
+                Outcome::CountNotAllowed(name.into()),
+                "{mode:?} {keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn 設定で割り当てた操作にカウントを前置するとエラー() {
+        // `vink.map` は `Bind::Action` を足す。カウントは取らない (§4.5)。
+        let mut keymap = Keymap::default();
+        keymap
+            .bind(
+                Mode::Normal,
+                "Z",
+                Bind::Action(Action::Ex("fill none".into())),
+            )
+            .unwrap();
+        let mut parser = Parser::with_keymap(keymap);
+        assert_eq!(
+            feed_into(&mut parser, "2Z"),
+            Outcome::CountNotAllowed("Z".into())
+        );
+        // 1 は通す。
+        assert!(matches!(feed_into(&mut parser, "1Z"), Outcome::Action(_)));
     }
 
     #[test]

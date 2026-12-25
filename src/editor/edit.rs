@@ -68,11 +68,6 @@ impl Editor {
         target: Target,
         count: u32,
     ) -> RunResult {
-        // `al` はカウントを取らない (§4.1)。黙って無視すると `2ag` の癖で押し間違いに
-        // 気づけないのでエラーにする。何も変えずに返す。
-        if target == Target::Layer && count > 1 {
-            return Err("count is not allowed with al".into());
-        }
         let targets = self.resolve_target(target)?;
         // `c` は打ち直すテキストモードに入るので、選択の消費もそちらで行う。打った文字は
         // `.` で繰り返さない (§4.6)。

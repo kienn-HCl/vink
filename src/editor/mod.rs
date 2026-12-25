@@ -492,9 +492,16 @@ impl Editor {
     pub fn feed_key(&mut self, key: Key) {
         self.message = None;
 
-        // 録画中は打鍵をそのまま溜める。`q` で終わるので、その打鍵は溜めない。
-        if self.macros.recording.is_some() && !self.is_record_toggle(key) {
-            self.macros.buffer.push(key);
+        // 録画中は打鍵をそのまま溜める。終わりの `q` は溜めない。
+        if self.macros.recording.is_some() {
+            if self.is_record_toggle(key) {
+                // `1q` でも終われる。先に溜めた `1` は終わりの打鍵の一部なので落とす。
+                if self.parser.has_pending() {
+                    self.macros.buffer.pop();
+                }
+            } else {
+                self.macros.buffer.push(key);
+            }
         }
 
         let result = self.dispatch_key(key);
@@ -560,13 +567,24 @@ impl Editor {
             // 割り当ての無いキーは黙って捨てず知らせる。接頭辞の途中 (`z` だけ) は
             // `Pending` なので出ない。マクロの再生はここで止まる (vim の beep と同じ)。
             Outcome::Unbound(keys) => Err(format!("no mapping: {keys}").into()),
+            Outcome::CountNotAllowed(keys) => {
+                Err(format!("count is not allowed with {keys}").into())
+            }
             Outcome::Pending | Outcome::Cancelled => DONE,
         }
     }
 
     /// 録画を終える `q` かどうか。ノーマルモードでの `q` だけが終了になる。
+    ///
+    /// 未確定の入力の一部 (`3q` の `q`) や、ヒントのラベル・レジスタ名・ポップアップへの
+    /// 入力なら終わりではないので、ほかの打鍵と同じく記録する。落とすと再生が壊れる。
+    /// カウントの 1 だけは結果を変えない (§4.1) ので、`1q` は `q` と同じに扱う。
     fn is_record_toggle(&self, key: Key) -> bool {
-        self.mode() == Mode::Normal && key == Key::char('q')
+        self.mode() == Mode::Normal
+            && key == Key::char('q')
+            && self.pending.is_none()
+            && self.popup.is_none()
+            && matches!(self.parser.pending_display(), "" | "1")
     }
 
     /// 操作を1つ実行する (§5)。キー割り当て・`:` コマンド・`.`・マクロの再生は
@@ -638,7 +656,7 @@ impl Editor {
             SimpleAction::SetDrawKind(kind) => self.set_draw_kind(kind),
             SimpleAction::Undo => return self.undo(),
             SimpleAction::SelectGroup => return self.select_group(count),
-            SimpleAction::SelectLayer => return self.select_layer(count),
+            SimpleAction::SelectLayer => return self.select_layer(),
             SimpleAction::NamedSelection => {
                 self.pending = Some(PendingInput::Register(AwaitingRegister::Selection));
             }

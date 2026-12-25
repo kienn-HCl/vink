@@ -7550,11 +7550,11 @@ mod layer_object_tests {
         let mut editor = two_layers();
         let before = leaf_ys(&editor);
         feed(&mut editor, "d2al");
-        assert_eq!(message(&editor), Some("count is not allowed with al"));
+        assert_eq!(message(&editor), Some("count is not allowed with dal"));
         assert_eq!(leaf_ys(&editor), before, "何も変えていない");
         // 前置でも同じ。
         feed(&mut editor, "2dal");
-        assert_eq!(message(&editor), Some("count is not allowed with al"));
+        assert_eq!(message(&editor), Some("count is not allowed with dal"));
         assert_eq!(leaf_ys(&editor), before);
         // ビジュアルでも。
         feed(&mut editor, "v2al");
@@ -8144,5 +8144,220 @@ mod popup_tests {
         let vocabulary = editor.vocabulary();
         assert!(vocabulary.settings.iter().any(|s| s == "fill="));
         assert!(vocabulary.settings.iter().any(|s| s == "stroke="));
+    }
+}
+
+#[cfg(test)]
+mod count_error_tests {
+    //! カウントを使わない操作に 2 以上のカウントを付けたときのエラー (§4.1)。
+    use super::basics::{editor_at, feed};
+    use super::*;
+
+    fn message(editor: &Editor) -> Option<&str> {
+        editor.message().map(|m| m.text.as_str())
+    }
+
+    /// (x, y) から右へ 2グリッドの線を1本描く。
+    fn draw_line(editor: &mut Editor, x: f64, y: f64) {
+        editor.cursor = Point::new(x, y);
+        feed(editor, "i2l<Space><Esc>");
+    }
+
+    /// 縦に並べた線2本。カーソルは上の線の始点。
+    fn two_lines() -> Editor {
+        let mut editor = Editor::default();
+        draw_line(&mut editor, 96.0, 96.0);
+        draw_line(&mut editor, 96.0, 112.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        editor
+    }
+
+    /// 外側のグループ = [線 (96,96), 内側のグループ = [線 (96,112), 線 (96,128)]]
+    /// と、離れたところの線1本。カーソルは内側のグループの中。
+    fn nested() -> Editor {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="layer0">
+            <g>
+              <path d="M96,96 L112,96"/>
+              <g><path d="M96,112 L112,112"/><path d="M96,128 L112,128"/></g>
+            </g>
+            <path d="M96,304 L112,304"/>
+          </g>
+        </svg>"##;
+        Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(96.0, 112.0),
+            ..Editor::default()
+        }
+    }
+
+    #[test]
+    fn 使わないカウントはエラーになり何も変えない() {
+        // dd
+        let mut editor = two_lines();
+        feed(&mut editor, "3dd");
+        assert_eq!(message(&editor), Some("count is not allowed with dd"));
+        assert_eq!(editor.document.leaf_count(), 2);
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
+
+        // x
+        let mut editor = two_lines();
+        feed(&mut editor, "3x");
+        assert_eq!(message(&editor), Some("count is not allowed with x"));
+        assert_eq!(editor.document.leaf_count(), 2);
+
+        // p — レジスタに控えていても貼らない
+        let mut editor = two_lines();
+        feed(&mut editor, "yy");
+        assert!(editor.register.is_some());
+        feed(&mut editor, "3p");
+        assert_eq!(message(&editor), Some("count is not allowed with p"));
+        assert_eq!(editor.document.leaf_count(), 2);
+
+        // u — 履歴を戻さない
+        let mut editor = two_lines();
+        feed(&mut editor, "3u");
+        assert_eq!(message(&editor), Some("count is not allowed with u"));
+        assert_eq!(editor.document.leaf_count(), 2);
+        assert!(editor.is_modified());
+
+        // al
+        let mut editor = two_lines();
+        feed(&mut editor, "2dal");
+        assert_eq!(message(&editor), Some("count is not allowed with dal"));
+        assert_eq!(editor.document.leaf_count(), 2);
+
+        // オペレータの後ろのカウント
+        let mut editor = two_lines();
+        feed(&mut editor, "d3$");
+        assert_eq!(message(&editor), Some("count is not allowed with d$"));
+        assert_eq!(editor.document.leaf_count(), 2);
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
+    }
+
+    #[test]
+    fn ビジュアルでも使わないカウントはエラーで選択を残す() {
+        let mut editor = two_lines();
+        feed(&mut editor, "v");
+        let selection = editor.selection().to_vec();
+        assert_eq!(selection.len(), 1);
+        feed(&mut editor, "3d");
+        assert_eq!(message(&editor), Some("count is not allowed with d"));
+        assert_eq!(editor.document.leaf_count(), 2);
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection(), selection.as_slice());
+
+        let mut editor = two_lines();
+        feed(&mut editor, "v");
+        let selection = editor.selection().to_vec();
+        assert_eq!(selection.len(), 1);
+        feed(&mut editor, "2al");
+        assert_eq!(message(&editor), Some("count is not allowed with al"));
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection(), selection.as_slice());
+    }
+
+    #[test]
+    fn カウントを使う操作は今までどおり動く() {
+        // 1dd
+        let mut editor = Editor::default();
+        draw_line(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "1dd");
+        assert_eq!(editor.document.leaf_count(), 0);
+
+        // 3>>
+        let mut editor = Editor::default();
+        for i in 0..4 {
+            draw_line(&mut editor, 96.0, 96.0 + 16.0 * i as f64);
+        }
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "3>>");
+        let ys: Vec<f64> = editor.document.objects().map(|o| o.anchor().y).collect();
+        assert_eq!(ys, vec![112.0, 128.0, 144.0, 96.0]);
+
+        // 3@a
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "qalq");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "3@a");
+        assert_eq!(editor.cursor(), Point::new(120.0, 96.0));
+
+        // d2ag
+        let mut editor = nested();
+        feed(&mut editor, "d2ag");
+        assert_eq!(editor.document.leaf_count(), 1);
+        assert_eq!(
+            editor.document.nth_leaf(0).unwrap().anchor(),
+            Point::new(96.0, 304.0)
+        );
+
+        // 3zi
+        let mut editor = Editor::default();
+        feed(&mut editor, "3zi");
+        assert!((editor.view.zoom() - 1.25_f64.powi(3)).abs() < 1e-9);
+
+        // 10G
+        let mut editor = editor_at(96.0, 304.0);
+        feed(&mut editor, "10G");
+        assert_eq!(editor.cursor(), Point::new(96.0, 80.0));
+
+        // 3dw
+        let mut editor = Editor::default();
+        for i in 0..4 {
+            draw_line(&mut editor, 96.0 + 200.0 * i as f64, 96.0);
+        }
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "3dw");
+        assert_eq!(editor.document.leaf_count(), 1);
+        assert_eq!(editor.document.nth_leaf(0).unwrap().anchor().x, 696.0);
+    }
+
+    #[test]
+    fn マクロの中の3xで再生が止まる() {
+        let mut editor = two_lines();
+        // 3x はエラー、続く x は実行されない。
+        editor
+            .macros
+            .registers
+            .insert('a', Key::parse_seq("3xx").unwrap());
+        feed(&mut editor, "@a");
+        assert_eq!(message(&editor), Some("count is not allowed with x"));
+        assert_eq!(editor.document.leaf_count(), 2, "後ろの x まで進まない");
+    }
+
+    #[test]
+    fn 録画は1qでも終わり半端な打鍵を残さない() {
+        let mut editor = two_lines();
+        feed(&mut editor, "qal1q");
+        assert_eq!(editor.recording_register(), None);
+        assert_eq!(editor.macros.registers[&'a'], Key::parse_seq("l").unwrap());
+    }
+
+    #[test]
+    fn 録画中のレジスタ名のqは記録する() {
+        let mut editor = two_lines();
+        feed(&mut editor, "qqlq");
+        feed(&mut editor, "qa@qq");
+        assert_eq!(editor.recording_register(), None);
+        assert_eq!(editor.macros.registers[&'a'], Key::parse_seq("@q").unwrap());
+    }
+
+    #[test]
+    fn 録画中の3qはqも記録して記録を続ける() {
+        let mut editor = two_lines();
+        feed(&mut editor, "qa");
+        feed(&mut editor, "3q");
+        assert_eq!(message(&editor), Some("count is not allowed with q"));
+        assert_eq!(editor.recording_register(), Some('a'), "録画は続く");
+        assert_eq!(editor.macros.buffer, Key::parse_seq("3q").unwrap());
+        feed(&mut editor, "q");
+        assert_eq!(editor.recording_register(), None);
+        assert_eq!(editor.macros.registers[&'a'], Key::parse_seq("3q").unwrap());
+        // 再生しても半端なカウントにならず、同じエラーで止まる。
+        feed(&mut editor, "@a");
+        assert_eq!(message(&editor), Some("count is not allowed with q"));
+        assert_eq!(editor.document.leaf_count(), 2);
     }
 }
