@@ -41,7 +41,9 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 | `src/safe_write.rs` | ファイルの保存。一時ファイルに書いてから置き換える (§9) |
 | `src/cmdline.rs` | コマンドラインの入力状態 — 履歴と補完 (§4.4) |
 | `src/view.rs` | ズームとパン。キャンバス座標と画面座標の対応 (§4.1 の `zz` `zi` `zo`) |
-| `src/editor/mod.rs` | エディタ状態と `Editor::run(Action)`。モードとその状態 (作図中の点列・選択集合・変形の量・コマンドラインの戻り先) は `ModeState` 1つにまとめてある。カーソル移動とビューもここ |
+| `src/editor/mod.rs` | エディタ状態と `Editor::run(Action)`。モードとその状態 (作図中の点列・選択集合・変形の量・コマンドラインの戻り先) は `ModeState` 1つにまとめてある。編集を履歴に積む入口 `Editor::commit`、カーソル移動、ビューもここ |
+| `src/editor/hint.rs` | ヒントジャンプ (§4.1 の `f` / `F`)。候補を集めて出し、選ばれたものへ移る |
+| `src/editor/jump.rs` | ジャンプリスト (§4.1 の `<C-o>` / `<C-i>`) |
 | `src/editor/selection.rs` | 対象の決め方 (§3.2)。カーソル直下・通過ルール・ビジュアルの選択集合と `TargetPolicy` |
 | `src/editor/edit.rs` | オペレータ・ペースト・`.`・マクロ・undo とレジスタ (§4.1) |
 | `src/editor/transform.rs` | 変形 (§4.1 の `m` `s` `r` `S` `R`)。プレビューの重ね描きと確定 |
@@ -111,7 +113,7 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
   同じように通過ルールが効く。選択もオペレータの目的語も同じ経路から決まる。
 - **ドキュメントを変える操作を足す** → 既存のオブジェクトの中身 (形・スタイル) を変えるだけなら、
   変える前と後の節 (`Node`。グループなら子ごと) を `CommandKind::Replace { before, after }` に入れて
-  `History::push` を呼ぶ。undo は前のスナップショットを書き戻すだけなので、逆操作は書かなくてよい。
+  `Editor::commit` を呼ぶ (1つだけなら `Editor::commit_replace`)。undo は前のスナップショットを書き戻すだけなので、逆操作は書かなくてよい。
   追加・削除・並び替え・キャンバスのように形の違う編集だけ `CommandKind` に variant を足して `apply` /
   `revert` を書く。追加と削除の居場所は「親の ID + 親の中の位置」(`Placement`)。足すときは
   `Document::append_placements` (今のレイヤーの末尾、キャンバス座標の節を内側へ移す)、消すときは
@@ -122,8 +124,8 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 - **グループを作る・ほどく** → `Document::grouping` / `Document::ungrouping` が居場所を作り、エディタは
   `Delete` と `Insert` を `CommandKind::Group` に包んで1回で積む (`Editor::group_objects`)。グループを対象に取る
   操作は `Document::outermost` で「グループとその中身」の重複を落としてから扱う。
-- **ヒントで指すものを増やす** → `hint.rs` の `HintTarget` に variant を足し、
-  `Editor::take_hint` に着地の仕方を書く。ラベルの振り方と入力は `HintState::labeled` が共通で持つ。
+- **ヒントで指すものを増やす** → `src/hint.rs` の `HintTarget` に variant を足し、
+  `Editor::take_hint` (`src/editor/hint.rs`) に着地の仕方を書く。ラベルの振り方と入力は `HintState::labeled` が共通で持つ。
   図形の注目点 (`F` の候補) を変えるなら `Object::snap_points`。
 - **文法の語を増やす** → `command.rs` に variant を足す。カウントを使うかを `uses_count` に書く (使わない語に付けるとパーサがエラーにする)。オペレータとモーションは
   型で分かれており、パーサ側の変更は不要。オペレータが量を持つなら (`>` `<` の段数)、

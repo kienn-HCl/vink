@@ -105,6 +105,11 @@ pub enum CommandKind {
 }
 
 impl CommandKind {
+    /// 続けて適用する編集を、1つの undo 単位にまとめる。
+    pub fn group(kinds: impl IntoIterator<Item = Self>) -> Self {
+        Self::Group(kinds.into_iter().map(Command::new).collect())
+    }
+
     /// 種類の名前 (§4.5 の `vink.history()` の `label`)。
     pub fn label(&self) -> &'static str {
         match self {

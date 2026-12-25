@@ -78,12 +78,7 @@ impl Editor {
 
     /// `v` / `<C-v>` — ビジュアルモードに入る。
     pub(super) fn start_visual(&mut self, kind: VisualKind) {
-        self.state = ModeState::Visual(VisualState {
-            kind,
-            selection: Vec::new(),
-            anchor: self.cursor,
-            trail: vec![self.cursor],
-        });
+        self.enter_visual(kind, Vec::new());
         if kind == VisualKind::Touch {
             // 押した時点でカーソル直下にあるものは選択に入る (§4.3)。
             self.extend_selection_along(&[self.cursor]);
@@ -171,25 +166,31 @@ impl Editor {
         }
     }
 
-    /// `gv` — 直前の選択を復元してビジュアルモードへ戻る (§4.3)。
-    pub(super) fn restore_selection(&mut self) -> RunResult {
-        // ドキュメントから消えたオブジェクトは復元しない。
-        let restored: Vec<ObjectId> = self
-            .last_selection
-            .iter()
-            .copied()
-            .filter(|&id| self.document.contains(id) && self.id_in_focus(id))
-            .collect();
-        if restored.is_empty() {
-            return Err("no previous selection".into());
-        }
-        // 選択を積み上げる側の状態で戻す。矩形選択はアンカーが失われているため。
+    /// カーソルの位置を基準に、`selection` を選んだ状態でビジュアルモードに入る。
+    fn enter_visual(&mut self, kind: VisualKind, selection: Vec<ObjectId>) {
         self.state = ModeState::Visual(VisualState {
-            kind: VisualKind::Touch,
-            selection: restored,
+            kind,
+            selection,
             anchor: self.cursor,
             trail: vec![self.cursor],
         });
+    }
+
+    /// `gv` — 直前の選択を復元してビジュアルモードへ戻る (§4.3)。
+    pub(super) fn restore_selection(&mut self) -> RunResult {
+        let stored = self.last_selection.clone();
+        self.reselect(stored, "no previous selection".into())
+    }
+
+    /// 控えてあった選択でビジュアルモードへ入る。ドキュメントから消えたものと、`:set focus` の
+    /// あいだに今のレイヤーの外にあるものは落とし、何も残らなければ `none` のエラー。
+    fn reselect(&mut self, mut stored: Vec<ObjectId>, none: Error) -> RunResult {
+        stored.retain(|&id| self.document.contains(id) && self.id_in_focus(id));
+        if stored.is_empty() {
+            return Err(none);
+        }
+        // 選択を積み上げる側の状態で戻す。矩形選択はアンカーが失われているため。
+        self.enter_visual(VisualKind::Touch, stored);
         DONE
     }
 
@@ -531,21 +532,8 @@ impl Editor {
         let Some(stored) = self.named_selections.get(&register) else {
             return Err(format!("no selection in \"{register}\"").into());
         };
-        let restored: Vec<ObjectId> = stored
-            .iter()
-            .copied()
-            .filter(|&id| self.document.contains(id) && self.id_in_focus(id))
-            .collect();
-        if restored.is_empty() {
-            return Err(format!("selection \"{register}\" is gone").into());
-        }
-        self.state = ModeState::Visual(VisualState {
-            kind: VisualKind::Touch,
-            selection: restored,
-            anchor: self.cursor,
-            trail: vec![self.cursor],
-        });
-        DONE
+        let stored = stored.clone();
+        self.reselect(stored, format!("selection \"{register}\" is gone").into())
     }
 
     /// 操作が宣言した決め方で対象を求める (§3.2)。見つからなければエラー。

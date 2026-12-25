@@ -267,13 +267,10 @@ impl Editor {
         // プレビューは描画用なので使わず、いまの量から作り直す。`:move` のように
         // 量を直接書き込んで確定する経路はプレビューを通らない。
         let after = pending.transformed();
-        self.history.push(
-            EditCommand::new(CommandKind::Replace {
-                before: pending.originals,
-                after,
-            }),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Replace {
+            before: pending.originals,
+            after,
+        });
     }
 
     /// 描画する葉を z順に並べたもの。キャンバス座標への変換が付いてくる。

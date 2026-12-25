@@ -1,10 +1,10 @@
 //! 図形と文字のコマンド (§4.4): `:fill` `:stroke` `:text` `:font`、数値指定の変形。
 
 use super::value::{bad_color, no_font, parse_paint, parse_pair, parse_positive};
-use crate::document::{Node, Shape, StylePatch, Text};
+use crate::document::{Node, Object, Shape, StylePatch, Text};
 use crate::editor::popup::{PickerAction, StyleField, current_color, default_palette};
 use crate::editor::{Action, DONE, Editor, Error, RunResult, TargetPolicy};
-use crate::history::{Command as EditCommand, CommandKind};
+use crate::history::CommandKind;
 use crate::input::{TransformAmount, TransformVerb};
 use crate::text;
 
@@ -40,29 +40,16 @@ impl Editor {
     ///
     /// 対象に文字が1つも無ければエラー。文字以外は黙って飛ばす (グループを指せば中の文字だけに効く)。
     fn retext(&mut self, change: impl Fn(&mut Text)) -> RunResult {
-        let targets = self.resolve(TargetPolicy::Implicit)?;
-        let targets = self.document.outermost(&targets);
-        let before: Vec<Node> = targets
-            .iter()
-            .filter_map(|&id| self.document.node(id).cloned())
-            .collect();
         let mut found = false;
         let mut changed = false;
-        let after: Vec<Node> = before
-            .iter()
-            .map(|node| {
-                let mut node = node.clone();
-                node.for_each_object(&mut |object| {
-                    if let Shape::Text(text) = &mut object.shape {
-                        found = true;
-                        let old = text.clone();
-                        change(text);
-                        changed |= *text != old;
-                    }
-                });
-                node
-            })
-            .collect();
+        let edit = self.edited_targets(|object| {
+            if let Shape::Text(text) = &mut object.shape {
+                found = true;
+                let old = text.clone();
+                change(text);
+                changed |= *text != old;
+            }
+        })?;
         if !found {
             return Err("no text in the target".into());
         }
@@ -70,11 +57,26 @@ impl Editor {
         if !changed {
             return DONE;
         }
-        self.history.push(
-            EditCommand::new(CommandKind::Replace { before, after }),
-            &mut self.document,
-        );
+        self.commit(edit);
         DONE
+    }
+
+    /// 暗黙の対象 (§3.2) のオブジェクトを `change` で書き換えたときの編集。まだ積まない。
+    ///
+    /// グループを指していれば、中のオブジェクトすべてに当てる。対象が無ければエラー。
+    fn edited_targets(&self, mut change: impl FnMut(&mut Object)) -> Result<CommandKind, Error> {
+        let targets = self.resolve(TargetPolicy::Implicit)?;
+        let before: Vec<Node> = self
+            .document
+            .outermost(&targets)
+            .into_iter()
+            .filter_map(|id| self.document.node(id).cloned())
+            .collect();
+        let mut after = before.clone();
+        for node in &mut after {
+            node.for_each_object(&mut change);
+        }
+        Ok(CommandKind::Replace { before, after })
     }
 
     /// `:fill #RRGGBB` / `:fill none` — 対象の塗り (§4.4)。引数を省くと色選択を開く。
@@ -133,35 +135,18 @@ impl Editor {
     /// 落ちない — 描いた直後はカーソルが図形の上にあるので、ペンのつもりで
     /// 描いたばかりの図形を塗り替えてしまう (§9)。ペンは `:set` で変える。
     fn restyle(&mut self, patch: StylePatch) -> RunResult {
-        let targets = self.resolve(TargetPolicy::Implicit)?;
-        // グループを指していれば、中のオブジェクトすべてに当てる。
-        let targets = self.document.outermost(&targets);
-        let before: Vec<Node> = targets
-            .iter()
-            .filter_map(|&id| self.document.node(id).cloned())
-            .collect();
         let mut changed = false;
-        let after: Vec<Node> = before
-            .iter()
-            .map(|node| {
-                let mut node = node.clone();
-                node.for_each_object(&mut |object| {
-                    let style = patch.apply(object.style);
-                    changed |= style != object.style;
-                    object.style = style;
-                });
-                node
-            })
-            .collect();
+        let edit = self.edited_targets(|object| {
+            let style = patch.apply(object.style);
+            changed |= style != object.style;
+            object.style = style;
+        })?;
         self.consume_selection();
         // 何も変わらないなら履歴に積まない。積むと未保存扱いになる (§9)。
         if !changed {
             return DONE;
         }
-        self.history.push(
-            EditCommand::new(CommandKind::Replace { before, after }),
-            &mut self.document,
-        );
+        self.commit(edit);
         DONE
     }
 

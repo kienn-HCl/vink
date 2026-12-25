@@ -367,14 +367,11 @@ impl Editor {
         let undo_mark = self.history.mark();
         self.consume_selection();
         // 消した図形の入っていたグループは、空になってもここでは消さない (描いたものを戻す先)。
-        self.history.push(
-            EditCommand::new(CommandKind::Delete(vec![Placement {
-                parent,
-                index,
-                node,
-            }])),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Delete(vec![Placement {
+            parent,
+            index,
+            node,
+        }]));
         self.cursor = start;
         let mut draw = DrawState::new(start, undo_mark);
         draw.replace = Some(Replacement {
@@ -478,10 +475,7 @@ impl Editor {
         }
         if std::mem::take(&mut draw.open_layer) {
             let placement = self.document.new_layer_placement();
-            self.history.push(
-                EditCommand::new(CommandKind::Insert(vec![placement])),
-                &mut self.document,
-            );
+            self.commit(CommandKind::Insert(vec![placement]));
         }
         let style = draw.pen(self.default_style);
         let nodes: Vec<Node> = shapes
@@ -512,10 +506,7 @@ impl Editor {
             }
             _ => self.document.append_placements(nodes),
         };
-        self.history.push(
-            EditCommand::new(CommandKind::Insert(placements)),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Insert(placements));
         ids
     }
 
@@ -531,14 +522,8 @@ impl Editor {
         };
         let local: Vec<Point> = points.iter().map(|point| leaf.to_local(*point)).collect();
         append_segments(path, &local, steps, None);
-        let before = vec![Node::Object(leaf.object.clone())];
-        self.history.push(
-            EditCommand::new(CommandKind::Replace {
-                before,
-                after: vec![Node::Object(object)],
-            }),
-            &mut self.document,
-        );
+        let before = leaf.object.clone();
+        self.commit_replace(before, object);
     }
 
     /// `ESC` — 確定してノーマルモードへ戻る。未確定の候補は破棄する。

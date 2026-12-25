@@ -1,6 +1,7 @@
 //! ヒントジャンプ (§4.1): `f`、`F`、オペレータの後ろの `f`。
 
 use super::*;
+use crate::hint::HintTarget;
 
 #[test]
 fn fでオブジェクトへ飛ぶ() {

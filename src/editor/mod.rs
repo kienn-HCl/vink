@@ -9,7 +9,7 @@ use kurbo::{Affine, BezPath, Ellipse, Line, Point, Rect, Size, Vec2};
 
 use crate::cmdline::CommandLine;
 use crate::document::{Document, Leaves, Node, ObjectId, Reposition, Shape, Style};
-use crate::hint::{HintOutcome, HintState, HintTarget};
+use crate::hint::HintState;
 use crate::history::{Command as EditCommand, CommandKind, History};
 use crate::input::key::{Key, KeyCode};
 use crate::input::{
@@ -22,6 +22,8 @@ use crate::view::View;
 mod draw;
 mod edit;
 mod ex;
+mod hint;
+mod jump;
 mod points;
 mod popup;
 mod script;
@@ -32,6 +34,7 @@ mod typing;
 
 use draw::DrawState;
 use edit::{Macros, Register};
+use jump::JumpList;
 use points::PointEditState;
 pub(crate) use popup::{DrawCommand, Popup};
 use selection::{TargetPolicy, VisualKind, VisualState};
@@ -50,60 +53,9 @@ pub const DEFAULT_GRID: f64 = 8.0;
 /// 1 が元の濃さで、0 が紙の色に埋もれて見えない状態。
 pub const DEFAULT_BACKGROUND_OPACITY: f32 = 0.5;
 
-/// ジャンプリストに残す位置の数 (§4.1)。vim の `'jumplist'` と同じ 100。
-const JUMP_LIST_LIMIT: usize = 100;
-
-/// 大きく飛んだ位置の履歴 (§4.1 の `<C-o>` / `<C-i>`)。
-///
-/// vim のジャンプリストと同じ形。`index` は次に `<C-o>` で戻る位置の1つ後ろを指し、
-/// `entries.len()` に等しいとき「履歴の末尾にいる」を表す。
-#[derive(Debug, Default)]
-struct JumpList {
-    entries: Vec<Point>,
-    index: usize,
-}
-
-impl JumpList {
-    /// 飛ぶ直前の位置を積む。以降の「戻る先」は捨てる。
-    fn record(&mut self, from: Point) {
-        self.entries.truncate(self.index);
-        // 同じ場所を続けて積んでも `<C-o>` が空振りするだけなので省く。
-        if self.entries.last() != Some(&from) {
-            self.entries.push(from);
-            if self.entries.len() > JUMP_LIST_LIMIT {
-                self.entries.remove(0);
-            }
-        }
-        self.index = self.entries.len();
-    }
-
-    /// `<C-o>` — 1つ古い位置。`current` は今のカーソル。
-    fn back(&mut self, current: Point) -> Option<Point> {
-        if self.index == 0 {
-            return None;
-        }
-        // 末尾から戻るときは今の位置も積んでおく。これがないと `<C-i>` で帰れない。
-        if self.index == self.entries.len() {
-            self.entries.push(current);
-        }
-        self.index -= 1;
-        self.entries.get(self.index).copied()
-    }
-
-    /// `<C-i>` — 1つ新しい位置。
-    fn forward(&mut self) -> Option<Point> {
-        if self.index + 1 >= self.entries.len() {
-            return None;
-        }
-        self.index += 1;
-        self.entries.get(self.index).copied()
-    }
-}
-
 /// ステータスラインに出す一時的な通知。
 ///
-/// 本文を英字に限っているのは、同梱フォント (DejaVu Sans Mono) に CJK が
-/// 入っていないため。日本語を出すには別のフォント調達が要る (§9)。
+/// vink 自身の文は英語で書く。ファイル名など、利用者の書いた文字列はそのまま混ざる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub text: String,
@@ -176,7 +128,7 @@ enum CommandReturn {
 
 /// 操作が失敗した理由。ステータスラインにエラーとして出す (§6)。
 ///
-/// 本文は英字に限る ([`Message`] と同じ理由)。
+/// 文の書き方は [`Message`] と同じ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(String);
 
@@ -746,7 +698,7 @@ impl Editor {
             SimpleAction::Repeat => return self.repeat_last_edit(),
             // 制御点の編集中の `f` は、編集しているパスの点にラベルを振り直す。
             SimpleAction::Hint if self.mode() == Mode::Points => return self.label_points(),
-            SimpleAction::Hint => return self.start_hint(),
+            SimpleAction::Hint => return self.start_hint(None),
             SimpleAction::EditPoints => return self.start_point_edit(),
             SimpleAction::ToggleCorner => return self.toggle_corner(),
             SimpleAction::FinishPointEdit => self.finish_point_edit(),
@@ -761,155 +713,19 @@ impl Editor {
         DONE
     }
 
-    // --- ヒントジャンプ (§4.1 の `f` `F`) ---
-
-    /// 表示中のヒント。描画に使う。
-    pub fn hints(&self) -> Option<&HintState> {
-        match &self.pending {
-            Some(PendingInput::Hint { state, .. }) => Some(state),
-            _ => None,
-        }
+    /// 編集を1つ、履歴に積みながらドキュメントへ適用する (§3.1)。undo で戻す編集はすべて
+    /// ここを通す。
+    fn commit(&mut self, kind: CommandKind) {
+        self.history
+            .push(EditCommand::new(kind), &mut self.document);
     }
 
-    /// `f` — オブジェクトへのヒントジャンプ。
-    ///
-    /// グリッド交点は対象にしない。規則的に並んでいるので、相対目盛りを見て
-    /// `15j` のように数えて動けば足りる (§9)。
-    fn start_hint(&mut self) -> RunResult {
-        let objects: Vec<(Point, HintTarget)> = self
-            .document
-            .leaves()
-            .map(|leaf| (leaf.anchor(), HintTarget::Object(leaf.id())))
-            .collect();
-        if objects.is_empty() {
-            return Err("no objects to jump to".into());
-        }
-        self.pending = Some(PendingInput::Hint {
-            state: HintState::labeled(objects),
-            operator: None,
+    /// 節 (オブジェクトかグループ) 1つの中身を差し替える。
+    fn commit_replace(&mut self, before: impl Into<Node>, after: impl Into<Node>) {
+        self.commit(CommandKind::Replace {
+            before: vec![before.into()],
+            after: vec![after.into()],
         });
-        DONE
-    }
-
-    /// オペレータの目的語としての `f` — ラベルで選んだ1つにオペレータを実行する (§4.1)。
-    ///
-    /// ラベルを振るのは操作の対象に取れる葉だけ。`:set focus` のあいだは今のレイヤーの
-    /// 図形だけになる。途中の図形は巻き込まない (§9)。
-    pub(super) fn start_operator_hint(&mut self, operator: Operator) -> RunResult {
-        let objects: Vec<(Point, HintTarget)> = self
-            .document
-            .leaves()
-            .filter(|leaf| self.in_focus(leaf))
-            .map(|leaf| (leaf.anchor(), HintTarget::Object(leaf.id())))
-            .collect();
-        if objects.is_empty() {
-            return Err("no objects to jump to".into());
-        }
-        self.pending = Some(PendingInput::Hint {
-            state: HintState::labeled(objects),
-            operator: Some(operator),
-        });
-        DONE
-    }
-
-    /// `F` — カーソル直下のオブジェクトの注目点へのヒントジャンプ (§4.1)。
-    ///
-    /// 小文字の `f` がオブジェクトのあいだを飛ぶのに対し、オブジェクトの中を飛ぶ。
-    /// 図形どうしを角や端点や中心で繋ぐための道具で、ドローモードでも効く。
-    /// 注目点の種類は図形ごとに決まる ([`Object::snap_points`])。
-    fn start_point_hint(&mut self) -> RunResult {
-        let id = self.resolve(TargetPolicy::UnderCursor)?[0];
-        let points: Vec<(Point, HintTarget)> = self
-            .document
-            .leaf(id)
-            .map(|leaf| leaf.snap_points())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|point| (point, HintTarget::Point(point)))
-            .collect();
-        if points.is_empty() {
-            return Err("no points to jump to".into());
-        }
-        // ラベルはカーソルの所の図形に付く。画面が離れていたら、出す前に戻す (§6)。
-        self.follow_cursor();
-        self.pending = Some(PendingInput::Hint {
-            state: HintState::labeled(points),
-            operator: None,
-        });
-        DONE
-    }
-
-    /// ヒント表示中の打鍵。ラベルの入力として扱う。
-    ///
-    /// 呼ばれた時点でヒントは入力待ちから外してある。続きを待つときだけ戻す。
-    fn feed_hint(
-        &mut self,
-        mut state: HintState,
-        operator: Option<Operator>,
-        key: Key,
-    ) -> RunResult {
-        // ESC でヒントを取り消す。ラベルにならない打鍵も同じ。
-        if key.code == KeyCode::Esc && !key.ctrl {
-            return DONE;
-        }
-        let Some(c) = key.label_char() else {
-            return DONE;
-        };
-        match state.feed(c) {
-            HintOutcome::Pending => {
-                self.pending = Some(PendingInput::Hint { state, operator });
-            }
-            HintOutcome::NoMatch => return Err("no such hint".into()),
-            HintOutcome::Chosen(target) => match operator {
-                // オペレータの目的語は選んだ1つだけ。カーソルは動かさず、`.` には
-                // カーソル直下への操作として覚える (§4.1、§9)。
-                Some(operator) => {
-                    let HintTarget::Object(id) = target else {
-                        unreachable!("オペレータのヒントはオブジェクトだけを指す");
-                    };
-                    return self.apply_operator_to(operator, &[id], 1, Target::Implicit);
-                }
-                None => self.take_hint(target),
-            },
-        }
-        DONE
-    }
-
-    /// 選ばれたものへ移る。
-    ///
-    /// `f` で選んだオブジェクトは、ビジュアルモードでは選択への個別追加になる (§4.3)。
-    /// `F` で選んだ点へはどのモードでも飛ぶ。ビジュアルでは動いた経路が普通の
-    /// モーションと同じく選択に効く。
-    fn take_hint(&mut self, target: HintTarget) {
-        let to = match target {
-            HintTarget::Object(id) => {
-                if let Some(visual) = self.visual_mut() {
-                    if !visual.selection.contains(&id) {
-                        visual.selection.push(id);
-                    }
-                    return;
-                }
-                let Some(anchor) = self.document.leaf(id).map(|leaf| leaf.anchor()) else {
-                    return;
-                };
-                anchor
-            }
-            HintTarget::Point(point) => point,
-            HintTarget::PathPoint(index) => {
-                self.grab_point(index);
-                return;
-            }
-        };
-        // 跳躍の着地は丸めない (§3.2)。格子から外れた角や中点にもぴったり載る。
-        let to = self.clamp_to_canvas(to);
-        if self.mode() == Mode::Visual {
-            self.extend_selection_along(&[to]);
-        }
-        // ヒントは画面の端から端まで飛ぶので、モーション以上に戻りたくなる (§4.1)。
-        if to != self.cursor {
-            self.jumps.record(self.cursor);
-        }
-        self.cursor = to;
     }
 
     // --- カーソル移動 (§3.2, §3.3) ---
@@ -930,28 +746,6 @@ impl Editor {
             }
             self.cursor = last;
         }
-    }
-
-    /// `<C-o>` / `<C-i>` — ジャンプリストを辿る (§4.1)。
-    fn jump_history(&mut self, direction: JumpDirection, count: u32) -> RunResult {
-        let mut moved = false;
-        for _ in 0..count.max(1) {
-            let next = match direction {
-                JumpDirection::Back => self.jumps.back(self.cursor),
-                JumpDirection::Forward => self.jumps.forward(),
-            };
-            let Some(to) = next else { break };
-            self.cursor = self.clamp_to_canvas(to);
-            moved = true;
-        }
-        if !moved {
-            return Err(match direction {
-                JumpDirection::Back => "at the oldest jump",
-                JumpDirection::Forward => "at the newest jump",
-            }
-            .into());
-        }
-        DONE
     }
 
     // --- ビュー (§4.1 の `zz` `zi` `zo`) ---

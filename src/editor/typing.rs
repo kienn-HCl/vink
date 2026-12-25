@@ -156,10 +156,7 @@ impl Editor {
         ));
         let object = self.document.new_object(shape, self.text_pen());
         let placements = self.document.append_placements(vec![Node::Object(object)]);
-        self.history.push(
-            EditCommand::new(CommandKind::Insert(placements)),
-            &mut self.document,
-        );
+        self.commit(CommandKind::Insert(placements));
     }
 
     /// `t` — カーソルの位置から新しい文字を打ち始める。
@@ -303,13 +300,7 @@ impl Editor {
                 text.content.clone_from(&content);
             }
         });
-        self.history.push(
-            EditCommand::new(CommandKind::Replace {
-                before: vec![before],
-                after: vec![after],
-            }),
-            &mut self.document,
-        );
+        self.commit_replace(before, after);
     }
 
     /// 打っている途中の文字の見た目。文字を打つモードでなければ `None`。
