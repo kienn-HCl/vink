@@ -223,7 +223,7 @@ const BACKGROUND_ATTRS: &str = " data-vink=\"background\" opacity=\"0.5\"";
 
 /// SVG 文書としてファイルに書き出す。
 pub fn write_file(document: &Document, path: &Path) -> io::Result<()> {
-    std::fs::write(path, to_svg(document))
+    crate::safe_write::write(path, to_svg(document).as_bytes())
 }
 
 /// SVG ファイルを読み込む (§4.4 の `:e`)。
