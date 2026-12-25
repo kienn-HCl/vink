@@ -202,7 +202,7 @@ nix develop -c tools/drive.sh out i 6l @space R 5l3j @space @Escape
   なければデスクトップの niri (`niri msg`)。他のコンポジタなら `drive.sh` 冒頭の関数群を足す。
 - `wtype` を起動するたびに sway では最初の1打鍵が落ちるので、毎回先頭で Shift を空打ちしている。
 
-書き出した SVG を確かめるほうが確実な場面も多い。`:w /tmp/x.svg` して中身を読む。
+書き出した SVG を確かめるほうが確実な場面も多い。`:w! /tmp/x.svg` して中身を読む。
 `:enew!` して `:e` で開き直し、`:w` した結果と差分を取れば往復も確かめられる。
 
 #### 画面の無いマシンで (ヘッドレス)
