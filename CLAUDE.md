@@ -52,6 +52,7 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 | `src/editor/segment.rs` | `~` (§4.1、M14)。区間の直線と曲線の切り替え |
 | `src/editor/typing.rs` | テキストモード (§4.6、M13) の打っている途中の文字と確定、既にある文字の書き換え (`a` `c`)、文字のペン |
 | `src/editor/popup.rs` | ポップアップと色選択 (§4.5、§6、M15)。Lua の描画コマンドの列、組み込みの色選択の窓、`vink.popup` `vink.pick_color` の本体 |
+| `src/editor/lua_value.rs` | ポップアップと色選択に渡された Lua の表の読み取り (数・色・関数・キー・描画コマンド) |
 | `src/editor/ex/` | `:` コマンド (§4.4)。`mod.rs` が登録表 `EX_COMMANDS` と行の入力・実行、`set.rs` が `:set` の設定の登録表、ほかは処理 (`file.rs` `canvas.rs` `object.rs` `layer.rs`)、`value.rs` が引数の読み方 |
 | `src/editor/script.rs` | 設定ファイルと拡張 (§4.5)。Lua の状態 `Script`、`vink.*` の本体、ユーザー定義コマンドの実行、`:source` |
 | `src/editor/tests/` | エディタのテスト。打鍵を流して振る舞いを確かめる。機能ごとにファイルを分け、共通の部品は `mod.rs` |
