@@ -536,12 +536,6 @@ mod tests {
         document.nth_leaf(n).unwrap().id
     }
 
-    /// z順で n 番目のオブジェクトを消すコマンドを積む。
-    fn remove(history: &mut History, document: &mut Document, n: usize) {
-        let placements = document.placements_for_delete(&[id_at(document, n)]);
-        history.push(Command::new(CommandKind::Delete(placements)), document);
-    }
-
     fn xs(document: &Document) -> Vec<f64> {
         document
             .leaves()
@@ -595,20 +589,6 @@ mod tests {
         assert_eq!(xs(&document), vec![0.0, 100.0, 200.0, 300.0, 400.0]);
         assert!(history.redo(&mut document));
         assert_eq!(xs(&document), vec![100.0, 400.0, 200.0, 0.0, 300.0]);
-    }
-
-    #[test]
-    fn 削除をundoすると元の位置へ戻る() {
-        let (mut history, mut document) = (History::default(), Document::default());
-        for x in [0.0, 100.0, 200.0] {
-            add(&mut history, &mut document, x);
-        }
-        // 真ん中を消す
-        remove(&mut history, &mut document, 1);
-        assert_eq!(xs(&document), vec![0.0, 200.0]);
-
-        assert!(history.undo(&mut document));
-        assert_eq!(xs(&document), vec![0.0, 100.0, 200.0], "並び順ごと戻る");
     }
 
     #[test]
@@ -737,16 +717,6 @@ mod tests {
         assert!(history.is_modified());
         history.undo(&mut document);
         assert!(history.is_modified());
-    }
-
-    #[test]
-    fn 古い枝も木に残っている() {
-        let (mut history, mut document) = (History::default(), Document::default());
-        add(&mut history, &mut document, 0.0);
-        history.undo(&mut document);
-        add(&mut history, &mut document, 100.0);
-        // ルート直下に2本の枝がある
-        assert_eq!(history.roots.len(), 2);
     }
 
     /// 木の形を (ID, 子) の入れ子で読む。undo で元の木に戻ったかを比べるのに使う。

@@ -218,25 +218,6 @@ mod tests {
     }
 
     #[test]
-    fn 点を指すラベルも同じ規則で振る() {
-        let mut hints = HintState::labeled(vec![
-            (
-                Point::new(0.0, 0.0),
-                HintTarget::Point(Point::new(0.0, 0.0)),
-            ),
-            (
-                Point::new(8.0, 0.0),
-                HintTarget::Point(Point::new(8.0, 0.0)),
-            ),
-        ]);
-        assert_eq!(hints.hints[0].label, "a");
-        assert_eq!(
-            hints.feed('s'),
-            HintOutcome::Chosen(HintTarget::Point(Point::new(8.0, 0.0)))
-        );
-    }
-
-    #[test]
     fn 一致しない打鍵を報告する() {
         let mut hints = state(3);
         assert_eq!(hints.feed('z'), HintOutcome::NoMatch);

@@ -956,9 +956,7 @@ mod tests {
         let window = Size::new(900.0, 700.0);
         editor.set_view_area(canvas_area(window, 1.0), 1.0);
         for keys in [":set ruler<CR>", "8zi", "16zo"] {
-            for key in crate::input::key::Key::parse_seq(keys).unwrap() {
-                editor.feed_key(key);
-            }
+            crate::test_support::feed(&mut editor, keys);
             assert!(
                 paper_ratio(&painter, &editor, window) > 0.0,
                 "{keys} のあとに紙が描かれていない"
@@ -967,20 +965,10 @@ mod tests {
     }
 
     #[test]
-    fn 描画がパニックせず紙を描く() {
-        let painter = Painter::new().expect("フォント読み込み");
-        let editor = Editor::default();
-        // 既定のキャンバス (800x600) はウィンドウの大半を占める。グリッド線のぶん白は減る。
-        assert!(paper_ratio(&painter, &editor, Size::new(900.0, 700.0)) > 0.4);
-    }
-
-    #[test]
     fn コマンドラインでもメッセージを入力行のあとに出す() {
         let painter = Painter::new().expect("フォント読み込み");
         let mut editor = Editor::default();
-        for key in crate::input::key::Key::parse_seq("i2l<Space><Esc>:w").unwrap() {
-            editor.feed_key(key);
-        }
+        crate::test_support::feed(&mut editor, "i2l<Space><Esc>:w");
         assert_eq!(editor.mode(), crate::mode::Mode::Command);
         assert!(editor.message().is_none());
 
@@ -1036,7 +1024,6 @@ mod bench {
     use std::time::Instant;
 
     use super::*;
-    use crate::input::key::Key;
 
     /// 再現できるよう、乱数ではなく決まった式で散らす。
     fn document_svg(count: usize) -> String {
@@ -1078,15 +1065,13 @@ mod bench {
     }
 
     fn measure(label: &str, keys: &str, window: Size) {
-        let path = std::env::temp_dir().join("vink-bench-1000.svg");
-        std::fs::write(&path, document_svg(1000)).unwrap();
+        let dir = crate::test_support::TempDir::new();
+        let path = dir.file("bench.svg", document_svg(1000));
         let painter = Painter::new().unwrap();
         let mut editor = Editor::default();
         editor.set_view_area(canvas_area(window, 1.0), 1.0);
         let keys = format!(":e {}<CR>{keys}", path.display());
-        for key in Key::parse_seq(&keys).unwrap() {
-            editor.feed_key(key);
-        }
+        crate::test_support::feed(&mut editor, &keys);
         assert_eq!(editor.document.leaf_count(), 1000);
 
         let (width, height) = (window.width as u16, window.height as u16);

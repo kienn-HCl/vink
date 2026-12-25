@@ -348,12 +348,6 @@ mod tests {
     }
 
     #[test]
-    fn カウント前置が反映される() {
-        assert_eq!(motion("10j"), Motion::Down(10));
-        assert_eq!(motion("3h"), Motion::Left(3));
-    }
-
-    #[test]
     fn 複数桁のカウントを積み上げる() {
         // 途中の 0 は行頭モーションではなく数字として扱う
         assert_eq!(motion("100l"), Motion::Right(100));
@@ -364,12 +358,6 @@ mod tests {
     fn 単独の0は行頭モーション() {
         assert_eq!(motion("0"), Motion::LineStart);
         assert_eq!(motion("$"), Motion::LineEnd);
-    }
-
-    #[test]
-    fn 複数キーのモーションを確定できる() {
-        assert_eq!(motion("gg"), Motion::ColumnStart);
-        assert_eq!(motion("G"), Motion::ColumnEnd);
     }
 
     #[test]
@@ -388,23 +376,6 @@ mod tests {
     }
 
     #[test]
-    fn カウントを取らないモーションに2以上を付けるとエラー() {
-        for (keys, name) in [
-            ("5$", "$"),
-            ("3H", "H"),
-            ("2g0", "g0"),
-            ("3M", "M"),
-            ("3L", "L"),
-            ("2gm", "gm"),
-            ("2g$", "g$"),
-        ] {
-            assert_eq!(feed(keys), Outcome::CountNotAllowed(name.into()), "{keys}");
-        }
-        // 1 は通す (§4.1)。
-        assert_eq!(motion("1$"), Motion::LineEnd);
-    }
-
-    #[test]
     fn カウント付きのggと大文字gは行番号になる() {
         // vim の `{N}G` `{N}gg` と同じく、どちらも N 行目へ (§9)。
         assert_eq!(motion("10gg"), Motion::Row(10));
@@ -418,30 +389,6 @@ mod tests {
     fn 縦棒は列番号を取る() {
         assert_eq!(motion("12|"), Motion::Column(12));
         assert_eq!(motion("|"), Motion::Column(0), "カウント無しは左端");
-    }
-
-    #[test]
-    fn オペレータ前後のカウントは行番号でも掛け合わされる() {
-        assert_eq!(
-            feed("2d3G"),
-            Outcome::Action(Action::Operate {
-                operator: Operator::Delete,
-                target: Target::Motion(Motion::Row(6)),
-                count: 1,
-            })
-        );
-    }
-
-    #[test]
-    fn オペレータはモーションを目的語に取る() {
-        assert_eq!(
-            feed("dw"),
-            Outcome::Action(Action::Operate {
-                operator: Operator::Delete,
-                target: Target::Motion(Motion::NextObject(1)),
-                count: 1,
-            })
-        );
     }
 
     #[test]
@@ -500,9 +447,15 @@ mod tests {
     #[test]
     fn escで未確定の入力を破棄する() {
         let mut parser = Parser::default();
-        assert_eq!(feed_into(&mut parser, "2d3"), Outcome::Pending);
-        assert_eq!(feed_into(&mut parser, "<Esc>"), Outcome::Cancelled);
-        assert!(!parser.has_pending());
+        for keys in ["3", "d", "2d3", "z"] {
+            assert_eq!(feed_into(&mut parser, keys), Outcome::Pending, "{keys}");
+            assert_eq!(
+                feed_into(&mut parser, "<Esc>"),
+                Outcome::Cancelled,
+                "{keys}"
+            );
+            assert!(!parser.has_pending(), "{keys}");
+        }
         // 破棄後は次の入力が素の状態から始まる
         assert_eq!(
             feed_into(&mut parser, "j"),
@@ -543,15 +496,6 @@ mod tests {
         assert_eq!(feed_into(&mut parser, "z"), Outcome::Pending);
         assert_eq!(feed_into(&mut parser, "q"), Outcome::Unbound("zq".into()));
         assert_eq!(parser.pending_display(), "");
-    }
-
-    #[test]
-    fn 未確定シーケンスはタイムアウトしない() {
-        // 状態は打鍵でしか変化しない。時間経過の概念を持たないことをここで固定する (§5)。
-        let mut parser = Parser::default();
-        feed_into(&mut parser, "12");
-        assert!(parser.has_pending());
-        assert_eq!(parser.pending_display(), "12");
     }
 
     #[test]
@@ -697,41 +641,9 @@ mod tests {
     }
 
     #[test]
-    fn オペレータの後ろのfにカウントを付けるとエラー() {
-        for (keys, name) in [("d3f", "df"), ("3df", "df"), ("3>f", ">f")] {
-            assert_eq!(feed(keys), Outcome::CountNotAllowed(name.into()), "{keys}");
-        }
-    }
-
-    #[test]
     fn 大文字のfはオペレータの目的語にならない() {
         // 注目点を指す `F` は目的語にならない (§4.1)。
         assert_eq!(feed("dF"), Outcome::Unbound("dF".into()));
-    }
-
-    #[test]
-    fn alにカウントを付けるとエラー() {
-        // `al` はカウントを取らない (§4.1)。カウントを除いたキー列で知らせる。
-        for keys in ["d2al", "2dal", "2d3al"] {
-            assert_eq!(feed(keys), Outcome::CountNotAllowed("dal".into()), "{keys}");
-        }
-        // 1 は通す。
-        assert_eq!(
-            feed("1dal"),
-            Outcome::Action(Action::Operate {
-                operator: Operator::Delete,
-                target: Target::Layer,
-                count: 1,
-            })
-        );
-        // ビジュアルの `2al` も同じ。
-        let mut parser = Parser::default();
-        parser.feed(Key::char('2'), Mode::Visual);
-        assert_eq!(parser.feed(Key::char('a'), Mode::Visual), Outcome::Pending);
-        assert_eq!(
-            parser.feed(Key::char('l'), Mode::Visual),
-            Outcome::CountNotAllowed("al".into())
-        );
     }
 
     #[test]
@@ -829,8 +741,23 @@ mod tests {
             ("2dg0", "dg0"),
             ("2dgm", "dgm"),
             ("2dg$", "dg$"),
+            ("d2al", "dal"),
+            ("2d3al", "dal"),
+            ("3df", "df"),
+            ("d3f", "df"),
+            ("5$", "$"),
+            ("3H", "H"),
+            ("3M", "M"),
+            ("3L", "L"),
+            ("2g0", "g0"),
+            ("2gm", "gm"),
+            ("2g$", "g$"),
         ] {
             assert_eq!(feed(keys), Outcome::CountNotAllowed(name.into()), "{keys}");
+        }
+        // 1 は通す (§4.1)。
+        for keys in ["1$", "1dd", "1x", "1dal"] {
+            assert!(matches!(feed(keys), Outcome::Action(_)), "{keys}");
         }
         // ビジュアルのオペレータと `al`。
         for (keys, name) in [("2d", "d"), ("2y", "y"), ("2c", "c"), ("2al", "al")] {

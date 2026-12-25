@@ -23,6 +23,8 @@ mod pointer;
 mod render;
 mod safe_write;
 mod svg;
+#[cfg(test)]
+mod test_support;
 mod text;
 mod view;
 

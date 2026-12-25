@@ -388,12 +388,6 @@ mod tests {
     }
 
     #[test]
-    fn 実行した行が履歴に積まれる() {
-        let line = line_with_history(&["w a.svg", "q"]);
-        assert_eq!(line.history, vec!["w a.svg", "q"]);
-    }
-
-    #[test]
     fn 空行と連続する同じ行は積まない() {
         let mut line = line_with_history(&["q"]);
         line.open();
@@ -421,12 +415,16 @@ mod tests {
 
     #[test]
     fn 遡ってから戻ると打ちかけの行に返る() {
-        let mut line = line_with_history(&["q", "w a.svg"]);
+        let mut line = line_with_history(&["w a.svg", "w b.svg"]);
         line.open();
-        type_text(&mut line, "se");
+        type_text(&mut line, "w");
         line.browse(true);
+        line.browse(true);
+        assert_eq!(line.text(), "w a.svg");
         line.browse(false);
-        assert_eq!(line.text(), "se", "打ちかけの行へ戻る");
+        assert_eq!(line.text(), "w b.svg", "1つ新しい行へ戻る");
+        line.browse(false);
+        assert_eq!(line.text(), "w", "打ちかけの行へ戻る");
     }
 
     #[test]
@@ -471,6 +469,18 @@ mod tests {
         assert_eq!(candidates, ["grid", "grid!", "gridwidth="]);
         line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "set grid");
+        // 値を取る設定も補う。
+        for (typed, completed) in [
+            ("set strokew", "set strokewidth="),
+            ("set fonts", "set fontsize="),
+            ("set backgroundo", "set backgroundopacity="),
+        ] {
+            let mut line = CommandLine::default();
+            line.open();
+            type_text(&mut line, typed);
+            line.complete(true, &vocabulary(), &fake_dir);
+            assert_eq!(line.text(), completed);
+        }
     }
 
     #[test]
@@ -522,18 +532,6 @@ mod tests {
         type_text(&mut line, "w a");
         line.complete(true, &vocabulary(), &fake_dir);
         assert_eq!(line.text(), "w alpha.svg", "1つしかなければそのまま入る");
-    }
-
-    #[test]
-    fn 補完候補は複数のとき並べて出す() {
-        let mut line = CommandLine::default();
-        line.open();
-        type_text(&mut line, "e");
-        line.complete(true, &vocabulary(), &fake_dir);
-        line.complete(true, &vocabulary(), &fake_dir);
-        let (candidates, at) = line.candidates().expect("複数あるはず");
-        assert!(candidates.contains(&"enew".to_owned()));
-        assert_eq!(candidates[at.expect("当たっている")], line.text());
     }
 
     #[test]

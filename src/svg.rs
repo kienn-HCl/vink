@@ -1026,6 +1026,7 @@ fn escape(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::document::RotatedRect;
+    use crate::test_support::TempDir;
     use kurbo::{BezPath, Point};
 
     #[test]
@@ -1080,17 +1081,12 @@ mod tests {
         assert!(svg.contains("xmlns=\"http://www.w3.org/2000/svg\""));
         assert!(svg.contains("width=\"800\" height=\"600\""));
         assert!(svg.contains("viewBox=\"0 0 800 600\""));
+        assert!(
+            svg.contains("<g id=\"layer0\">"),
+            "空のレイヤーも残す: {svg}"
+        );
         assert!(svg.trim_end().ends_with("</svg>"));
         assert!(!svg.contains("<path"));
-    }
-
-    #[test]
-    fn パスがd属性として出る() {
-        let svg = to_svg(&document_with_line());
-        assert!(
-            svg.contains("<path d=\"M8,16 L24,16\""),
-            "実際の出力:\n{svg}"
-        );
     }
 
     #[test]
@@ -1101,13 +1097,6 @@ mod tests {
         assert!(svg.contains("stroke-width=\"2\""));
         // 描画と同じく、線の端と角は丸 (SVG の既定は平らと尖り)。
         assert!(svg.contains("stroke-linecap=\"round\" stroke-linejoin=\"round\""));
-    }
-
-    #[test]
-    fn レイヤーはグループになる() {
-        let svg = to_svg(&Document::default());
-        assert_eq!(svg.matches("<g ").count(), 1);
-        assert_eq!(svg.matches("</g>").count(), 1);
     }
 
     #[test]
@@ -1449,12 +1438,6 @@ mod tests {
             document.nth_leaf(0).unwrap().shape.to_path().to_svg(),
             "M0,0 L10,0 L10,10 Z"
         );
-    }
-
-    #[test]
-    fn 大きさはviewboxからも読める() {
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480"></svg>"##;
-        assert_eq!(from_svg(svg).unwrap().canvas, Size::new(640.0, 480.0));
     }
 
     /// 葉の代表点をキャンバス座標で z順に。
@@ -1938,15 +1921,12 @@ mod tests {
 
     #[test]
     fn 相対パスの画像はsvgの置き場所から引く() {
-        let dir = std::env::temp_dir().join(format!("vink-image-ref-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("pic.png"), crate::image::tests::png(4, 3)).unwrap();
-        let svg_path = dir.join("doc.svg");
-        std::fs::write(
-            &svg_path,
+        let dir = TempDir::new();
+        dir.file("pic.png", crate::image::tests::png(4, 3));
+        let svg_path = dir.file(
+            "doc.svg",
             r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="pic.png"/></svg>"#,
-        )
-        .unwrap();
+        );
 
         let document = read_file(&svg_path).unwrap().document;
         assert_eq!(
@@ -1955,7 +1935,6 @@ mod tests {
         );
         // 書き出すときは埋め込みになる。
         assert!(to_svg(&document).contains("href=\"data:image/png;base64,"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

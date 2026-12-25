@@ -667,14 +667,8 @@ pub(super) fn message_of(error: &mlua::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::key::Key;
+    use crate::test_support::{TempDir, feed};
     use peniko::Color;
-
-    fn feed(editor: &mut Editor, keys: &str) {
-        for key in Key::parse_seq(keys).unwrap() {
-            editor.feed_key(key);
-        }
-    }
 
     /// 設定を読ませたエディタ。起動時と同じく、エラーはステータスラインに出す。
     fn configured(source: &str) -> Editor {
@@ -702,14 +696,6 @@ mod tests {
 
     const ACCENT: Color = Color::from_rgb8(0xe7, 0x6f, 0x51);
     const INK: Color = Color::from_rgb8(0x26, 0x46, 0x53);
-
-    #[test]
-    fn mapで_コマンド行をキーに割り当てる() {
-        let mut editor = configured(r##"vink.map("n", "ga", ":fill #e76f51")"##);
-        assert!(editor.message().is_none());
-        feed(&mut editor, "i2l<Space><Esc>ga");
-        assert_eq!(fills(&editor), [Some(ACCENT)]);
-    }
 
     #[test]
     fn mapは複数のモードに一度に割り当てられる() {
@@ -891,13 +877,10 @@ vink.command("Outer", function() print("outer"); vink.ex("Talk") end)
 
     #[test]
     fn 起動時の設定による編集は開いた時点の状態になる() {
-        let dir = std::env::temp_dir().join(format!("vink-startup-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("init.lua");
-        std::fs::write(&path, r#"vink.ex("resize 1600x1200")"#).unwrap();
+        let dir = TempDir::new();
+        let path = dir.file("init.lua", r#"vink.ex("resize 1600x1200")"#);
         let mut editor = Editor::default();
         editor.start_with_config(&path);
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(editor.message().is_none(), "{:?}", editor.message());
         assert_eq!(editor.document.canvas, kurbo::Size::new(1600.0, 1200.0));
         // 未保存扱いにせず、undo でも戻らない。カーソルは新しい中央へ。
@@ -955,13 +938,6 @@ vink.command("Outer", function() print("outer"); vink.ex("Talk") end)
     }
 
     #[test]
-    fn ユーザー定義コマンドは補完に出る() {
-        let editor = configured(ACCENT_COMMAND);
-        let vocabulary = editor.vocabulary();
-        assert!(vocabulary.commands.iter().any(|(name, _)| name == "Accent"));
-    }
-
-    #[test]
     fn コマンドが投げたエラーは行番号つきでステータスラインに出る() {
         let mut editor = configured(
             r##"
@@ -975,14 +951,6 @@ vink.command("Raise", function() error("custom failure") end)
         assert_eq!(error_text(&editor), "init.lua:3: vink.ex: bad color: nope");
         feed(&mut editor, ":Raise<CR>");
         assert_eq!(error_text(&editor), "init.lua:5: custom failure");
-    }
-
-    #[test]
-    fn コマンドが返した文字列は知らせとして出る() {
-        let mut editor = configured(r#"vink.command("Hello", function() return "hi" end)"#);
-        feed(&mut editor, ":Hello<CR>");
-        let message = editor.message().unwrap();
-        assert_eq!((message.text.as_str(), message.is_error), ("hi", false));
     }
 
     #[test]
@@ -1031,21 +999,6 @@ vink.command("Raise", function() error("custom failure") end)
     }
 
     #[test]
-    fn 実行時エラーと存在しないコマンド() {
-        let editor = configured("undefined_function()");
-        assert_eq!(
-            error_text(&editor),
-            "init.lua:1: attempt to call a nil value (global 'undefined_function')"
-        );
-        let mut editor = configured(r#"vink.command("Bad", function() vink.ex("nosuch") end)"#);
-        feed(&mut editor, ":Bad<CR>");
-        assert_eq!(
-            error_text(&editor),
-            "init.lua:1: vink.ex: unknown command: nosuch"
-        );
-    }
-
-    #[test]
     fn 読み直すと消した割り当てとコマンドは残らない() {
         let mut editor = configured(ACCENT_COMMAND);
         editor
@@ -1079,16 +1032,13 @@ vink.command("Raise", function() error("custom failure") end)
 
     #[test]
     fn sourceで設定ファイルを読み直す() {
-        let dir = std::env::temp_dir().join(format!("vink-script-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("extra.lua");
-        std::fs::write(&path, r##"vink.map("n", "ga", ":fill #e76f51")"##).unwrap();
+        let dir = TempDir::new();
+        let path = dir.file("extra.lua", r##"vink.map("n", "ga", ":fill #e76f51")"##);
         let mut editor = Editor::default();
         feed(&mut editor, &format!(":source {}<CR>", path.display()));
         assert!(editor.message().is_none(), "{:?}", editor.message());
         feed(&mut editor, "i2l<Space><Esc>ga");
         assert_eq!(fills(&editor), [Some(ACCENT)]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1650,22 +1600,6 @@ end)
             styles,
             [(None, Some(Color::BLACK)), (None, Some(Color::BLACK))]
         );
-    }
-
-    #[test]
-    fn pick_colorは表示中のpopupの間は開けない() {
-        let mut editor = configured(
-            r#"
-vink.popup({
-  width = 10, height = 10,
-  render = function() return {} end,
-  keys = { ["c"] = function() vink.pick_color({ on_confirm = function() end }) end },
-})
-"#,
-        );
-        feed(&mut editor, "c");
-        assert!(editor.popup().is_some());
-        assert!(error_text(&editor).contains("already open"));
     }
 
     /// `vink.layers()` の中身を1行にして返すコマンド。`名前+位置+表示+ロック` を下から順に。

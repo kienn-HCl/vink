@@ -52,7 +52,8 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 | `src/editor/popup.rs` | ポップアップと色選択 (§4.5、§6、M15)。Lua の描画コマンドの列、組み込みの色選択の窓、`vink.popup` `vink.pick_color` の本体 |
 | `src/editor/ex.rs` | `:` コマンドの登録表 `EX_COMMANDS` と `:set` の設定の登録表、その処理 (§4.4) |
 | `src/editor/script.rs` | 設定ファイルと拡張 (§4.5)。Lua の状態 `Script`、`vink.*` の本体、ユーザー定義コマンドの実行、`:source` |
-| `src/editor/tests.rs` | エディタのテスト。打鍵を流して振る舞いを確かめる |
+| `src/editor/tests/` | エディタのテスト。打鍵を流して振る舞いを確かめる。機能ごとにファイルを分け、共通の部品は `mod.rs` |
+| `src/test_support.rs` | モジュールをまたぐテストの部品 (`feed`、一時フォルダの `TempDir`) |
 | `src/render/` | 画面の描画 (§6)。`frame.rs` が vello_cpu の描画先、`text.rs` はステータスラインの文字 (英字は DejaVu、ほかは同梱の Noto Sans JP)、`snapshot.rs` は描画のスナップショットテスト |
 | `src/pointer.rs` | マウスのイベントをパンの量とズームの段数に直す (§6)。winit のウィンドウ無しで試せる |
 | `src/app.rs` | winit イベントループと、描いたピクセルを softbuffer でウィンドウへ出す結線 |
@@ -142,7 +143,7 @@ Nix 本体は、RHEL 系なら EPEL の `nix` `nix-daemon` `nix-system` で入�
 
 - ビルド: `nix develop -c cargo build`
 - 実行: `nix develop -c cargo run`
-- テスト: `nix develop -c cargo test`
+- テスト: `nix develop -c cargo test`。足すとき・消すときの方針は [docs/testing.md](docs/testing.md)
 - lint / fmt: `nix develop -c cargo clippy --all-targets` / `nix develop -c cargo fmt`
 
 テストはGPU不要(パーサ・キーマップ・カーソル移動・フォント読み込み・描画)

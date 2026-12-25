@@ -25,7 +25,7 @@ use vello_cpu::{Level, Pixmap};
 
 use super::{Frame, Painter, canvas_area};
 use crate::editor::Editor;
-use crate::input::key::Key;
+use crate::test_support::feed;
 
 /// ウィンドウの大きさ。アプリの初期ウィンドウと同じ。
 const WINDOW: Size = Size::new(900.0, 700.0);
@@ -42,9 +42,7 @@ fn render(keys: &str) -> Pixmap {
 fn render_from(mut editor: Editor, keys: &str) -> Pixmap {
     let painter = Painter::new().expect("フォント読み込み");
     editor.set_view_area(canvas_area(WINDOW, 1.0), 1.0);
-    for key in Key::parse_seq(keys).expect("キー列の記法") {
-        editor.feed_key(key);
-    }
+    feed(&mut editor, keys);
     let (width, height) = (WINDOW.width as u16, WINDOW.height as u16);
     let mut frame = Frame::with_level(width, height, Level::baseline());
     frame.begin(width, height);
@@ -139,10 +137,7 @@ fn 文字を描く() {
 fn 打っている途中の文字を描く() {
     let mut editor = Editor::default();
     editor.set_view_area(canvas_area(WINDOW, 1.0), 1.0);
-    for key in Key::parse_seq(":set fontsize=40<CR>tvink<CR>日本<Left>").expect("キー列の記法")
-    {
-        editor.feed_key(key);
-    }
+    feed(&mut editor, ":set fontsize=40<CR>tvink<CR>日本<Left>");
     editor.set_preedit("ご");
     assert_rendered("typing", render_from(editor, ""));
 }
