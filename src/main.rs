@@ -19,6 +19,7 @@ mod ime;
 mod input;
 mod mode;
 mod panic_log;
+mod pointer;
 mod render;
 mod svg;
 mod text;

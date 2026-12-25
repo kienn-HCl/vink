@@ -545,8 +545,11 @@ impl Editor {
         let result = self.dispatch_key(key);
         self.show(result);
         // ヒントジャンプも `:move` も undo もカーソルを飛ばす。移動の経路ごとではなく
-        // 打鍵の出口で一度だけ見る。
-        self.follow_cursor();
+        // 打鍵の出口で一度だけ見る。未確定の入力やヒントのラベル・レジスタ名を待つあいだは、マウスで
+        // 動かした先を見ながら続きを打てるよう、まだカーソルへ戻さない (§6)。
+        if !self.parser.has_pending() && self.pending.is_none() {
+            self.follow_cursor();
+        }
     }
 
     /// 操作の結果をステータスラインに出す。エラーも知らせも、出すのはここだけ。
@@ -787,6 +790,8 @@ impl Editor {
         if points.is_empty() {
             return Err("no points to jump to".into());
         }
+        // ラベルはカーソルの所の図形に付く。画面が離れていたら、出す前に戻す (§6)。
+        self.follow_cursor();
         self.pending = Some(PendingInput::Hint(HintState::labeled(points)));
         DONE
     }
@@ -894,6 +899,38 @@ impl Editor {
     /// 表示領域の大きさと DPI を伝える。ウィンドウ側から毎フレーム呼ぶ。
     pub fn set_view_area(&mut self, area: Size, dpi: f64) {
         self.view.set_area(area, dpi, self.document.canvas);
+    }
+
+    /// マウスで絵を画面上で動かす。`delta` は物理px、正の x で右、正の y で下。
+    /// ビューが変わったら true。呼び出し側が再描画を決める。
+    ///
+    /// 打鍵ではないので、カーソルやメッセージ・入力待ち・マクロには触らない (§6)。
+    pub fn pan_by(&mut self, delta: Vec2) -> bool {
+        if self.popup.is_some() {
+            return false;
+        }
+        let before = self.view;
+        self.view.pan_by(delta, self.document.canvas);
+        self.view != before
+    }
+
+    /// マウスで画面上の点を固定してズームする。ビューが変わったら true。
+    ///
+    /// 固定点は `to_canvas` で求める。余白やステータスラインの上なら、キャンバスの中へ
+    /// 収めた点を使う (§6)。打鍵ではないので入力待ちやマクロには触らない。
+    pub fn zoom_at(&mut self, steps: i32, screen: Point) -> bool {
+        if self.popup.is_some() || steps == 0 {
+            return false;
+        }
+        let focus = self.clamp_to_canvas(self.view.to_canvas(screen));
+        let before = self.view;
+        self.view.zoom_by(steps, focus, self.document.canvas);
+        // 端で倍率が変わらなければ、固定点の計算で動いた端数を戻す。
+        if self.view.zoom() == before.zoom() {
+            self.view = before;
+            return false;
+        }
+        true
     }
 
     fn apply_view(&mut self, action: ViewAction, count: u32) {

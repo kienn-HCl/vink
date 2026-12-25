@@ -3,7 +3,7 @@
 //! キャンバス座標と画面座標の対応を1箇所に集める。描画側は画面へ写す変換を、
 //! エディタ側は `H` `M` `L` のために「いまどこが見えているか」を、同じ式から得る。
 
-use kurbo::{Affine, Point, Rect, Size};
+use kurbo::{Affine, Point, Rect, Size, Vec2};
 
 /// `zi` `zo` 1押しぶんの倍率 (§4.1)。
 const ZOOM_STEP: f64 = 1.25;
@@ -18,7 +18,7 @@ const ZOOM_MAX: f64 = 32.0;
 const DEFAULT_AREA: Size = Size::new(800.0, 600.0);
 
 /// 表示領域とキャンバスの対応。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View {
     /// 表示倍率。1.0 が等倍 (§4.1)。
     zoom: f64,
@@ -82,11 +82,30 @@ impl View {
         Point::new(origin.x + p.x * scale, origin.y + p.y * scale)
     }
 
+    /// 画面座標からキャンバス座標へ。`to_screen` の逆。
+    pub fn to_canvas(self, p: Point) -> Point {
+        let origin = self.origin();
+        let scale = self.scale();
+        Point::new((p.x - origin.x) / scale, (p.y - origin.y) / scale)
+    }
+
     /// キャンバス座標で組んだ図形をそのまま渡すための変換。
     /// 線幅もこの倍率で拡大されるので、ズームすると線も太くなる。
     pub fn affine(&self) -> Affine {
         let origin = self.origin();
         Affine::translate((origin.x, origin.y)) * Affine::scale(self.scale())
+    }
+
+    /// 絵を画面上で `delta` (物理px) だけ動かす。正の x で右へ、正の y で下へ。
+    ///
+    /// 絵を右へ動かすと、中央が指すキャンバス座標はその分だけ左へ移る。
+    pub fn pan_by(&mut self, delta: Vec2, canvas: Size) {
+        let scale = self.scale();
+        self.center = Point::new(
+            self.center.x - delta.x / scale,
+            self.center.y - delta.y / scale,
+        );
+        self.clamp(canvas);
     }
 
     /// `zz` — その点を表示領域の中央に置く。
@@ -275,6 +294,68 @@ mod tests {
                 "{p:?}: {by_affine:?} != {by_screen:?}"
             );
         }
+    }
+
+    #[test]
+    fn to_canvasはto_screenの逆() {
+        let mut view = View::default();
+        view.set_area(CANVAS, 2.0, CANVAS);
+        view.zoom_by(2, Point::new(200.0, 150.0), CANVAS);
+        for p in [
+            Point::new(0.0, 0.0),
+            Point::new(800.0, 600.0),
+            Point::new(123.0, 456.0),
+            Point::new(400.0, 300.0),
+        ] {
+            let back = view.to_canvas(view.to_screen(p));
+            assert!((back - p).hypot() <= 0.001, "{p:?} が {back:?} に戻った");
+        }
+    }
+
+    #[test]
+    fn pan_byは絵を画面の向きへ動かす() {
+        let mut view = view();
+        view.zoom_by(4, Point::new(400.0, 300.0), CANVAS);
+        let before = view.visible();
+        let before_screen = view.to_screen(Point::new(400.0, 300.0));
+        view.pan_by(Vec2::new(30.0, -20.0), CANVAS);
+        let after = view.visible();
+        let after_screen = view.to_screen(Point::new(400.0, 300.0));
+        // 原点を整数に丸めるぶん、1px まではずれる。
+        assert!((after_screen.x - before_screen.x - 30.0).abs() <= 1.0);
+        assert!((after_screen.y - before_screen.y + 20.0).abs() <= 1.0);
+        let scale = view.scale();
+        assert!((after.center().x - (before.center().x - 30.0 / scale)).abs() < 1e-9);
+        assert!((after.center().y - (before.center().y + 20.0 / scale)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pan_byは物理pxをdpiと倍率で割る() {
+        let mut view = View::default();
+        view.set_area(CANVAS, 2.0, CANVAS);
+        view.zoom_by(4, Point::new(400.0, 300.0), CANVAS);
+        let before = view.visible().center();
+        view.pan_by(Vec2::new(50.0, 0.0), CANVAS);
+        let after = view.visible().center();
+        assert!((after.x - (before.x - 50.0 / view.scale())).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pan_byはキャンバスの端で止まる() {
+        let mut view = view();
+        view.zoom_by(4, Point::new(400.0, 300.0), CANVAS);
+        view.pan_by(Vec2::new(100_000.0, 100_000.0), CANVAS);
+        let visible = view.visible();
+        assert!(
+            visible.x0.abs() < 0.001 && visible.y0.abs() < 0.001,
+            "左上を越えている: {visible:?}"
+        );
+        view.pan_by(Vec2::new(-200_000.0, -200_000.0), CANVAS);
+        let visible = view.visible();
+        assert!(
+            (visible.x1 - CANVAS.width).abs() < 0.001 && (visible.y1 - CANVAS.height).abs() < 0.001,
+            "右下を越えている: {visible:?}"
+        );
     }
 
     #[test]

@@ -3868,6 +3868,193 @@ mod view_tests {
             Point::new(DEFAULT_CANVAS.width / 2.0, DEFAULT_CANVAS.height / 2.0)
         );
     }
+
+    /// (96, 96) から右へ2グリッドの線を1本描き、カーソルを始点へ置く。
+    fn line_at_96(editor: &mut Editor) {
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(editor, "i2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+    }
+
+    /// 拡大して、カーソルが画面の外に出るまでパンした状態。
+    fn panned_away() -> Editor {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "8zi");
+        assert!(editor.pan_by(Vec2::new(-1200.0, -1200.0)));
+        assert!(!shows(&editor, editor.cursor()), "カーソルがまだ見えている");
+        editor
+    }
+
+    #[test]
+    fn パンはカーソルも選択も未保存の状態も変えない() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "v");
+        assert_eq!(editor.selection().len(), 1);
+        feed(&mut editor, "4zi");
+
+        let cursor = editor.cursor();
+        let selection = editor.selection().to_vec();
+        let modified = editor.is_modified();
+        let leaves = editor.document.leaf_count();
+        assert!(modified, "描いたので未保存");
+
+        assert!(editor.pan_by(Vec2::new(24.0, 16.0)));
+        assert_eq!(editor.cursor(), cursor);
+        assert_eq!(editor.selection(), selection.as_slice());
+        assert_eq!(editor.is_modified(), modified);
+        assert_eq!(editor.document.leaf_count(), leaves);
+
+        let before = editor.view;
+        assert!(editor.zoom_at(1, Point::new(200.0, 150.0)));
+        assert_ne!(editor.view, before);
+        assert_eq!(editor.cursor(), cursor);
+        assert_eq!(editor.selection(), selection.as_slice());
+        assert_eq!(editor.is_modified(), modified);
+    }
+
+    #[test]
+    fn 拡大してパンしたあとfを押しても画面は戻らずラベルを選ぶと戻る() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        // 2本目はカーソルから離れた所へ置く。パンした画面の端の近くに来る。
+        editor.cursor = Point::new(408.0, 376.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "8zi");
+        assert!(editor.pan_by(Vec2::new(-1200.0, -1200.0)));
+        assert!(!shows(&editor, editor.cursor()));
+
+        let before = editor.view;
+        feed(&mut editor, "f");
+        assert!(editor.hints().is_some());
+        assert_eq!(editor.view, before, "ヒント待ちのあいだは戻さない");
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
+
+        let second = editor.hints().unwrap().hints[1].label.clone();
+        feed(&mut editor, &second);
+        assert!(editor.hints().is_none());
+        assert_eq!(editor.cursor(), Point::new(408.0, 376.0));
+        assert_ne!(editor.view, before);
+        assert!(shows(&editor, editor.cursor()), "ラベルを選んだら見える");
+    }
+
+    #[test]
+    fn キー列の途中では画面を戻さず操作が終わると戻る() {
+        let mut editor = panned_away();
+        let before = editor.view;
+        feed(&mut editor, "3");
+        assert_eq!(editor.view, before, "キー列の途中では戻さない");
+        assert!(!shows(&editor, editor.cursor()));
+
+        feed(&mut editor, "l");
+        assert_ne!(editor.view, before);
+        assert!(shows(&editor, editor.cursor()));
+    }
+
+    #[test]
+    fn レジスタ名待ちでも画面を戻さず取り終えると戻る() {
+        let mut editor = panned_away();
+        let before = editor.view;
+        feed(&mut editor, "q");
+        assert_eq!(editor.view, before, "レジスタ名を待つあいだは戻さない");
+        feed(&mut editor, "a");
+        assert!(shows(&editor, editor.cursor()));
+    }
+
+    #[test]
+    fn 注目点ヒントはラベルを出す前にカーソルへ戻す() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "8zi");
+        assert!(editor.pan_by(Vec2::new(-1200.0, -1200.0)));
+        assert!(!shows(&editor, editor.cursor()));
+
+        let before = editor.view;
+        feed(&mut editor, "F");
+        assert!(editor.hints().is_some());
+        assert_ne!(editor.view, before, "F は出す前に戻す");
+        assert!(shows(&editor, editor.cursor()));
+    }
+
+    #[test]
+    fn 点の編集のラベルも出す前にカーソルへ戻す() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "8zi");
+        assert!(editor.pan_by(Vec2::new(-1200.0, -1200.0)));
+        assert!(!shows(&editor, editor.cursor()));
+
+        let before = editor.view;
+        feed(&mut editor, "B");
+        assert_eq!(editor.mode(), Mode::Points);
+        assert!(editor.hints().is_some());
+        assert_ne!(editor.view, before, "B は出す前に戻す");
+        assert!(shows(&editor, editor.cursor()));
+    }
+
+    #[test]
+    fn ポップアップ中はマウスで動かさない() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "4zi");
+        feed(&mut editor, ":fill<CR>");
+        assert!(editor.popup().is_some());
+
+        let before = editor.view;
+        assert!(!editor.pan_by(Vec2::new(24.0, 16.0)));
+        assert!(!editor.zoom_at(1, Point::new(200.0, 150.0)));
+        assert_eq!(editor.view, before);
+    }
+
+    #[test]
+    fn マウスのズームは画面上の点を固定する() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "4zi");
+        let screen = Point::new(240.0, 180.0);
+        let focus = editor.view.to_canvas(screen);
+        let before = editor.view.to_screen(focus);
+
+        assert!(editor.zoom_at(1, screen));
+        assert!((editor.view.zoom() - 1.25_f64.powi(5)).abs() < 1e-9);
+        let after = editor.view.to_screen(focus);
+        assert!((after - before).hypot() <= 1.0, "{before:?} -> {after:?}");
+    }
+
+    #[test]
+    fn キャンバスの外を指すズームはキャンバスの中へ収める() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "4zi");
+        for screen in [Point::new(-600.0, -600.0), Point::new(2000.0, 2000.0)] {
+            let focus = editor.view.to_canvas(screen);
+            let inside = Point::new(
+                focus.x.clamp(0.0, DEFAULT_CANVAS.width),
+                focus.y.clamp(0.0, DEFAULT_CANVAS.height),
+            );
+            let before = editor.view.to_screen(inside);
+            assert!(editor.zoom_at(1, screen));
+            let after = editor.view.to_screen(inside);
+            assert!(
+                (after - before).hypot() <= 1.0,
+                "{screen:?}: {before:?} -> {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn マウスの操作はマクロの録画に入らない() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "4zi");
+        feed(&mut editor, "qa");
+        assert!(editor.recording_register().is_some());
+
+        editor.pan_by(Vec2::new(24.0, 16.0));
+        editor.zoom_at(1, Point::new(200.0, 150.0));
+        feed(&mut editor, "q");
+        assert!(editor.macros.registers[&'a'].is_empty());
+    }
 }
 
 /// ジャンプリスト (§4.1 の `<C-o>` / `<C-i>`)。
