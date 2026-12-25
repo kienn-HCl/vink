@@ -54,7 +54,7 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 | `src/editor/script.rs` | 設定ファイルと拡張 (§4.5)。Lua の状態 `Script`、`vink.*` の本体、ユーザー定義コマンドの実行、`:source` |
 | `src/editor/tests/` | エディタのテスト。打鍵を流して振る舞いを確かめる。機能ごとにファイルを分け、共通の部品は `mod.rs` |
 | `src/test_support.rs` | モジュールをまたぐテストの部品 (`feed`、一時フォルダの `TempDir`) |
-| `src/render/` | 画面の描画 (§6)。`frame.rs` が vello_cpu の描画先、`text.rs` はステータスラインの文字 (英字は DejaVu、ほかは同梱の Noto Sans JP)、`snapshot.rs` は描画のスナップショットテスト |
+| `src/render/` | 画面の描画 (§6)。`mod.rs` が描く順、`canvas.rs` がキャンバス面の中身 (紙とグリッド、下敷き、図形、打っている途中の文字)、`overlay.rs` が図形に重ねる印 (カーソル、選択、目盛り、ヒント、編集中の点)、`popup.rs` がポップアップの窓、`status.rs` がステータスラインと補完候補、`theme.rs` が配色、`frame.rs` が vello_cpu の描画先、`text.rs` がステータスラインの文字 (英字は DejaVu、ほかは同梱の Noto Sans JP)、`snapshot.rs` が描画のスナップショットテスト |
 | `src/pointer.rs` | マウスのイベントをパンの量とズームの段数に直す (§6)。winit のウィンドウ無しで試せる |
 | `src/app.rs` | winit イベントループと、描いたピクセルを softbuffer でウィンドウへ出す結線 |
 | `src/ime.rs` | コマンドラインを抜けるときに IME の日本語入力をオフにする (M13)。fcitx5 (`fcitx5-remote -c`) と Windows (IMM) |
