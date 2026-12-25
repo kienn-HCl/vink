@@ -447,9 +447,15 @@ mod tests {
     #[test]
     fn escで未確定の入力を破棄する() {
         let mut parser = Parser::default();
-        assert_eq!(feed_into(&mut parser, "2d3"), Outcome::Pending);
-        assert_eq!(feed_into(&mut parser, "<Esc>"), Outcome::Cancelled);
-        assert!(!parser.has_pending());
+        for keys in ["3", "d", "2d3", "z"] {
+            assert_eq!(feed_into(&mut parser, keys), Outcome::Pending, "{keys}");
+            assert_eq!(
+                feed_into(&mut parser, "<Esc>"),
+                Outcome::Cancelled,
+                "{keys}"
+            );
+            assert!(!parser.has_pending(), "{keys}");
+        }
         // 破棄後は次の入力が素の状態から始まる
         assert_eq!(
             feed_into(&mut parser, "j"),

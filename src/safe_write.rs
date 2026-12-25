@@ -141,7 +141,6 @@ fn write_via_temp(
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
-    use std::path::PathBuf;
 
     fn names(dir: &Path) -> Vec<OsString> {
         let mut names: Vec<_> = fs::read_dir(dir)
@@ -226,7 +225,7 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("real.svg"));
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("real.svg"));
         assert_eq!(fs::read(&target).unwrap(), b"new");
         assert_eq!(
             names(&dir),

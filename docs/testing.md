@@ -52,7 +52,8 @@
 
 読んだだけでは見落とすので、[cargo-mutants](https://mutants.rs/) で確かめる。コードを少しずつ壊し、テストが
 落ちるかを見る道具で、消す前に捕まえていた変異を消したあとも捕まえるなら、守りは減っていない。
-devShell には入れていない。全部で約 3200 件あり、1時間以上かかるので、CI では走らせない。
+devShell には入れていない。全部で約 3200 件あり、5並列でも1時間ほどかかるので、CI では走らせない。全件を
+回すときは `ulimit -v 5000000` でメモリに上限を付ける。壊し方によっては際限なく確保する。
 
 ```sh
 nix shell nixpkgs#cargo-mutants -c nix develop -c cargo-mutants mutants -f src/history.rs -o /tmp/mutants
