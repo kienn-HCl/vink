@@ -117,6 +117,11 @@ impl DrawState {
         shapes_of(&self.points[skip..], &self.steps[skip..], next)
     }
 
+    /// 確定していない作図があるか。`i` で置いた始点だけなら、まだ何も描いていない。
+    pub(super) fn has_uncommitted(&self) -> bool {
+        self.points.len() > 1 || !self.made.is_empty()
+    }
+
     /// 次に確定するものを描くペン。`c` なら消した図形のスタイル。
     fn pen(&self, default: Style) -> Style {
         self.replace.map_or(default, |replace| replace.style)

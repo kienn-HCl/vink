@@ -51,13 +51,38 @@ pub enum MotionKind {
 }
 
 impl MotionKind {
+    /// カウントを意味として使うか (§4.1)。使わないものに 2 以上を付けるとパーサが
+    /// エラーにする。語を足したときにここで気づけるよう網羅して書く。
+    pub fn uses_count(self) -> bool {
+        match self {
+            Self::Left
+            | Self::Down
+            | Self::Up
+            | Self::Right
+            | Self::NextObject
+            | Self::PrevObject
+            | Self::EndOfObject
+            | Self::ColumnStart
+            | Self::ColumnEnd
+            | Self::ToColumn => true,
+            Self::LineStart
+            | Self::LineEnd
+            | Self::ScreenTop
+            | Self::ScreenMiddleRow
+            | Self::ScreenBottom
+            | Self::ScreenLeft
+            | Self::ScreenMiddleColumn
+            | Self::ScreenRight => false,
+        }
+    }
+
     /// カウントを適用して確定したモーションにする。`count` は打たれたカウントで、
     /// 打たれていなければ `None`。
     ///
     /// 相対的に動くもの (hjkl と `w` `b` `e`) はカウントを倍数に取り、無ければ 1。
     /// `gg` `G` はカウントがあれば N 行目へ、無ければ端へ飛ぶ (vim の `{N}G` と
     /// `G` の関係)。`|` はカウントを列番号に取る。それ以外の端へ飛ぶもの (`0` `$`
-    /// `H` `M` `L` `g0` `gm` `g$`) はカウントを捨てる (§9)。
+    /// `H` `M` `L` `g0` `gm` `g$`) はカウントを取らない (2 以上はパーサが拒否する / §4.1)。
     pub fn with_count(self, count: Option<u32>) -> Motion {
         let times = count.unwrap_or(1);
         match self {
@@ -134,9 +159,21 @@ pub enum Operator {
     BringForward,
     /// `<` — 重なり順で背面へ。
     SendBackward,
-    /// `c` — 対象を消して描き直す (§4.1)。今は文字1つだけを対象にでき、中身を空にして
-    /// テキストモードで打ち直す。
+    /// `c` — 1つの対象を消して描き直す (§4.1)。文字は中身を空にしてテキストモードで、
+    /// 図形は消してその始点からドローモードで描き直す。
     Change,
+}
+
+impl Operator {
+    /// 目的語を省いた形 (およびビジュアル) でカウントを意味として使うか (§4.1)。
+    /// `>` `<` は段数に使い、`d` `y` `c` は使わない。モーションを目的語に取るときは
+    /// モーションの側が決める。
+    pub fn uses_count(self) -> bool {
+        match self {
+            Self::BringForward | Self::SendBackward => true,
+            Self::Delete | Self::Yank | Self::Change => false,
+        }
+    }
 }
 
 /// 押した瞬間に暗黙の対象を掴んで変形を始める動詞 (§4.1)。
@@ -242,6 +279,50 @@ pub enum SimpleAction {
     FinishAndContinue,
     /// ドローモードの `P` `R` `E` — 次に確定するものの種類を変える (§4.2)。
     SetDrawKind(DrawKind),
+}
+
+impl SimpleAction {
+    /// 前置されたカウントを意味として使うか (§4.1)。語を足したときにコンパイラが
+    /// 気づけるよう `_` で受けずに網羅する。
+    pub fn uses_count(self) -> bool {
+        match self {
+            Self::SelectGroup
+            | Self::View(ViewAction::ZoomIn | ViewAction::ZoomOut)
+            | Self::Jump(_)
+            | Self::MacroPlay
+            | Self::ScaleUniform { .. } => true,
+            Self::ToggleSegment
+            | Self::EditPoints
+            | Self::ToggleCorner
+            | Self::FinishPointEdit
+            | Self::Undo
+            | Self::OpenLayer
+            | Self::Append
+            | Self::SelectLayer
+            | Self::NamedSelection
+            | Self::Redo
+            | Self::DeleteUnderCursor
+            | Self::Paste(_)
+            | Self::Repeat
+            | Self::EnterMode(_)
+            | Self::VisualTouch
+            | Self::VisualBlock
+            | Self::CancelVisual
+            | Self::Transform(_)
+            | Self::Hint
+            | Self::PointHint
+            | Self::RestoreSelection
+            | Self::Toggle(_)
+            | Self::View(ViewAction::Center)
+            | Self::MacroRecord
+            | Self::ConfirmTransform
+            | Self::PlaceVertex
+            | Self::UndoVertex
+            | Self::FinishPath
+            | Self::FinishAndContinue
+            | Self::SetDrawKind(_) => false,
+        }
+    }
 }
 
 /// 表示の真偽の設定 (§6)。`zr` `zg` と `:set ruler` `:set grid` の両方が指す。
@@ -363,7 +444,7 @@ pub enum Target {
     /// `d2ag` は1つ外側のグループを指す。
     Group(u32),
     /// `al` — カーソル直下の葉が属するレイヤーの葉すべて (§4.1)。レイヤーの箱は指さない。
-    /// カウントは付けられない ([`Action::Operate`] の `count` に打たれた数が入る)。
+    /// カウントは付けられない。
     Layer,
 }
 
@@ -401,7 +482,8 @@ pub enum Action {
     ///
     /// `count` は目的語が使わなかったカウント。モーションを目的語に取ったときは
     /// モーションが消費するので 1 になる (`2d3w` は `NextObject(6)`)。目的語を省いた形
-    /// (`3>>`、ビジュアルの `3>`) ではここに入り、`>` `<` が段数として使う。`d` `y` は使わない。
+    /// (`3>>`、ビジュアルの `3>`) ではここに入り、`>` `<` が段数として使う。`d` `y` `c` は
+    /// カウントを使わないので、ここに来るのは 1 のときだけ (2 以上はパーサが拒否する / §4.1)。
     Operate {
         operator: Operator,
         target: Target,

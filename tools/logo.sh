@@ -15,7 +15,7 @@ export VINK_VIDEO_TAIL="${VINK_VIDEO_TAIL:-3}"
 # GIF の幅に合わせて小さく撮る。
 export VINK_HEADLESS_SIZE="${VINK_HEADLESS_SIZE:-720x540}"
 
-# `:w docs/logo.svg` を相対パスで打つので、vink をリポジトリの直下で起こす。
+# `:w! docs/logo.svg` を相対パスで打つので、vink をリポジトリの直下で起こす。
 # 絶対パスにするとホームディレクトリが動画に写る。
 cd "$ROOT"
 mkdir -p docs
@@ -49,7 +49,7 @@ keys=(
   gg0 v f a f g ":fill #e76f51" @Return
   gv f f ":stroke #e76f51" @Return
   # 書き出して、カーソルを右上の空いたところへ逃がし、グリッドを消して仕上がりを見せる。
-  ":w docs/logo.svg" @Return gg\$ zg
+  ":w! docs/logo.svg" @Return gg\$ zg
 )
 tools/drive.sh --video logo "${keys[@]}"
 

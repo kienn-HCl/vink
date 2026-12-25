@@ -19,7 +19,7 @@ export VINK_SHOT_DIR="${VINK_SHOT_DIR:-/tmp/vink-shots}"
   20h8k i R 10l8j @space P 10h8k @Return 5l5k @space 5l5j @space @Escape \
   2l9j ^v 14h15k y 16l p 16l . u ^r \
   ^v 13l15j R 15l @Escape \
-  ":w /tmp/houses.svg" @Return
+  ":w! /tmp/houses.svg" @Return
 
 "$ROOT/tools/headless.sh" stop > /dev/null
 

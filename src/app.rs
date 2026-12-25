@@ -23,6 +23,7 @@ use winit::window::{Window, WindowId};
 use crate::editor::Editor;
 use crate::ime;
 use crate::input::from_winit;
+use crate::pointer::{Pointer, PointerEvent};
 use crate::render::{self, Frame, Painter};
 
 /// ウィンドウの初期サイズ (論理px)。既定のキャンバス 800x600 とステータスラインが収まる大きさ。
@@ -48,6 +49,8 @@ pub struct App {
     painter: Painter,
     editor: Editor,
     modifiers: ModifiersState,
+    /// マウスの状態機械 (§6)。パンとズームだけをエディタへ渡す。
+    pointer: Pointer,
     /// IME を開いているか (M13)。エディタが文字列を受けるモードのときだけ開く。
     ime_allowed: bool,
 }
@@ -64,6 +67,7 @@ impl App {
             painter,
             editor,
             modifiers: ModifiersState::empty(),
+            pointer: Pointer::new(),
             ime_allowed: false,
         }
     }
@@ -127,6 +131,23 @@ impl App {
                 PhysicalSize::new(f64::from(size.width), height),
             );
         }
+    }
+
+    /// マウスから来たビュー操作をエディタへ渡す。ビューが変わったときだけ再描画する。
+    ///
+    /// テキストモードでは変換候補の窓がカーソルの画面位置に依るので、置き直す。
+    fn apply_pointer(&mut self, event: PointerEvent, window: &Window) {
+        let changed = match event {
+            PointerEvent::Pan(delta) => self.editor.pan_by(delta),
+            PointerEvent::Zoom { steps, focus } => self.editor.zoom_at(steps, focus),
+        };
+        if !changed {
+            return;
+        }
+        if self.editor.accepts_text() {
+            self.sync_ime(window);
+        }
+        window.request_redraw();
     }
 
     fn render(&mut self) {
@@ -222,9 +243,32 @@ impl ApplicationHandler for App {
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if self.editor.request_close() {
+                    event_loop.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
             WindowEvent::Resized(_) => window.request_redraw(),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(delta) = self.pointer.cursor_moved(position) {
+                    let window = window.clone();
+                    self.apply_pointer(PointerEvent::Pan(delta), &window);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.pointer.mouse_button(button, state);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let window = window.clone();
+                let dpi = window.scale_factor();
+                if let Some(event) = self.pointer.wheel(delta, dpi, self.modifiers) {
+                    self.apply_pointer(event, &window);
+                }
+            }
+            WindowEvent::Focused(false) => self.pointer.focus_lost(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let window = window.clone();
                 if self.handle_key(&event) {

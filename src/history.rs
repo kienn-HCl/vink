@@ -5,27 +5,19 @@
 //! 古い枝も残る。`u` / `<C-r>` は最新の枝だけを行き来する。任意の節へ移るのは
 //! [`History::goto`] (§4.5 の `vink.history_goto`) で、これも同じ逆適用と再適用を使う。
 
-use std::time::SystemTime;
-
 use kurbo::Size;
 
 use crate::document::{self, Document, Placement, Reposition};
 
 /// 編集の単位 (§3.1)。適用と逆適用ができる。
-#[allow(dead_code, reason = "timestamp を読むのは履歴リプレイ (§8) から")]
 #[derive(Debug, Clone)]
 pub struct Command {
     pub kind: CommandKind,
-    /// §3.1 が要求する記録。挙動には影響せず、履歴リプレイ (§8) で使う。
-    pub timestamp: SystemTime,
 }
 
 impl Command {
     pub fn new(kind: CommandKind) -> Self {
-        Self {
-            kind,
-            timestamp: SystemTime::now(),
-        }
+        Self { kind }
     }
 
     fn apply(&self, document: &mut Document) {

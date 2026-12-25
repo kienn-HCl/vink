@@ -273,6 +273,8 @@ pub struct Editor {
     command_line: CommandLine,
     message: Option<Message>,
     quit: bool,
+    /// 閉じる操作を1回止めたか (§6)。間に打鍵や文字入力があれば数え直す。
+    close_armed: bool,
     /// 設定と拡張のスクリプト (M10)。設定ファイルを読むまで作らない。
     script: Option<Script>,
     /// キャンバスの上に重ねるモーダルの窓 (§4.5)。開いているあいだは入力を一手に受ける。
@@ -313,6 +315,7 @@ impl Default for Editor {
             command_line: CommandLine::default(),
             message: None,
             quit: false,
+            close_armed: false,
             script: None,
             script_depth: 0,
             popup: None,
@@ -422,6 +425,8 @@ impl Editor {
     ///
     /// マクロの録画中なら1文字ずつの打鍵として溜める。再生するとコマンドラインに同じ字が入る。
     pub fn feed_text(&mut self, text: &str) {
+        // 閉じる操作の確認は、打鍵や文字入力のたびに数え直す (§6)。
+        self.close_armed = false;
         if !self.accepts_text() {
             return;
         }
@@ -467,6 +472,36 @@ impl Editor {
         self.quit
     }
 
+    /// ウィンドウを閉じる操作 (§6)。終了してよければ true。
+    ///
+    /// 未保存の変更か、確定していない作図・文字・変形・点の編集があれば、1回目は
+    /// 止めてエラーを出す。続けてもう一度呼ばれたら破棄して通す。間に打鍵や文字入力が
+    /// あれば数え直す。モードや入力待ちは変えない。
+    pub fn request_close(&mut self) -> bool {
+        if !self.is_modified() && !self.has_uncommitted() {
+            return true;
+        }
+        if self.close_armed {
+            return true;
+        }
+        self.close_armed = true;
+        self.message = Some(Message {
+            text: "unsaved changes: close again to discard, :wq to save".to_owned(),
+            is_error: true,
+        });
+        false
+    }
+
+    /// 履歴に積む前の、確定していない作図・文字・変形・点の編集があるか (§6)。
+    fn has_uncommitted(&self) -> bool {
+        match &self.state {
+            ModeState::Draw(draw) => draw.has_uncommitted(),
+            ModeState::Text(typing) => typing.has_uncommitted(),
+            ModeState::Transform(_) | ModeState::Points(_) => true,
+            ModeState::Normal | ModeState::Visual(_) | ModeState::Command { .. } => false,
+        }
+    }
+
     /// 入力待ちのキー列。ステータスラインの showcmd (§6) に出す。
     ///
     /// パーサが溜めている未確定の入力に、`"` の枠名待ちを足す。`q` / `@` のレジスタ名待ちは
@@ -491,17 +526,30 @@ impl Editor {
     /// コマンドラインモードだけはキーマップを引かず、文字入力としてそのまま受ける。
     pub fn feed_key(&mut self, key: Key) {
         self.message = None;
+        // 閉じる操作の確認は、打鍵のたびに数え直す (§6)。マクロの再生は
+        // dispatch_key を直接通るので、ここには来ない。
+        self.close_armed = false;
 
-        // 録画中は打鍵をそのまま溜める。`q` で終わるので、その打鍵は溜めない。
-        if self.macros.recording.is_some() && !self.is_record_toggle(key) {
-            self.macros.buffer.push(key);
+        // 録画中は打鍵をそのまま溜める。終わりの `q` は溜めない。
+        if self.macros.recording.is_some() {
+            if self.is_record_toggle(key) {
+                // `1q` でも終われる。先に溜めた `1` は終わりの打鍵の一部なので落とす。
+                if self.parser.has_pending() {
+                    self.macros.buffer.pop();
+                }
+            } else {
+                self.macros.buffer.push(key);
+            }
         }
 
         let result = self.dispatch_key(key);
         self.show(result);
         // ヒントジャンプも `:move` も undo もカーソルを飛ばす。移動の経路ごとではなく
-        // 打鍵の出口で一度だけ見る。
-        self.follow_cursor();
+        // 打鍵の出口で一度だけ見る。未確定の入力やヒントのラベル・レジスタ名を待つあいだは、マウスで
+        // 動かした先を見ながら続きを打てるよう、まだカーソルへ戻さない (§6)。
+        if !self.parser.has_pending() && self.pending.is_none() {
+            self.follow_cursor();
+        }
     }
 
     /// 操作の結果をステータスラインに出す。エラーも知らせも、出すのはここだけ。
@@ -560,13 +608,24 @@ impl Editor {
             // 割り当ての無いキーは黙って捨てず知らせる。接頭辞の途中 (`z` だけ) は
             // `Pending` なので出ない。マクロの再生はここで止まる (vim の beep と同じ)。
             Outcome::Unbound(keys) => Err(format!("no mapping: {keys}").into()),
+            Outcome::CountNotAllowed(keys) => {
+                Err(format!("count is not allowed with {keys}").into())
+            }
             Outcome::Pending | Outcome::Cancelled => DONE,
         }
     }
 
     /// 録画を終える `q` かどうか。ノーマルモードでの `q` だけが終了になる。
+    ///
+    /// 未確定の入力の一部 (`3q` の `q`) や、ヒントのラベル・レジスタ名・ポップアップへの
+    /// 入力なら終わりではないので、ほかの打鍵と同じく記録する。落とすと再生が壊れる。
+    /// カウントの 1 だけは結果を変えない (§4.1) ので、`1q` は `q` と同じに扱う。
     fn is_record_toggle(&self, key: Key) -> bool {
-        self.mode() == Mode::Normal && key == Key::char('q')
+        self.mode() == Mode::Normal
+            && key == Key::char('q')
+            && self.pending.is_none()
+            && self.popup.is_none()
+            && matches!(self.parser.pending_display(), "" | "1")
     }
 
     /// 操作を1つ実行する (§5)。キー割り当て・`:` コマンド・`.`・マクロの再生は
@@ -638,7 +697,7 @@ impl Editor {
             SimpleAction::SetDrawKind(kind) => self.set_draw_kind(kind),
             SimpleAction::Undo => return self.undo(),
             SimpleAction::SelectGroup => return self.select_group(count),
-            SimpleAction::SelectLayer => return self.select_layer(count),
+            SimpleAction::SelectLayer => return self.select_layer(),
             SimpleAction::NamedSelection => {
                 self.pending = Some(PendingInput::Register(AwaitingRegister::Selection));
             }
@@ -731,6 +790,8 @@ impl Editor {
         if points.is_empty() {
             return Err("no points to jump to".into());
         }
+        // ラベルはカーソルの所の図形に付く。画面が離れていたら、出す前に戻す (§6)。
+        self.follow_cursor();
         self.pending = Some(PendingInput::Hint(HintState::labeled(points)));
         DONE
     }
@@ -838,6 +899,38 @@ impl Editor {
     /// 表示領域の大きさと DPI を伝える。ウィンドウ側から毎フレーム呼ぶ。
     pub fn set_view_area(&mut self, area: Size, dpi: f64) {
         self.view.set_area(area, dpi, self.document.canvas);
+    }
+
+    /// マウスで絵を画面上で動かす。`delta` は物理px、正の x で右、正の y で下。
+    /// ビューが変わったら true。呼び出し側が再描画を決める。
+    ///
+    /// 打鍵ではないので、カーソルやメッセージ・入力待ち・マクロには触らない (§6)。
+    pub fn pan_by(&mut self, delta: Vec2) -> bool {
+        if self.popup.is_some() {
+            return false;
+        }
+        let before = self.view;
+        self.view.pan_by(delta, self.document.canvas);
+        self.view != before
+    }
+
+    /// マウスで画面上の点を固定してズームする。ビューが変わったら true。
+    ///
+    /// 固定点は `to_canvas` で求める。余白やステータスラインの上なら、キャンバスの中へ
+    /// 収めた点を使う (§6)。打鍵ではないので入力待ちやマクロには触らない。
+    pub fn zoom_at(&mut self, steps: i32, screen: Point) -> bool {
+        if self.popup.is_some() || steps == 0 {
+            return false;
+        }
+        let focus = self.clamp_to_canvas(self.view.to_canvas(screen));
+        let before = self.view;
+        self.view.zoom_by(steps, focus, self.document.canvas);
+        // 端で倍率が変わらなければ、固定点の計算で動いた端数を戻す。
+        if self.view.zoom() == before.zoom() {
+            self.view = before;
+            return false;
+        }
+        true
     }
 
     fn apply_view(&mut self, action: ViewAction, count: u32) {

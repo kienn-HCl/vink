@@ -492,10 +492,7 @@ impl Editor {
 
     /// ビジュアルの `al` — カーソル直下の葉が属するレイヤーの葉すべてを選ぶ (§4.3)。
     /// すでに選んでいても置き換える。カーソル直下に何も無ければエラーで、選択はそのまま。
-    pub(super) fn select_layer(&mut self, count: u32) -> RunResult {
-        if count > 1 {
-            return Err("count is not allowed with al".into());
-        }
+    pub(super) fn select_layer(&mut self) -> RunResult {
         let leaves = self.layer_targets_at_cursor()?;
         let Some(visual) = self.visual_mut() else {
             return DONE;

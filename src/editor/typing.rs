@@ -69,6 +69,14 @@ impl TypingState {
         }
     }
 
+    /// 確定していない打鍵があるか。既にある文字の書き換えなら、本文が変わったかで見る。
+    pub(super) fn has_uncommitted(&self) -> bool {
+        match &self.target {
+            TypingTarget::New { .. } => !self.content.is_empty(),
+            TypingTarget::Existing { original, .. } => self.content != original.content,
+        }
+    }
+
     fn insert(&mut self, text: &str) {
         self.content.insert_str(self.caret, text);
         self.caret += text.len();

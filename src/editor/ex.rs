@@ -4,7 +4,7 @@
 //! 実行も補完もこの表を引くので、表に無いコマンドは補完にも出ない。`:set` の設定も
 //! 同じく [`VALUE_SETTINGS`] と [`Display::ALL`] から引く。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kurbo::{Point, Size};
@@ -49,20 +49,38 @@ pub const EX_COMMANDS: &[ExCommand] = &[
         name: "w",
         arg: ArgKind::Path,
         repeatable: false,
-        run: |editor, arg| editor.write(arg),
+        run: |editor, arg| editor.write(arg, false),
+    },
+    ExCommand {
+        name: "w!",
+        arg: ArgKind::Path,
+        repeatable: false,
+        run: |editor, arg| editor.write(arg, true),
     },
     ExCommand {
         name: "wq",
         arg: ArgKind::Path,
         repeatable: false,
-        run: |editor, arg| editor.write_and_quit(arg),
+        run: |editor, arg| editor.write_and_quit(arg, false),
+    },
+    ExCommand {
+        name: "wq!",
+        arg: ArgKind::Path,
+        repeatable: false,
+        run: |editor, arg| editor.write_and_quit(arg, true),
     },
     // `:x` は `:wq` の別名 (§4.4)。
     ExCommand {
         name: "x",
         arg: ArgKind::Path,
         repeatable: false,
-        run: |editor, arg| editor.write_and_quit(arg),
+        run: |editor, arg| editor.write_and_quit(arg, false),
+    },
+    ExCommand {
+        name: "x!",
+        arg: ArgKind::Path,
+        repeatable: false,
+        run: |editor, arg| editor.write_and_quit(arg, true),
     },
     ExCommand {
         name: "q",
@@ -475,8 +493,8 @@ impl Editor {
         Ok(result)
     }
 
-    /// `:w [file]` — 書き出す。
-    fn write(&mut self, argument: Option<&str>) -> RunResult {
+    /// `:w [file]` — 書き出す。`force` なら、別の既存ファイルも上書きする (§4.4)。
+    fn write(&mut self, argument: Option<&str>, force: bool) -> RunResult {
         let path = match argument {
             Some(argument) => PathBuf::from(argument),
             None => self
@@ -485,6 +503,9 @@ impl Editor {
                 .clone()
                 .ok_or("no file name: use :w <file.svg>")?,
         };
+        if !force && self.is_other_existing_file(&path) {
+            return Err("file exists: use :w! to overwrite".into());
+        }
         svg::write_file(&self.document, &path)
             .map_err(|error| Error::from(format!("write failed: {error}")))?;
         let written = format!("written: {}", path.display());
@@ -493,9 +514,26 @@ impl Editor {
         info(written)
     }
 
+    /// `path` が、いま開いているファイルとは別の、既にあるファイルか。
+    ///
+    /// 同じファイルかは文字列ではなく実体で比べる (`a.svg` と `./a.svg` は同じ)。
+    /// 実体を比べられないときは別とみなす。
+    fn is_other_existing_file(&self, path: &Path) -> bool {
+        if !path.exists() {
+            return false;
+        }
+        let Some(current) = &self.document.file else {
+            return true;
+        };
+        match (std::fs::canonicalize(current), std::fs::canonicalize(path)) {
+            (Ok(current), Ok(target)) => current != target,
+            _ => true,
+        }
+    }
+
     /// `:wq [file]` / `:x` — 書き出せたら終了する。
-    fn write_and_quit(&mut self, argument: Option<&str>) -> RunResult {
-        let result = self.write(argument)?;
+    fn write_and_quit(&mut self, argument: Option<&str>, force: bool) -> RunResult {
+        let result = self.write(argument, force)?;
         self.quit = true;
         Ok(result)
     }
@@ -514,7 +552,7 @@ impl Editor {
     fn set_option(&mut self, argument: Option<&str>) -> RunResult {
         const USAGE: &str = "usage: :set gridwidth=N | fill=[#RRGGBB|none] | stroke=[#RRGGBB|none] \
                              | strokewidth=N | font=NAME | fontsize=N | backgroundopacity=N \
-                             | [no]grid[!] | [no]ruler[!] | [no]backgroundvisible[!]";
+                             | [no]grid[!] | [no]ruler[!] | [no]focus[!] | [no]backgroundvisible[!]";
         let argument = argument.ok_or(USAGE)?;
         if let Some((name, value)) = argument.split_once('=') {
             let name = name.trim();
@@ -560,13 +598,19 @@ impl Editor {
         if !force && self.is_modified() {
             return Err("unsaved changes: use :e! to discard".into());
         }
-        let document =
+        let read =
             svg::read_file(&path).map_err(|error| Error::from(format!("read failed: {error}")))?;
-        let count = document.leaf_count();
-        self.reset_document(document);
-        let read = format!("read {}: {count} object(s)", path.display());
+        let count = read.document.leaf_count();
+        let skipped = read.skipped;
+        self.reset_document(read.document);
+        // パスは長いと画面の端で切れる。飛ばした数が隠れないよう、数を先に出す。
+        let lost = match skipped {
+            0 => String::new(),
+            n => format!(", {n} element(s) skipped"),
+        };
+        let message = format!("read {count} object(s){lost}: {}", path.display());
         self.document.file = Some(path);
-        info(read)
+        info(message)
     }
 
     /// `:image file` — 画像を読み、左上をカーソルに合わせて今のレイヤーの一番上へ置く (M12)。

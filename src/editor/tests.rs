@@ -1451,7 +1451,7 @@ mod basics {
         let reread = crate::svg::read_file(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let before: Vec<Shape> = editor.document.objects().map(|o| o.shape.clone()).collect();
-        let after: Vec<Shape> = reread.objects().map(|o| o.shape.clone()).collect();
+        let after: Vec<Shape> = reread.document.objects().map(|o| o.shape.clone()).collect();
         match (&before[0], &after[0]) {
             (Shape::Rect(a), Shape::Rect(b)) => assert!(same_corners(*a, *b)),
             other => panic!("矩形のまま往復しない: {other:?}"),
@@ -2509,6 +2509,367 @@ mod basics {
         assert!(!editor.should_quit());
         assert!(editor.message().is_some_and(|m| m.is_error));
     }
+
+    #[test]
+    fn 別の既存ファイルへのwは拒否して中身を変えない() {
+        let path = std::env::temp_dir().join(format!("vink-w-existing-{}.svg", std::process::id()));
+        let original = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+        std::fs::write(&path, original).unwrap();
+
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "il<Space>l<Space><Esc>");
+        feed(&mut editor, &format!(":w {}<CR>", path.display()));
+
+        let message = editor.message().expect("エラーが出る");
+        assert!(message.is_error);
+        assert_eq!(message.text, "file exists: use :w! to overwrite");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(editor.document.file, None, "保存先を覚えない");
+        assert!(editor.is_modified(), "未保存のまま");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 感嘆符付きのwは既存ファイルを上書きする() {
+        for (command, quits) in [("w!", false), ("wq!", true), ("x!", true)] {
+            let path = std::env::temp_dir().join(format!(
+                "vink-w-force-{}-{}.svg",
+                command.trim_end_matches('!'),
+                std::process::id()
+            ));
+            std::fs::write(&path, "old").unwrap();
+
+            let mut editor = editor_at(80.0, 80.0);
+            feed(&mut editor, "il<Space>l<Space><Esc>");
+            feed(&mut editor, &format!(":{} {}<CR>", command, path.display()));
+
+            assert!(
+                editor.message().is_some_and(|m| !m.is_error),
+                "{command}: {:?}",
+                editor.message()
+            );
+            assert!(
+                std::fs::read_to_string(&path).unwrap().contains("<path"),
+                "{command}"
+            );
+            assert_eq!(editor.should_quit(), quits, "{command}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn 別の既存ファイルへのwqとxは拒否して終了しない() {
+        for command in ["wq", "x"] {
+            let path = std::env::temp_dir().join(format!(
+                "vink-w-reject-{}-{}.svg",
+                command,
+                std::process::id()
+            ));
+            std::fs::write(&path, "old").unwrap();
+
+            let mut editor = editor_at(80.0, 80.0);
+            feed(&mut editor, "il<Space>l<Space><Esc>");
+            feed(&mut editor, &format!(":{} {}<CR>", command, path.display()));
+
+            assert!(!editor.should_quit(), "{command}");
+            let message = editor.message().expect("エラーが出る");
+            assert!(message.is_error);
+            assert_eq!(message.text, "file exists: use :w! to overwrite");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn 開いているのと同じファイルと新しい名前へはwで書ける() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("vink-w-same-{}.svg", std::process::id()));
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><path d="M0,0 L10,10" stroke="#000000"/></svg>"##,
+        )
+        .unwrap();
+
+        let mut editor = Editor::default();
+        feed(&mut editor, &format!(":e {}<CR>", path.display()));
+        assert!(
+            editor.message().is_some_and(|m| !m.is_error),
+            "{:?}",
+            editor.message()
+        );
+
+        // 引数なしの :w は開いているファイルへ書く。
+        feed(&mut editor, ":w<CR>");
+        assert!(
+            editor.message().is_some_and(|m| !m.is_error),
+            "{:?}",
+            editor.message()
+        );
+
+        // ./ を挟んでも同じファイル。
+        let dotted = dir.join(".").join(path.file_name().unwrap());
+        feed(&mut editor, &format!(":w {}<CR>", dotted.display()));
+        assert!(
+            editor.message().is_some_and(|m| !m.is_error),
+            "{:?}",
+            editor.message()
+        );
+
+        // 新しい名前へは上書きの確認を出さない。
+        let fresh = dir.join(format!("vink-w-fresh-{}.svg", std::process::id()));
+        let _ = std::fs::remove_file(&fresh);
+        feed(&mut editor, &format!(":w {}<CR>", fresh.display()));
+        assert!(
+            editor.message().is_some_and(|m| !m.is_error),
+            "{:?}",
+            editor.message()
+        );
+        assert!(fresh.exists());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&fresh);
+    }
+
+    #[test]
+    fn eは飛ばした要素の数を知らせる() {
+        let path = std::env::temp_dir().join(format!("vink-e-skip-{}.svg", std::process::id()));
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                 <use href="#a"/>
+                 <defs><linearGradient id="g"/></defs>
+                 <path d="M0,0 L10,10" stroke="#000000"/>
+               </svg>"##,
+        )
+        .unwrap();
+
+        let mut editor = Editor::default();
+        feed(&mut editor, &format!(":e {}<CR>", path.display()));
+        let message = editor.message().expect("知らせが出る");
+        assert!(!message.is_error, "{}", message.text);
+        assert_eq!(
+            message.text,
+            format!("read 1 object(s), 2 element(s) skipped: {}", path.display())
+        );
+
+        // 飛ばしたものが無ければ今までどおり。
+        let clean = std::env::temp_dir().join(format!("vink-e-clean-{}.svg", std::process::id()));
+        std::fs::write(
+            &clean,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                 <path d="M0,0 L10,10" stroke="#000000"/>
+               </svg>"##,
+        )
+        .unwrap();
+        feed(&mut editor, &format!(":e {}<CR>", clean.display()));
+        let message = editor.message().expect("知らせが出る");
+        assert_eq!(
+            message.text,
+            format!("read 1 object(s): {}", clean.display())
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&clean);
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    //! ウィンドウを閉じる操作 (§6)。
+    use super::basics::{editor_at, editor_with_shapes, feed};
+    use super::*;
+    use crate::document::Text;
+    use kurbo::Rect;
+
+    const CLOSE_ERROR: &str = "unsaved changes: close again to discard, :wq to save";
+
+    #[test]
+    fn 変更がなければ閉じる操作は1回で通る() {
+        let mut editor = Editor::default();
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn 未保存の変更は1回目で止まり2回目で通る() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "il<Space>l<Space><Esc>");
+        assert!(!editor.request_close());
+        let message = editor.message().expect("エラーが出る");
+        assert!(message.is_error);
+        assert_eq!(message.text, CLOSE_ERROR);
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn 閉じる操作のあいだに打鍵があれば数え直す() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "il<Space>l<Space><Esc>");
+        assert!(!editor.request_close());
+        feed(&mut editor, "h");
+        assert!(!editor.request_close(), "打鍵で数え直す");
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn 閉じる操作のあいだに文字入力があれば数え直す() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "t");
+        editor.feed_text("あ");
+        assert!(!editor.request_close());
+        editor.feed_text("い");
+        assert!(!editor.request_close(), "文字入力で数え直す");
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn マクロ再生の途中の打鍵では閉じる操作を数え直さない() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "qahq");
+        feed(&mut editor, "il<Space>l<Space><Esc>");
+        assert!(!editor.request_close());
+        editor
+            .run(Action::PlayMacro {
+                register: 'a',
+                count: 1,
+            })
+            .unwrap();
+        assert!(editor.request_close(), "再生の打鍵では数え直さない");
+    }
+
+    #[test]
+    fn 保存したあとは閉じる操作が1回で通る() {
+        let path = std::env::temp_dir().join(format!("vink-close-w-{}.svg", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "il<Space>l<Space><Esc>");
+        feed(&mut editor, &format!(":w {}<CR>", path.display()));
+        assert!(editor.request_close());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ドローで点を打っていなければ閉じる操作は通る() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i");
+        assert_eq!(editor.mode(), Mode::Draw);
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn ドローで点を打っていれば閉じる操作は止まりモードを保つ() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i2l<Space>");
+        assert!(!editor.request_close());
+        assert_eq!(editor.mode(), Mode::Draw);
+        assert_eq!(editor.draw().unwrap().points.len(), 2);
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn テキストで打っていなければ閉じる操作は通る() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "t");
+        assert_eq!(editor.mode(), Mode::Text);
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn テキストで打った字があれば閉じる操作は止まりモードを保つ() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "tab");
+        assert!(!editor.request_close());
+        assert_eq!(editor.mode(), Mode::Text);
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn 既存の文字は本文が変わったときだけ閉じる操作を止める() {
+        let text = Text::at(
+            Point::new(80.0, 80.0),
+            "abc".to_owned(),
+            crate::text::BUNDLED_FAMILY.to_owned(),
+            crate::text::DEFAULT_SIZE,
+        );
+        let mut editor = editor_with_shapes(vec![Shape::Text(text)]);
+        editor.cursor = Point::new(84.0, 76.0);
+        feed(&mut editor, "a");
+        assert_eq!(editor.mode(), Mode::Text);
+        assert!(editor.request_close(), "本文が変わっていない");
+        feed(&mut editor, "x");
+        assert!(!editor.request_close());
+        feed(&mut editor, "<BS>");
+        assert!(editor.request_close(), "元の本文に戻った");
+    }
+
+    #[test]
+    fn 変形中は閉じる操作を止めモードを保つ() {
+        let mut editor = editor_with_shapes(vec![Shape::rect(Rect::new(80.0, 80.0, 160.0, 160.0))]);
+        editor.cursor = Point::new(80.0, 80.0);
+        feed(&mut editor, "m");
+        assert_eq!(editor.mode(), Mode::Transform);
+        assert!(!editor.request_close());
+        assert_eq!(editor.mode(), Mode::Transform);
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn 点の編集中は閉じる操作を止めモードを保つ() {
+        let mut path = BezPath::new();
+        path.move_to((80.0, 80.0));
+        path.line_to((160.0, 80.0));
+        let mut editor = editor_with_shapes(vec![Shape::Path(path)]);
+        editor.cursor = Point::new(80.0, 80.0);
+        feed(&mut editor, "B");
+        assert_eq!(editor.mode(), Mode::Points);
+        assert!(editor.hints().is_some(), "ラベルが出ている");
+        assert!(!editor.request_close());
+        assert_eq!(editor.mode(), Mode::Points);
+        assert!(editor.hints().is_some(), "ヒントは残る");
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn コマンドラインに打ちかけの文字列は数えない() {
+        let mut editor = Editor::default();
+        feed(&mut editor, ":w foo.svg");
+        assert_eq!(editor.mode(), Mode::Command);
+        assert!(editor.request_close());
+        assert_eq!(editor.mode(), Mode::Command);
+    }
+
+    #[test]
+    fn ポップアップが開いていても閉じる操作の規則は同じ() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "il<Space>l<Space><Esc>:set fill=<CR>");
+        assert!(editor.popup().is_some());
+        assert!(!editor.request_close());
+        assert!(editor.popup().is_some(), "ポップアップは残る");
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn ヒントが開いていても閉じる操作の規則は同じ() {
+        let mut editor = editor_at(80.0, 80.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        feed(&mut editor, "f");
+        assert!(editor.hints().is_some());
+        assert!(!editor.request_close());
+        assert!(editor.hints().is_some(), "ヒントは残る");
+        assert!(editor.request_close());
+    }
+
+    #[test]
+    fn 変更がなければヒントが開いていても閉じる操作は通る() {
+        let mut editor = editor_with_shapes(vec![Shape::rect(Rect::new(80.0, 80.0, 160.0, 160.0))]);
+        editor.cursor = Point::new(400.0, 400.0);
+        feed(&mut editor, "f");
+        assert!(editor.hints().is_some());
+        assert!(editor.request_close());
+        assert!(editor.hints().is_some());
+    }
 }
 
 #[cfg(test)]
@@ -3506,6 +3867,193 @@ mod view_tests {
             visible.center(),
             Point::new(DEFAULT_CANVAS.width / 2.0, DEFAULT_CANVAS.height / 2.0)
         );
+    }
+
+    /// (96, 96) から右へ2グリッドの線を1本描き、カーソルを始点へ置く。
+    fn line_at_96(editor: &mut Editor) {
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(editor, "i2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+    }
+
+    /// 拡大して、カーソルが画面の外に出るまでパンした状態。
+    fn panned_away() -> Editor {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "8zi");
+        assert!(editor.pan_by(Vec2::new(-1200.0, -1200.0)));
+        assert!(!shows(&editor, editor.cursor()), "カーソルがまだ見えている");
+        editor
+    }
+
+    #[test]
+    fn パンはカーソルも選択も未保存の状態も変えない() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "v");
+        assert_eq!(editor.selection().len(), 1);
+        feed(&mut editor, "4zi");
+
+        let cursor = editor.cursor();
+        let selection = editor.selection().to_vec();
+        let modified = editor.is_modified();
+        let leaves = editor.document.leaf_count();
+        assert!(modified, "描いたので未保存");
+
+        assert!(editor.pan_by(Vec2::new(24.0, 16.0)));
+        assert_eq!(editor.cursor(), cursor);
+        assert_eq!(editor.selection(), selection.as_slice());
+        assert_eq!(editor.is_modified(), modified);
+        assert_eq!(editor.document.leaf_count(), leaves);
+
+        let before = editor.view;
+        assert!(editor.zoom_at(1, Point::new(200.0, 150.0)));
+        assert_ne!(editor.view, before);
+        assert_eq!(editor.cursor(), cursor);
+        assert_eq!(editor.selection(), selection.as_slice());
+        assert_eq!(editor.is_modified(), modified);
+    }
+
+    #[test]
+    fn 拡大してパンしたあとfを押しても画面は戻らずラベルを選ぶと戻る() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        // 2本目はカーソルから離れた所へ置く。パンした画面の端の近くに来る。
+        editor.cursor = Point::new(408.0, 376.0);
+        feed(&mut editor, "i2l<Space><Esc>");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "8zi");
+        assert!(editor.pan_by(Vec2::new(-1200.0, -1200.0)));
+        assert!(!shows(&editor, editor.cursor()));
+
+        let before = editor.view;
+        feed(&mut editor, "f");
+        assert!(editor.hints().is_some());
+        assert_eq!(editor.view, before, "ヒント待ちのあいだは戻さない");
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
+
+        let second = editor.hints().unwrap().hints[1].label.clone();
+        feed(&mut editor, &second);
+        assert!(editor.hints().is_none());
+        assert_eq!(editor.cursor(), Point::new(408.0, 376.0));
+        assert_ne!(editor.view, before);
+        assert!(shows(&editor, editor.cursor()), "ラベルを選んだら見える");
+    }
+
+    #[test]
+    fn キー列の途中では画面を戻さず操作が終わると戻る() {
+        let mut editor = panned_away();
+        let before = editor.view;
+        feed(&mut editor, "3");
+        assert_eq!(editor.view, before, "キー列の途中では戻さない");
+        assert!(!shows(&editor, editor.cursor()));
+
+        feed(&mut editor, "l");
+        assert_ne!(editor.view, before);
+        assert!(shows(&editor, editor.cursor()));
+    }
+
+    #[test]
+    fn レジスタ名待ちでも画面を戻さず取り終えると戻る() {
+        let mut editor = panned_away();
+        let before = editor.view;
+        feed(&mut editor, "q");
+        assert_eq!(editor.view, before, "レジスタ名を待つあいだは戻さない");
+        feed(&mut editor, "a");
+        assert!(shows(&editor, editor.cursor()));
+    }
+
+    #[test]
+    fn 注目点ヒントはラベルを出す前にカーソルへ戻す() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "8zi");
+        assert!(editor.pan_by(Vec2::new(-1200.0, -1200.0)));
+        assert!(!shows(&editor, editor.cursor()));
+
+        let before = editor.view;
+        feed(&mut editor, "F");
+        assert!(editor.hints().is_some());
+        assert_ne!(editor.view, before, "F は出す前に戻す");
+        assert!(shows(&editor, editor.cursor()));
+    }
+
+    #[test]
+    fn 点の編集のラベルも出す前にカーソルへ戻す() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "8zi");
+        assert!(editor.pan_by(Vec2::new(-1200.0, -1200.0)));
+        assert!(!shows(&editor, editor.cursor()));
+
+        let before = editor.view;
+        feed(&mut editor, "B");
+        assert_eq!(editor.mode(), Mode::Points);
+        assert!(editor.hints().is_some());
+        assert_ne!(editor.view, before, "B は出す前に戻す");
+        assert!(shows(&editor, editor.cursor()));
+    }
+
+    #[test]
+    fn ポップアップ中はマウスで動かさない() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "4zi");
+        feed(&mut editor, ":fill<CR>");
+        assert!(editor.popup().is_some());
+
+        let before = editor.view;
+        assert!(!editor.pan_by(Vec2::new(24.0, 16.0)));
+        assert!(!editor.zoom_at(1, Point::new(200.0, 150.0)));
+        assert_eq!(editor.view, before);
+    }
+
+    #[test]
+    fn マウスのズームは画面上の点を固定する() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "4zi");
+        let screen = Point::new(240.0, 180.0);
+        let focus = editor.view.to_canvas(screen);
+        let before = editor.view.to_screen(focus);
+
+        assert!(editor.zoom_at(1, screen));
+        assert!((editor.view.zoom() - 1.25_f64.powi(5)).abs() < 1e-9);
+        let after = editor.view.to_screen(focus);
+        assert!((after - before).hypot() <= 1.0, "{before:?} -> {after:?}");
+    }
+
+    #[test]
+    fn キャンバスの外を指すズームはキャンバスの中へ収める() {
+        let mut editor = editor_with_view();
+        feed(&mut editor, "4zi");
+        for screen in [Point::new(-600.0, -600.0), Point::new(2000.0, 2000.0)] {
+            let focus = editor.view.to_canvas(screen);
+            let inside = Point::new(
+                focus.x.clamp(0.0, DEFAULT_CANVAS.width),
+                focus.y.clamp(0.0, DEFAULT_CANVAS.height),
+            );
+            let before = editor.view.to_screen(inside);
+            assert!(editor.zoom_at(1, screen));
+            let after = editor.view.to_screen(inside);
+            assert!(
+                (after - before).hypot() <= 1.0,
+                "{screen:?}: {before:?} -> {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn マウスの操作はマクロの録画に入らない() {
+        let mut editor = editor_with_view();
+        line_at_96(&mut editor);
+        feed(&mut editor, "4zi");
+        feed(&mut editor, "qa");
+        assert!(editor.recording_register().is_some());
+
+        editor.pan_by(Vec2::new(24.0, 16.0));
+        editor.zoom_at(1, Point::new(200.0, 150.0));
+        feed(&mut editor, "q");
+        assert!(editor.macros.registers[&'a'].is_empty());
     }
 }
 
@@ -6494,7 +7042,7 @@ mod text_tests {
     #[test]
     fn aで何も変えずに抜ければ履歴に積まない() {
         let mut editor = editor_with_abc();
-        feed(&mut editor, ":w /dev/null<CR>");
+        feed(&mut editor, ":w! /dev/null<CR>");
         let saved = editor.is_modified();
         feed(&mut editor, "a<Esc>");
         assert_eq!(editor.is_modified(), saved);
@@ -7550,11 +8098,11 @@ mod layer_object_tests {
         let mut editor = two_layers();
         let before = leaf_ys(&editor);
         feed(&mut editor, "d2al");
-        assert_eq!(message(&editor), Some("count is not allowed with al"));
+        assert_eq!(message(&editor), Some("count is not allowed with dal"));
         assert_eq!(leaf_ys(&editor), before, "何も変えていない");
         // 前置でも同じ。
         feed(&mut editor, "2dal");
-        assert_eq!(message(&editor), Some("count is not allowed with al"));
+        assert_eq!(message(&editor), Some("count is not allowed with dal"));
         assert_eq!(leaf_ys(&editor), before);
         // ビジュアルでも。
         feed(&mut editor, "v2al");
@@ -8144,5 +8692,220 @@ mod popup_tests {
         let vocabulary = editor.vocabulary();
         assert!(vocabulary.settings.iter().any(|s| s == "fill="));
         assert!(vocabulary.settings.iter().any(|s| s == "stroke="));
+    }
+}
+
+#[cfg(test)]
+mod count_error_tests {
+    //! カウントを使わない操作に 2 以上のカウントを付けたときのエラー (§4.1)。
+    use super::basics::{editor_at, feed};
+    use super::*;
+
+    fn message(editor: &Editor) -> Option<&str> {
+        editor.message().map(|m| m.text.as_str())
+    }
+
+    /// (x, y) から右へ 2グリッドの線を1本描く。
+    fn draw_line(editor: &mut Editor, x: f64, y: f64) {
+        editor.cursor = Point::new(x, y);
+        feed(editor, "i2l<Space><Esc>");
+    }
+
+    /// 縦に並べた線2本。カーソルは上の線の始点。
+    fn two_lines() -> Editor {
+        let mut editor = Editor::default();
+        draw_line(&mut editor, 96.0, 96.0);
+        draw_line(&mut editor, 96.0, 112.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        editor
+    }
+
+    /// 外側のグループ = [線 (96,96), 内側のグループ = [線 (96,112), 線 (96,128)]]
+    /// と、離れたところの線1本。カーソルは内側のグループの中。
+    fn nested() -> Editor {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">
+          <g id="layer0">
+            <g>
+              <path d="M96,96 L112,96"/>
+              <g><path d="M96,112 L112,112"/><path d="M96,128 L112,128"/></g>
+            </g>
+            <path d="M96,304 L112,304"/>
+          </g>
+        </svg>"##;
+        Editor {
+            document: crate::svg::from_svg(svg).unwrap(),
+            cursor: Point::new(96.0, 112.0),
+            ..Editor::default()
+        }
+    }
+
+    #[test]
+    fn 使わないカウントはエラーになり何も変えない() {
+        // dd
+        let mut editor = two_lines();
+        feed(&mut editor, "3dd");
+        assert_eq!(message(&editor), Some("count is not allowed with dd"));
+        assert_eq!(editor.document.leaf_count(), 2);
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
+
+        // x
+        let mut editor = two_lines();
+        feed(&mut editor, "3x");
+        assert_eq!(message(&editor), Some("count is not allowed with x"));
+        assert_eq!(editor.document.leaf_count(), 2);
+
+        // p — レジスタに控えていても貼らない
+        let mut editor = two_lines();
+        feed(&mut editor, "yy");
+        assert!(editor.register.is_some());
+        feed(&mut editor, "3p");
+        assert_eq!(message(&editor), Some("count is not allowed with p"));
+        assert_eq!(editor.document.leaf_count(), 2);
+
+        // u — 履歴を戻さない
+        let mut editor = two_lines();
+        feed(&mut editor, "3u");
+        assert_eq!(message(&editor), Some("count is not allowed with u"));
+        assert_eq!(editor.document.leaf_count(), 2);
+        assert!(editor.is_modified());
+
+        // al
+        let mut editor = two_lines();
+        feed(&mut editor, "2dal");
+        assert_eq!(message(&editor), Some("count is not allowed with dal"));
+        assert_eq!(editor.document.leaf_count(), 2);
+
+        // オペレータの後ろのカウント
+        let mut editor = two_lines();
+        feed(&mut editor, "d3$");
+        assert_eq!(message(&editor), Some("count is not allowed with d$"));
+        assert_eq!(editor.document.leaf_count(), 2);
+        assert_eq!(editor.cursor(), Point::new(96.0, 96.0));
+    }
+
+    #[test]
+    fn ビジュアルでも使わないカウントはエラーで選択を残す() {
+        let mut editor = two_lines();
+        feed(&mut editor, "v");
+        let selection = editor.selection().to_vec();
+        assert_eq!(selection.len(), 1);
+        feed(&mut editor, "3d");
+        assert_eq!(message(&editor), Some("count is not allowed with d"));
+        assert_eq!(editor.document.leaf_count(), 2);
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection(), selection.as_slice());
+
+        let mut editor = two_lines();
+        feed(&mut editor, "v");
+        let selection = editor.selection().to_vec();
+        assert_eq!(selection.len(), 1);
+        feed(&mut editor, "2al");
+        assert_eq!(message(&editor), Some("count is not allowed with al"));
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.selection(), selection.as_slice());
+    }
+
+    #[test]
+    fn カウントを使う操作は今までどおり動く() {
+        // 1dd
+        let mut editor = Editor::default();
+        draw_line(&mut editor, 96.0, 96.0);
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "1dd");
+        assert_eq!(editor.document.leaf_count(), 0);
+
+        // 3>>
+        let mut editor = Editor::default();
+        for i in 0..4 {
+            draw_line(&mut editor, 96.0, 96.0 + 16.0 * i as f64);
+        }
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "3>>");
+        let ys: Vec<f64> = editor.document.objects().map(|o| o.anchor().y).collect();
+        assert_eq!(ys, vec![112.0, 128.0, 144.0, 96.0]);
+
+        // 3@a
+        let mut editor = editor_at(96.0, 96.0);
+        feed(&mut editor, "qalq");
+        editor.cursor = Point::new(96.0, 96.0);
+        feed(&mut editor, "3@a");
+        assert_eq!(editor.cursor(), Point::new(120.0, 96.0));
+
+        // d2ag
+        let mut editor = nested();
+        feed(&mut editor, "d2ag");
+        assert_eq!(editor.document.leaf_count(), 1);
+        assert_eq!(
+            editor.document.nth_leaf(0).unwrap().anchor(),
+            Point::new(96.0, 304.0)
+        );
+
+        // 3zi
+        let mut editor = Editor::default();
+        feed(&mut editor, "3zi");
+        assert!((editor.view.zoom() - 1.25_f64.powi(3)).abs() < 1e-9);
+
+        // 10G
+        let mut editor = editor_at(96.0, 304.0);
+        feed(&mut editor, "10G");
+        assert_eq!(editor.cursor(), Point::new(96.0, 80.0));
+
+        // 3dw
+        let mut editor = Editor::default();
+        for i in 0..4 {
+            draw_line(&mut editor, 96.0 + 200.0 * i as f64, 96.0);
+        }
+        editor.cursor = Point::new(0.0, 400.0);
+        feed(&mut editor, "3dw");
+        assert_eq!(editor.document.leaf_count(), 1);
+        assert_eq!(editor.document.nth_leaf(0).unwrap().anchor().x, 696.0);
+    }
+
+    #[test]
+    fn マクロの中の3xで再生が止まる() {
+        let mut editor = two_lines();
+        // 3x はエラー、続く x は実行されない。
+        editor
+            .macros
+            .registers
+            .insert('a', Key::parse_seq("3xx").unwrap());
+        feed(&mut editor, "@a");
+        assert_eq!(message(&editor), Some("count is not allowed with x"));
+        assert_eq!(editor.document.leaf_count(), 2, "後ろの x まで進まない");
+    }
+
+    #[test]
+    fn 録画は1qでも終わり半端な打鍵を残さない() {
+        let mut editor = two_lines();
+        feed(&mut editor, "qal1q");
+        assert_eq!(editor.recording_register(), None);
+        assert_eq!(editor.macros.registers[&'a'], Key::parse_seq("l").unwrap());
+    }
+
+    #[test]
+    fn 録画中のレジスタ名のqは記録する() {
+        let mut editor = two_lines();
+        feed(&mut editor, "qqlq");
+        feed(&mut editor, "qa@qq");
+        assert_eq!(editor.recording_register(), None);
+        assert_eq!(editor.macros.registers[&'a'], Key::parse_seq("@q").unwrap());
+    }
+
+    #[test]
+    fn 録画中の3qはqも記録して記録を続ける() {
+        let mut editor = two_lines();
+        feed(&mut editor, "qa");
+        feed(&mut editor, "3q");
+        assert_eq!(message(&editor), Some("count is not allowed with q"));
+        assert_eq!(editor.recording_register(), Some('a'), "録画は続く");
+        assert_eq!(editor.macros.buffer, Key::parse_seq("3q").unwrap());
+        feed(&mut editor, "q");
+        assert_eq!(editor.recording_register(), None);
+        assert_eq!(editor.macros.registers[&'a'], Key::parse_seq("3q").unwrap());
+        // 再生しても半端なカウントにならず、同じエラーで止まる。
+        feed(&mut editor, "@a");
+        assert_eq!(message(&editor), Some("count is not allowed with q"));
+        assert_eq!(editor.document.leaf_count(), 2);
     }
 }
