@@ -39,8 +39,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           dir="vink-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir "$dir"
+          mkdir -p "$dir/docs"
           cp target/release/vink README.md LICENSE assets/DejaVuSansMono.LICENSE assets/NotoSansJP.LICENSE "$dir"/
+          cp docs/manual.md docs/init.lua "$dir/docs"/
           tar czf "$dir.tar.gz" "$dir"
 
       - name: 固める (Windows)
@@ -48,8 +49,9 @@ jobs:
         shell: pwsh
         run: |
           $dir = "vink-$env:GITHUB_REF_NAME-${{ matrix.target }}"
-          New-Item -ItemType Directory -Path $dir | Out-Null
+          New-Item -ItemType Directory -Path $dir, $dir/docs | Out-Null
           Copy-Item target/release/vink.exe, README.md, LICENSE, assets/DejaVuSansMono.LICENSE, assets/NotoSansJP.LICENSE $dir
+          Copy-Item docs/manual.md, docs/init.lua $dir/docs
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
 
       - uses: actions/upload-artifact@v4
