@@ -4,7 +4,7 @@ use kurbo::{Affine, Point, Rect, Size};
 use peniko::Color;
 
 use super::{Frame, Painter, STATUS_FONT_SIZE, STATUS_PADDING};
-use crate::editor::Editor;
+use crate::editor::{Editor, Message};
 use crate::mode::Mode;
 
 /// 補完候補1行ぶんの高さ (文字サイズに対する倍率)。
@@ -93,18 +93,9 @@ impl Painter {
             x += self.font.width("_", size);
             // コマンドラインのあいだも、閉じる操作を止めたエラーなどは入力行のあとに出す (§6)。
             if let Some(message) = editor.message() {
-                let color = if message.is_error {
-                    self.theme.status_error
-                } else {
-                    self.theme.status_info
-                };
-                self.font.draw(
-                    frame,
-                    &format!("  {}", message.text),
-                    Point::new(x, baseline),
-                    size,
-                    color,
-                );
+                let (text, color) = self.message_label(message);
+                self.font
+                    .draw(frame, &text, Point::new(x, baseline), size, color);
             }
             self.draw_completion(frame, editor, top, scale);
             return;
@@ -170,13 +161,19 @@ impl Painter {
         }
 
         if let Some(message) = editor.message() {
-            let color = if message.is_error {
-                self.theme.status_error
-            } else {
-                self.theme.status_info
-            };
-            put(&format!("  {}", message.text), color);
+            let (text, color) = self.message_label(message);
+            put(&text, color);
         }
+    }
+
+    /// 直前のコマンドの結果を、行の終わりに続けて出すときの文面と色 (§6)。
+    fn message_label(&self, message: &Message) -> (String, Color) {
+        let color = if message.is_error {
+            self.theme.status_error
+        } else {
+            self.theme.status_info
+        };
+        (format!("  {}", message.text), color)
     }
 
     /// コマンドラインの補完候補を、縦に並べたポップアップで出す (§6)。
