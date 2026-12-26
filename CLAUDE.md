@@ -63,6 +63,8 @@ M1〜M15 まで実装済み (M9 で配布を開始)。マイルストーンご�
 | `src/ime.rs` | コマンドラインを抜けるときに IME の日本語入力をオフにする (M13)。fcitx5 (`fcitx5-remote -c`) と Windows (IMM) |
 | `src/panic_log.rs` | 落ちたときの内容を `vink-panic.log` に残す (§9 の配布) |
 
+コードを分ける・まとめる・残すの判断は [docs/refactoring.md](docs/refactoring.md)。
+
 拡張の勘所:
 
 - **キー・`:` コマンド・設定を足したり変えたりしたら** → [docs/manual.md](docs/manual.md) の表も直す。README には紹介だけを置く。

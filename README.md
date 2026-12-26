@@ -82,6 +82,7 @@ Nix を使わない場合は、rustup があれば `rust-toolchain.toml` に書�
 - [CLAUDE.md](CLAUDE.md)：開発ガイド。モジュール構成、環境の注意点
 - [docs/development-history.md](docs/development-history.md)：技術選定の経緯と実装の記録
 - [docs/testing.md](docs/testing.md)：テストを足すとき・消すときの方針
+- [docs/refactoring.md](docs/refactoring.md)：コードを整理するときの方針
 
 ## ライセンス
 
